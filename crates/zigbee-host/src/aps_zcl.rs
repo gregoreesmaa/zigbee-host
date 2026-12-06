@@ -9,16 +9,15 @@
 //! - ZCL `OnOff` (`0x0006`), `LevelControl` (`0x0008`), `Groups` (`0x0004`),
 //!   `ConfigureReporting` (`0x06`, with `0xFFFF` disable support), and `ReportAttributes` (`0x0A`)
 
-use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::fxhash::FxHashMap;
-
 use ieee802154_core::aes_ccm::{
-    ccm_star_decrypt, ccm_star_encrypt, Aes128, CcmError, SecurityLevel,
+    ccm_star_decrypt, ccm_star_decrypt_with_cipher, ccm_star_encrypt_with_cipher, Aes128, CcmError,
+    SecurityLevel,
 };
+use ieee802154_core::crc::hdlc_fcs;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroize;
 
@@ -474,8 +473,10 @@ impl ApsHeader {
     /// # Panics
     /// Panics if `buf.len() < self.encoded_len()`. Prefer [`Self::try_encode_into`].
     pub fn encode_into(&self, buf: &mut [u8]) -> usize {
-        self.try_encode_into(buf)
-            .expect("ApsHeader::encode_into: buffer too small")
+        let Ok(n) = self.try_encode_into(buf) else {
+            panic!("ApsHeader::encode_into: buffer too small");
+        };
+        n
     }
 
     /// Encode the APS header into bytes.
@@ -626,13 +627,24 @@ pub fn parse_aps_ack(bytes: &[u8]) -> Result<ApsHeader, ApsZclError> {
     Ok(hdr)
 }
 
-/// O(1) amortized APS duplicate rejection table keyed by `(src16, aps_counter)` with
-/// insertion-order front-pruning (default TTL = [`APS_DUP_TTL_US`] = 8 s, Zigbee PRO §2.2.8.4.2).
+/// Fixed capacity of [`ApsDupTable`] (64 slots, strictly bounded SRAM, zero heap allocations).
+pub const APS_DUP_CAP: usize = 64;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ApsDupSlot {
+    src_addr: u16,
+    aps_counter: u8,
+    occupied: bool,
+    ts_us: u64,
+}
+
+/// Fixed-capacity bounded APS duplicate rejection table keyed by `(src16, aps_counter)` with
+/// zero heap allocations (default TTL = [`APS_DUP_TTL_US`] = 8 s, Zigbee PRO §2.2.8.4.2).
 #[derive(Clone, Debug)]
 pub struct ApsDupTable {
     ttl_us: u64,
-    entries: FxHashMap<(u16, u8), u64>,
-    order: VecDeque<((u16, u8), u64)>,
+    slots: [ApsDupSlot; APS_DUP_CAP],
+    count: usize,
 }
 
 impl Default for ApsDupTable {
@@ -646,54 +658,82 @@ impl ApsDupTable {
     pub fn new(ttl_us: u64) -> Self {
         Self {
             ttl_us,
-            entries: FxHashMap::default(),
-            order: VecDeque::new(),
-        }
-    }
-
-    /// Front-prune expired entries in O(1) amortized time.
-    fn prune_expired(&mut self, now_us: u64) {
-        while let Some(&(key, ts)) = self.order.front() {
-            if now_us.saturating_sub(ts) < self.ttl_us {
-                break;
-            }
-            self.order.pop_front();
-            if self.entries.get(&key) == Some(&ts) {
-                self.entries.remove(&key);
-            }
+            slots: [ApsDupSlot::default(); APS_DUP_CAP],
+            count: 0,
         }
     }
 
     /// Check whether `(src_addr, aps_counter)` was already seen within the TTL window.
     ///
-    /// Returns `true` if the frame is a duplicate (and leaves the table unchanged),
-    /// or `false` if fresh (inserting `(src_addr, aps_counter)` at `now_us`).
+    /// Returns `true` if the frame is a duplicate (and leaves the entry unchanged),
+    /// or `false` if fresh (inserting `(src_addr, aps_counter)` at `now_us`, evicting
+    /// the oldest entry if all [`APS_DUP_CAP`] slots are occupied).
     pub fn check_and_insert(&mut self, src_addr: u16, aps_counter: u8, now_us: u64) -> bool {
-        self.prune_expired(now_us);
-        let key = (src_addr, aps_counter);
-        if let Some(&prev_ts) = self.entries.get(&key) {
-            if now_us.saturating_sub(prev_ts) < self.ttl_us {
-                return true;
+        let mut first_free: Option<usize> = None;
+        let mut oldest_idx = 0usize;
+        let mut oldest_ts = u64::MAX;
+        let mut is_dup = false;
+
+        for (i, slot) in self.slots.iter_mut().enumerate() {
+            if slot.occupied {
+                if now_us.saturating_sub(slot.ts_us) >= self.ttl_us {
+                    slot.occupied = false;
+                    self.count -= 1;
+                    if first_free.is_none() {
+                        first_free = Some(i);
+                    }
+                    continue;
+                }
+                if slot.src_addr == src_addr && slot.aps_counter == aps_counter {
+                    is_dup = true;
+                }
+                if slot.ts_us < oldest_ts {
+                    oldest_ts = slot.ts_us;
+                    oldest_idx = i;
+                }
+            } else if first_free.is_none() {
+                first_free = Some(i);
             }
         }
-        self.entries.insert(key, now_us);
-        self.order.push_back((key, now_us));
+
+        if is_dup {
+            return true;
+        }
+
+        let target = first_free.unwrap_or(oldest_idx);
+        if !self.slots[target].occupied {
+            self.count += 1;
+        }
+        self.slots[target] = ApsDupSlot {
+            src_addr,
+            aps_counter,
+            occupied: true,
+            ts_us: now_us,
+        };
         false
     }
 
     /// Remove all tracked entries for `src_addr` (e.g., when a device leaves or rejoins).
     pub fn remove_src(&mut self, src_addr: u16) {
-        self.entries.retain(|&(s, _), _| s != src_addr);
+        if self.count == 0 {
+            return;
+        }
+        for slot in &mut self.slots {
+            if slot.occupied && slot.src_addr == src_addr {
+                slot.occupied = false;
+                self.count -= 1;
+            }
+        }
     }
 
     /// Return the number of active (non-expired) entries in the table.
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.count
     }
 
     /// Return `true` if the table has no active entries.
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.count == 0
     }
 }
 
@@ -769,18 +809,7 @@ pub const fn zigbee_alliance_09_key_load_key() -> &'static [u8; 16] {
 /// Compute the IEEE 802.15.4 / Zigbee BDB §10.1 CRC-16-CCITT FCS
 /// (reflected polynomial `0x8408`, init `0xFFFF`, final XOR `0xFFFF`).
 pub fn zigbee_install_code_crc16(data: &[u8]) -> u16 {
-    let mut crc: u16 = 0xFFFF;
-    for &byte in data {
-        crc ^= u16::from(byte);
-        for _ in 0..8 {
-            if (crc & 0x0001) != 0 {
-                crc = (crc >> 1) ^ 0x8408;
-            } else {
-                crc >>= 1;
-            }
-        }
-    }
-    !crc
+    hdlc_fcs(data)
 }
 
 /// Validate a Zigbee 3.0 Install Code (6, 8, 12, or 16-byte code + 2-byte little-endian CRC-16)
@@ -928,13 +957,13 @@ impl TransportKeyCommand {
     }
 }
 
-/// Build an APS-encrypted `Transport-Key` command frame using CCM* and the Trust Center Link Key
-/// (e.g., [`ZIGBEE_ALLIANCE_09_KEY`]).
-pub fn build_transport_key_aps(
+/// Build an APS-encrypted `Transport-Key` command frame using a pre-expanded Key-Transport Key
+/// [`Aes128`] cipher.
+pub fn build_transport_key_aps_with_cipher(
     cmd: &TransportKeyCommand,
     aps_counter: u8,
     aps_frame_counter: u32,
-    tc_link_key: &[u8; 16],
+    ktk_cipher: &Aes128,
 ) -> Result<Vec<u8>, ApsZclError> {
     let aps_hdr = ApsHeader::command(aps_counter, true, true);
     let mut aps_hdr_buf = [0u8; 9];
@@ -956,20 +985,18 @@ pub fn build_transport_key_aps(
     aad[..aps_hdr_len].copy_from_slice(&aps_hdr_buf[..aps_hdr_len]);
     aad[aps_hdr_len..aad_len].copy_from_slice(&aux_crypto_buf[..aux_len]);
 
-    let mut key_transport_key = resolve_key_transport_key(tc_link_key);
     let nonce = build_zigbee_nonce(cmd.src_ieee, aps_frame_counter, aux.sec_ctrl_crypto());
 
     let mut payload = cmd.encode();
     let mut mic = [0u8; 4];
-    let enc_res = ccm_star_encrypt(
-        &key_transport_key,
+    let enc_res = ccm_star_encrypt_with_cipher(
+        ktk_cipher,
         &nonce,
         &aad[..aad_len],
         &mut payload,
         SecurityLevel::EncMic32,
         &mut mic,
     );
-    key_transport_key.zeroize();
     if let Err(err) = enc_res {
         payload.zeroize();
         return Err(err.into());
@@ -983,6 +1010,20 @@ pub fn build_transport_key_aps(
     out.extend_from_slice(&mic);
     payload.zeroize();
     Ok(out)
+}
+
+/// Build an APS-encrypted `Transport-Key` command frame using CCM* and the Trust Center Link Key
+/// (e.g., [`ZIGBEE_ALLIANCE_09_KEY`]).
+pub fn build_transport_key_aps(
+    cmd: &TransportKeyCommand,
+    aps_counter: u8,
+    aps_frame_counter: u32,
+    tc_link_key: &[u8; 16],
+) -> Result<Vec<u8>, ApsZclError> {
+    let mut key_transport_key = resolve_key_transport_key(tc_link_key);
+    let cipher = Aes128::new(&key_transport_key);
+    key_transport_key.zeroize();
+    build_transport_key_aps_with_cipher(cmd, aps_counter, aps_frame_counter, &cipher)
 }
 
 /// Decrypt and parse an APS-encrypted `Transport-Key` command frame using the Trust Center Link Key.
@@ -1118,13 +1159,12 @@ impl TransportLinkKeyCommand {
 }
 
 /// Build an APS-encrypted `Transport-Key` (`0x04` Trust Center Link Key) command frame using
-/// CCM* with the Key-Load Key (`HMAC-AES-MMO(current_tc_link_key, 0x02)`) per Zigbee PRO r22
-/// §4.5.1.1.2 / §4.6.3.1 / Table 4.35.
-pub fn build_transport_link_key_aps(
+/// a pre-expanded Key-Load Key [`Aes128`] cipher.
+pub fn build_transport_link_key_aps_with_cipher(
     cmd: &TransportLinkKeyCommand,
     aps_counter: u8,
     aps_frame_counter: u32,
-    current_tc_link_key: &[u8; 16],
+    klk_cipher: &Aes128,
 ) -> Result<Vec<u8>, ApsZclError> {
     let aps_hdr = ApsHeader::command(aps_counter, true, true);
     let mut aps_hdr_buf = [0u8; 9];
@@ -1146,20 +1186,18 @@ pub fn build_transport_link_key_aps(
     aad[..aps_hdr_len].copy_from_slice(&aps_hdr_buf[..aps_hdr_len]);
     aad[aps_hdr_len..aad_len].copy_from_slice(&aux_crypto_buf[..aux_len]);
 
-    let mut key_load_key = resolve_key_load_key(current_tc_link_key);
     let nonce = build_zigbee_nonce(cmd.src_ieee, aps_frame_counter, aux.sec_ctrl_crypto());
 
     let mut payload = cmd.encode();
     let mut mic = [0u8; 4];
-    let enc_res = ccm_star_encrypt(
-        &key_load_key,
+    let enc_res = ccm_star_encrypt_with_cipher(
+        klk_cipher,
         &nonce,
         &aad[..aad_len],
         &mut payload,
         SecurityLevel::EncMic32,
         &mut mic,
     );
-    key_load_key.zeroize();
     if let Err(err) = enc_res {
         payload.zeroize();
         return Err(err.into());
@@ -1173,6 +1211,21 @@ pub fn build_transport_link_key_aps(
     out.extend_from_slice(&mic);
     payload.zeroize();
     Ok(out)
+}
+
+/// Build an APS-encrypted `Transport-Key` (`0x04` Trust Center Link Key) command frame using
+/// CCM* with the Key-Load Key (`HMAC-AES-MMO(current_tc_link_key, 0x02)`) per Zigbee PRO r22
+/// §4.5.1.1.2 / §4.6.3.1 / Table 4.35.
+pub fn build_transport_link_key_aps(
+    cmd: &TransportLinkKeyCommand,
+    aps_counter: u8,
+    aps_frame_counter: u32,
+    current_tc_link_key: &[u8; 16],
+) -> Result<Vec<u8>, ApsZclError> {
+    let mut key_load_key = resolve_key_load_key(current_tc_link_key);
+    let cipher = Aes128::new(&key_load_key);
+    key_load_key.zeroize();
+    build_transport_link_key_aps_with_cipher(cmd, aps_counter, aps_frame_counter, &cipher)
 }
 
 /// Decrypt and parse an APS-encrypted `Transport-Key` (`0x04` Trust Center Link Key) command frame
@@ -1239,15 +1292,12 @@ pub fn parse_transport_link_key_aps(
 }
 
 /// Decrypt an APS-encrypted command or data payload (when `aps_hdr.security == true`) into
-/// `out_plaintext` with zero heap allocations, returning `(aps_frame_counter, plaintext_len)`.
-///
-/// Key derivation from `tc_link_key`: `DataKey` uses `tc_link_key` directly,
-/// `KeyTransportKey` uses `HMAC-AES-MMO(tc_link_key, 0x00)`, and
-/// `KeyLoadKey` uses `HMAC-AES-MMO(tc_link_key, 0x02)`.
-pub fn decrypt_aps_command_payload_into(
+/// `out_plaintext` using a pre-expanded [`Aes128`] cipher (zero heap allocations), returning
+/// `(aps_frame_counter, plaintext_len)`.
+pub fn decrypt_aps_command_payload_with_cipher_into(
     full_aps_frame: &[u8],
     aps_hdr_len: usize,
-    tc_link_key: &[u8; 16],
+    cipher: &Aes128,
     fallback_src_ieee: Option<u64>,
     out_plaintext: &mut [u8],
 ) -> Result<(u32, usize), ApsZclError> {
@@ -1255,7 +1305,14 @@ pub fn decrypt_aps_command_payload_into(
         return Err(ApsZclError::TooShort);
     }
     let (aux, aux_len) = NwkAuxSecHeader::parse(&full_aps_frame[aps_hdr_len..])?;
-    let body_start = aps_hdr_len + aux_len;
+    if aux.key_type == ZigbeeKeyType::NetworkKey {
+        return Err(ApsZclError::Nwk(NwkError::InvalidKeyType(
+            ZigbeeKeyType::NetworkKey as u8,
+        )));
+    }
+    let body_start = aps_hdr_len
+        .checked_add(aux_len)
+        .ok_or(ApsZclError::BufferTooSmall)?;
     if full_aps_frame.len() < body_start + 4 {
         return Err(ApsZclError::TooShort);
     }
@@ -1276,18 +1333,49 @@ pub fn decrypt_aps_command_payload_into(
         .or(fallback_src_ieee)
         .ok_or(ApsZclError::MissingSourceIeee)?;
 
-    let mut aux_crypto_buf = [0u8; 14];
-    let aux_crypto_len = aux.try_encode_into(aux.sec_ctrl_crypto(), &mut aux_crypto_buf)?;
-    let aad_len = aps_hdr_len
-        .checked_add(aux_crypto_len)
-        .ok_or(ApsZclError::BufferTooSmall)?;
     let mut aad = [0u8; 23];
-    if aad_len > aad.len() {
+    if body_start > aad.len() {
         return Err(ApsZclError::BufferTooSmall);
     }
-    aad[..aps_hdr_len].copy_from_slice(&full_aps_frame[..aps_hdr_len]);
-    aad[aps_hdr_len..aad_len].copy_from_slice(&aux_crypto_buf[..aux_crypto_len]);
+    aad[..body_start].copy_from_slice(&full_aps_frame[..body_start]);
+    aad[aps_hdr_len] = aux.sec_ctrl_crypto();
 
+    let nonce = build_zigbee_nonce(src_ieee, aux.frame_counter, aux.sec_ctrl_crypto());
+
+    let plaintext = &mut out_plaintext[..ct_len];
+    plaintext.copy_from_slice(&full_aps_frame[body_start..mic_start]);
+    let dec_res = ccm_star_decrypt_with_cipher(
+        cipher,
+        &nonce,
+        &aad[..body_start],
+        plaintext,
+        mic,
+        SecurityLevel::EncMic32,
+    );
+    if let Err(err) = dec_res {
+        plaintext.zeroize();
+        return Err(err.into());
+    }
+    Ok((aux.frame_counter, ct_len))
+}
+
+/// Decrypt an APS-encrypted command or data payload (when `aps_hdr.security == true`) into
+/// `out_plaintext` with zero heap allocations, returning `(aps_frame_counter, plaintext_len)`.
+///
+/// Key derivation from `tc_link_key`: `DataKey` uses `tc_link_key` directly,
+/// `KeyTransportKey` uses `HMAC-AES-MMO(tc_link_key, 0x00)`, and
+/// `KeyLoadKey` uses `HMAC-AES-MMO(tc_link_key, 0x02)`.
+pub fn decrypt_aps_command_payload_into(
+    full_aps_frame: &[u8],
+    aps_hdr_len: usize,
+    tc_link_key: &[u8; 16],
+    fallback_src_ieee: Option<u64>,
+    out_plaintext: &mut [u8],
+) -> Result<(u32, usize), ApsZclError> {
+    if aps_hdr_len > full_aps_frame.len() {
+        return Err(ApsZclError::TooShort);
+    }
+    let (aux, _) = NwkAuxSecHeader::parse(&full_aps_frame[aps_hdr_len..])?;
     let mut key = match aux.key_type {
         ZigbeeKeyType::DataKey => *tc_link_key,
         ZigbeeKeyType::KeyTransportKey => resolve_key_transport_key(tc_link_key),
@@ -1298,24 +1386,15 @@ pub fn decrypt_aps_command_payload_into(
             )));
         }
     };
-    let nonce = build_zigbee_nonce(src_ieee, aux.frame_counter, aux.sec_ctrl_crypto());
-
-    let plaintext = &mut out_plaintext[..ct_len];
-    plaintext.copy_from_slice(&full_aps_frame[body_start..mic_start]);
-    let dec_res = ccm_star_decrypt(
-        &key,
-        &nonce,
-        &aad[..aad_len],
-        plaintext,
-        mic,
-        SecurityLevel::EncMic32,
-    );
+    let cipher = Aes128::new(&key);
     key.zeroize();
-    if let Err(err) = dec_res {
-        plaintext.zeroize();
-        return Err(err.into());
-    }
-    Ok((aux.frame_counter, ct_len))
+    decrypt_aps_command_payload_with_cipher_into(
+        full_aps_frame,
+        aps_hdr_len,
+        &cipher,
+        fallback_src_ieee,
+        out_plaintext,
+    )
 }
 
 /// Decrypt an APS-encrypted command payload (when `aps_hdr.security == true`) using the
@@ -2602,8 +2681,10 @@ impl ZclHeader {
 
     /// Encode the ZCL header into a 5-byte stack buffer, returning bytes written (`3` or `5`).
     pub fn encode_into(&self, buf: &mut [u8; 5]) -> usize {
-        self.try_encode_into(buf)
-            .expect("ZclHeader::encode_into: 5-byte buffer always sufficient")
+        let Ok(n) = self.try_encode_into(buf) else {
+            panic!("ZclHeader::encode_into: 5-byte buffer always sufficient");
+        };
+        n
     }
 
     pub fn encode(&self) -> Vec<u8> {

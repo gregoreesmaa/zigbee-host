@@ -13,11 +13,19 @@ name = "zigbee_ncp"
 crate-type = ["staticlib"]
 
 [dependencies]
-zigbee-ncp = { path = "../../crates/zigbee-ncp", features = ["ffi"] }
+ieee802154-core = { path = "../../crates/ieee802154-core", features = ["small-crc"] }
+zigbee-ncp = { path = "../../crates/zigbee-ncp", default-features = false, features = ["ffi"] }
 
 [profile.release]
-opt-level = "s"
+opt-level = "z"
 lto = true
 codegen-units = 1
 debug = false
+strip = "debuginfo"
 panic = "abort"
+
+[profile.release.package.aes]
+opt-level = 3
+
+[profile.release.package.ieee802154-core]
+opt-level = 3

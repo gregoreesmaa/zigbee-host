@@ -24,6 +24,7 @@ use zigbee_host::{
     NwkFrameControl, NwkHeader, OnOffCmd, CLUSTER_GROUPS, CLUSTER_ON_OFF,
     MAC_CMD_ASSOCIATION_REQUEST,
 };
+use zigbee_ncp::ncp::NV_ITEM_HOST_FC;
 use zigbee_ncp::ZigbeeNcp;
 use zigbee_znp::{
     af_cmd, bdb_mode, zdo_cmd, AfDataConfirm, AfDataRequestExt, AfDataRequestSrcRtg, AfIncomingMsg,
@@ -647,4 +648,273 @@ fn zigbee_ncp_is_compact_on_stack_with_boxed_host() {
         "ZigbeeNcp should stay small on ESP32-S3 stack (got {} bytes)",
         core::mem::size_of::<ZigbeeNcp<InMemoryNvStore>>()
     );
+}
+
+#[derive(Clone, Default)]
+struct CountingNvStore {
+    inner: InMemoryNvStore,
+    snapshot_writes: usize,
+    fc_writes: usize,
+}
+
+impl NvStore for CountingNvStore {
+    fn get(&self, sys_id: u8, item_id: u16, sub_id: u16) -> Option<Vec<u8>> {
+        self.inner.get(sys_id, item_id, sub_id)
+    }
+
+    fn get_into(&self, sys_id: u8, item_id: u16, sub_id: u16, out: &mut [u8]) -> Option<usize> {
+        self.inner.get_into(sys_id, item_id, sub_id, out)
+    }
+
+    fn set(&mut self, sys_id: u8, item_id: u16, sub_id: u16, value: &[u8]) {
+        if sys_id == 0xFE && item_id == 0x0001 && sub_id == 0x0000 {
+            self.snapshot_writes += 1;
+        } else if sys_id == 0xFE && item_id == NV_ITEM_HOST_FC && sub_id == 0x0000 {
+            self.fc_writes += 1;
+        }
+        self.inner.set(sys_id, item_id, sub_id, value);
+    }
+
+    fn delete(&mut self, sys_id: u8, item_id: u16, sub_id: u16) -> bool {
+        self.inner.delete(sys_id, item_id, sub_id)
+    }
+
+    fn len(&self, sys_id: u8, item_id: u16, sub_id: u16) -> Option<usize> {
+        self.inner.len(sys_id, item_id, sub_id)
+    }
+}
+
+fn boot_and_form_generic<N: NvStore>(ncp: &mut ZigbeeNcp<N>) {
+    ncp.feed_znp_bytes(
+        &SysOsalNvWriteReq {
+            id: NV_PRECFGKEY,
+            offset: 0,
+            value: TEST_NWK_KEY.to_vec(),
+        }
+        .to_frame()
+        .encode(),
+        1_000,
+    );
+    ncp.feed_znp_bytes(
+        &AfRegisterReq {
+            endpoint: 1,
+            app_prof_id: 0x0104,
+            app_device_id: 0x0005,
+            app_dev_ver: 0,
+            latency_req: 0,
+            in_clusters: vec![0x0000, 0x0004, 0x0006],
+            out_clusters: vec![0x0019],
+        }
+        .to_frame()
+        .encode(),
+        2_000,
+    );
+    ncp.feed_znp_bytes(
+        &AppCnfBdbSetChannelReq {
+            is_primary: true,
+            channel_mask: 1u32 << 15,
+        }
+        .to_frame()
+        .encode(),
+        3_000,
+    );
+    ncp.feed_znp_bytes(
+        &AppCnfBdbStartCommissioningReq {
+            mode: bdb_mode::NETWORK_FORMATION,
+        }
+        .to_frame()
+        .encode(),
+        4_000,
+    );
+    let _ = ncp.drain_znp_tx();
+    let _ = ncp.drain_spinel_tx();
+}
+
+#[test]
+fn stepped_host_fc_persists_at_512_without_rewriting_snapshot_and_restores_max_plus_1024() {
+    let mut ncp = ZigbeeNcp::new(CountingNvStore::default(), COORD_IEEE, Some(TEST_TCLK_SEED));
+    boot_and_form_generic(&mut ncp);
+
+    let snap_writes_after_form = ncp.server().nv().snapshot_writes;
+    let fc_writes_after_form = ncp.server().nv().fc_writes;
+    assert_eq!(snap_writes_after_form, 1, "fresh form saves initial snapshot");
+    assert_eq!(fc_writes_after_form, 1, "fresh form commits initial FC");
+
+    // Send 510 groupcast frames (< 512 step): neither snapshot nor FC should rewrite.
+    let mut dst = [0u8; 8];
+    dst[0..2].copy_from_slice(&0x1001u16.to_le_bytes());
+    let mut now_us = 10_000u64;
+    for i in 0..510u32 {
+        let req = AfDataRequestExt {
+            dst_addr_mode: 0x01,
+            dst_addr: dst,
+            dst_endpoint: 0xFF,
+            dst_pan_id: 0,
+            src_endpoint: 1,
+            cluster_id: CLUSTER_ON_OFF,
+            trans_id: (i & 0xFF) as u8,
+            options: 0,
+            radius: 30,
+            data: build_zcl_on_off((i & 0xFF) as u8, OnOffCmd::On),
+        };
+        ncp.feed_znp_bytes(&req.to_frame().encode(), now_us);
+        let _ = ncp.drain_znp_tx();
+        let _ = ncp.drain_spinel_tx();
+        now_us += 1_000;
+    }
+    assert_eq!(
+        ncp.server().nv().snapshot_writes,
+        snap_writes_after_form,
+        "TX traffic must NOT rewrite cold CoordinatorSnapshot"
+    );
+    assert_eq!(
+        ncp.server().nv().fc_writes,
+        fc_writes_after_form,
+        "FC must not persist before crossing 512-frame step"
+    );
+
+    // Send 4 more frames to cross the 512-frame step threshold.
+    for i in 510..514u32 {
+        let req = AfDataRequestExt {
+            dst_addr_mode: 0x01,
+            dst_addr: dst,
+            dst_endpoint: 0xFF,
+            dst_pan_id: 0,
+            src_endpoint: 1,
+            cluster_id: CLUSTER_ON_OFF,
+            trans_id: (i & 0xFF) as u8,
+            options: 0,
+            radius: 30,
+            data: build_zcl_on_off((i & 0xFF) as u8, OnOffCmd::Off),
+        };
+        ncp.feed_znp_bytes(&req.to_frame().encode(), now_us);
+        let _ = ncp.drain_znp_tx();
+        let _ = ncp.drain_spinel_tx();
+        now_us += 1_000;
+    }
+    // Even after advancing tick() past 60s, cold snapshot must remain untouched.
+    ncp.tick(now_us + 70_000_000);
+    let _ = ncp.drain_spinel_tx();
+
+    assert_eq!(
+        ncp.server().nv().snapshot_writes,
+        snap_writes_after_form,
+        "cold CoordinatorSnapshot must never rewrite on TX/tick alone"
+    );
+    assert!(
+        ncp.server().nv().fc_writes > fc_writes_after_form,
+        "NV_ITEM_HOST_FC must persist once FC advances >= 512"
+    );
+
+    let fc_bytes = ncp
+        .server()
+        .nv()
+        .get(0xFE, NV_ITEM_HOST_FC, 0x0000)
+        .expect("NV_ITEM_HOST_FC must exist");
+    assert_eq!(fc_bytes.len(), 8);
+    let persisted_nwk_fc = u32::from_le_bytes([fc_bytes[0], fc_bytes[1], fc_bytes[2], fc_bytes[3]]);
+    assert!(
+        persisted_nwk_fc >= 513,
+        "expected persisted NWK FC >= 513, got {persisted_nwk_fc}"
+    );
+
+    // Cold reboot: restore must take max(snapshot_fc, host_fc) + 1024!
+    let persisted_nv = ncp.server().nv().clone();
+    let mut rebooted = ZigbeeNcp::new(persisted_nv, COORD_IEEE, Some(TEST_TCLK_SEED));
+    boot_and_form_generic(&mut rebooted);
+
+    let restored_nwk_fc = rebooted.host().unwrap().nwk_frame_counter();
+    assert!(
+        restored_nwk_fc >= persisted_nwk_fc + 1024,
+        "expected restored NWK FC >= persisted_nwk_fc ({persisted_nwk_fc}) + 1024, got {restored_nwk_fc}"
+    );
+}
+
+#[test]
+fn af_data_request_src_rtg_seeds_source_route_and_routes_through_storm_shaper() {
+    let mut ncp = ZigbeeNcp::new(InMemoryNvStore::new(), COORD_IEEE, Some(TEST_TCLK_SEED));
+    boot_and_form(&mut ncp);
+
+    // 1. Non-group multi-hop device: AF_DATA_REQUEST_SRC_RTG seeds source route into
+    //    ZigbeeHost and sends via StormShaper with the seeded relay list in the NWK header.
+    let single_req = AfDataRequestSrcRtg {
+        dst_addr: 0x3001,
+        dst_endpoint: 1,
+        src_endpoint: 1,
+        cluster_id: CLUSTER_ON_OFF,
+        trans_id: 1,
+        options: 0x30,
+        radius: 30,
+        relay_list: vec![0x1111, 0x1112],
+        data: build_zcl_on_off(1, OnOffCmd::On),
+    };
+    ncp.feed_znp_bytes(&single_req.to_frame().encode(), 10_000);
+    let seeded = ncp
+        .host()
+        .unwrap()
+        .source_routes()
+        .build_subframe(0x3001)
+        .expect("AF_DATA_REQUEST_SRC_RTG must seed ZigbeeHost source route cache");
+    assert_eq!(seeded.relays, vec![0x1111, 0x1112]);
+
+    let tx_frames = ncp.drain_spinel_tx();
+    let mut saw_src_routed = false;
+    for raw in &tx_frames {
+        let sp = decode_spinel_frame(raw).unwrap();
+        if sp.prop == Some(SpinelProp::StreamRaw) {
+            let mac = parse_frame(sp.payload).unwrap();
+            if let Ok(nwk) = decrypt_nwk_frame(mac.payload, &TEST_NWK_KEY, None) {
+                if nwk.header.dst_addr == 0x3001 {
+                    let sr = nwk
+                        .header
+                        .source_route
+                        .expect("expected NWK source route subframe");
+                    assert_eq!(sr.relays, vec![0x1111, 0x1112]);
+                    assert_eq!(mac.prefix.dst_addr, Addr::Short(0x1112));
+                    saw_src_routed = true;
+                }
+            }
+        }
+    }
+    assert!(saw_src_routed, "expected source-routed unicast to 0x3001");
+    let _ = ncp.drain_znp_tx();
+
+    // 2. Group-registered multi-hop bulbs: AF_DATA_REQUEST_SRC_RTG must coalesce through
+    //    StormShaper into a single APS Groupcast instead of bypassing StormShaper!
+    let bulbs = [0x3101u16, 0x3102, 0x3103];
+    ncp.register_group(0x2002, bulbs);
+
+    for (i, &bulb) in bulbs.iter().enumerate() {
+        let req = AfDataRequestSrcRtg {
+            dst_addr: bulb,
+            dst_endpoint: 1,
+            src_endpoint: 1,
+            cluster_id: CLUSTER_ON_OFF,
+            trans_id: 10 + (i as u8),
+            options: 0x30,
+            radius: 30,
+            relay_list: vec![0x1111],
+            data: build_zcl_on_off(10 + (i as u8), OnOffCmd::Off),
+        };
+        ncp.feed_znp_bytes(&req.to_frame().encode(), 200_000 + (i as u64) * 2_000);
+    }
+
+    assert!(
+        ncp.drain_spinel_tx().is_empty(),
+        "source-routed group commands must wait in 100 ms StormShaper coalescing window"
+    );
+
+    ncp.tick(320_000);
+    let coalesced = ncp.drain_spinel_tx();
+    assert_eq!(
+        coalesced.len(),
+        1,
+        "3 source-routed group On/Off commands must coalesce into 1 APS Groupcast"
+    );
+    let sp = decode_spinel_frame(&coalesced[0]).unwrap();
+    let mac = parse_frame(sp.payload).unwrap();
+    let nwk = decrypt_nwk_frame(mac.payload, &TEST_NWK_KEY, None).unwrap();
+    let (aps, _) = ApsHeader::parse(&nwk.payload).unwrap();
+    assert_eq!(aps.delivery_mode, ApsDeliveryMode::Group);
+    assert_eq!(aps.group_id, Some(0x2002));
 }

@@ -314,8 +314,10 @@ impl NwkHeader {
     /// # Panics
     /// Panics if `buf.len() < self.encoded_len()`. Prefer [`Self::try_encode_into`].
     pub fn encode_into(&self, buf: &mut [u8]) -> usize {
-        self.try_encode_into(buf)
-            .expect("NwkHeader::encode_into: buffer too small")
+        let Ok(n) = self.try_encode_into(buf) else {
+            panic!("NwkHeader::encode_into: buffer too small");
+        };
+        n
     }
 
     /// Fallibly encode the NWK header into `buf` using optional borrowed `(relay_index, relays)`
@@ -584,8 +586,10 @@ impl NwkAuxSecHeader {
     /// Encode this Auxiliary Security Header with the specified `sec_ctrl` byte into a
     /// stack buffer, returning the number of bytes written (`5..=14`).
     pub fn encode_into(&self, sec_ctrl: u8, buf: &mut [u8; 14]) -> usize {
-        self.try_encode_into(sec_ctrl, buf)
-            .expect("NwkAuxSecHeader::encode_into: 14-byte buffer always sufficient")
+        let Ok(n) = self.try_encode_into(sec_ctrl, buf) else {
+            panic!("NwkAuxSecHeader::encode_into: 14-byte buffer always sufficient");
+        };
+        n
     }
 
     /// Encode this Auxiliary Security Header with the specified `sec_ctrl` byte.
@@ -1148,6 +1152,24 @@ impl NeighborTable {
         }
     }
 
+    /// Reset a neighbor's age to `0`, update `last_seen_us`, and optionally update `lqi` and
+    /// `incoming_cost` from a real radio RX LQI measurement.
+    pub fn touch_with_lqi(
+        &mut self,
+        short_addr: u16,
+        now_us: u64,
+        rx_lqi: Option<(u8, u8)>,
+    ) {
+        if let Some(entry) = self.entries.get_mut(&short_addr) {
+            entry.age = 0;
+            entry.last_seen_us = now_us;
+            if let Some((incoming_cost, lqi)) = rx_lqi {
+                entry.incoming_cost = incoming_cost;
+                entry.lqi = lqi;
+            }
+        }
+    }
+
     /// Update a neighbor's `outgoing_cost` (e.g., from a neighbor's Link Status entry for
     /// the coordinator per Zigbee PRO §3.4.8).
     pub fn set_outgoing_cost(&mut self, short_addr: u16, outgoing_cost: u8) {
@@ -1225,13 +1247,151 @@ impl NeighborTable {
         routers.sort_by_key(|e| e.short_addr);
         routers
     }
+
+    /// Zero-allocation variant of [`Self::top_k_routers_sorted`] filling a stack array of
+    /// [`LinkStatusEntry`] (at most [`LINK_STATUS_MAX_ENTRIES`], sorted ascending by short address).
+    pub fn fill_link_status_entries(
+        &self,
+        out: &mut [LinkStatusEntry; LINK_STATUS_MAX_ENTRIES],
+    ) -> usize {
+        #[inline]
+        fn router_rank(e: &NeighborEntry) -> (u8, core::cmp::Reverse<u8>, u16) {
+            let cost = if e.incoming_cost == 0 {
+                8
+            } else {
+                e.incoming_cost
+            };
+            (cost, core::cmp::Reverse(e.lqi), e.short_addr)
+        }
+
+        let mut selected = [NeighborEntry {
+            short_addr: 0,
+            ext_addr: None,
+            device_type: DeviceType::Router,
+            incoming_cost: 0,
+            outgoing_cost: 0,
+            age: 0,
+            lqi: 0,
+            last_seen_us: 0,
+        }; LINK_STATUS_MAX_ENTRIES];
+        let mut count = 0usize;
+
+        for &entry in self.entries.values() {
+            if entry.device_type != DeviceType::Router {
+                continue;
+            }
+            if count < LINK_STATUS_MAX_ENTRIES {
+                selected[count] = entry;
+                count += 1;
+            } else {
+                let mut worst_idx = 0usize;
+                let mut worst_rank = router_rank(&selected[0]);
+                for (i, cand) in selected.iter().enumerate().skip(1) {
+                    let r = router_rank(cand);
+                    if r > worst_rank {
+                        worst_rank = r;
+                        worst_idx = i;
+                    }
+                }
+                if router_rank(&entry) < worst_rank {
+                    selected[worst_idx] = entry;
+                }
+            }
+        }
+
+        selected[..count].sort_unstable_by_key(|e| e.short_addr);
+        for (dst, src) in out[..count].iter_mut().zip(selected[..count].iter()) {
+            *dst = LinkStatusEntry {
+                neighbor_addr: src.short_addr,
+                incoming_cost: src.incoming_cost,
+                outgoing_cost: src.outgoing_cost,
+            };
+        }
+        count
+    }
+}
+
+/// Fixed-capacity inline relay hop list for [`SourceRouteEntry`] (zero heap allocations).
+#[derive(Clone, Copy, Eq)]
+pub struct InlineRelays {
+    len: u8,
+    hops: [u16; MAX_SOURCE_ROUTE_HOPS],
+}
+
+impl InlineRelays {
+    /// Construct an inline relay list from a slice (truncating to [`MAX_SOURCE_ROUTE_HOPS`]).
+    pub fn from_slice(relays: &[u16]) -> Self {
+        let len = relays.len().min(MAX_SOURCE_ROUTE_HOPS);
+        let mut hops = [0u16; MAX_SOURCE_ROUTE_HOPS];
+        hops[..len].copy_from_slice(&relays[..len]);
+        Self {
+            len: len as u8,
+            hops,
+        }
+    }
+
+    /// Borrow the active relay hops as a slice.
+    #[inline]
+    pub fn as_slice(&self) -> &[u16] {
+        &self.hops[..usize::from(self.len)]
+    }
+}
+
+impl core::ops::Deref for InlineRelays {
+    type Target = [u16];
+
+    #[inline]
+    fn deref(&self) -> &[u16] {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[u16]> for InlineRelays {
+    #[inline]
+    fn as_ref(&self) -> &[u16] {
+        self.as_slice()
+    }
+}
+
+impl PartialEq for InlineRelays {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl PartialEq<[u16]> for InlineRelays {
+    #[inline]
+    fn eq(&self, other: &[u16]) -> bool {
+        self.as_slice() == other
+    }
+}
+
+impl PartialEq<&[u16]> for InlineRelays {
+    #[inline]
+    fn eq(&self, other: &&[u16]) -> bool {
+        self.as_slice() == *other
+    }
+}
+
+impl PartialEq<Vec<u16>> for InlineRelays {
+    #[inline]
+    fn eq(&self, other: &Vec<u16>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl core::fmt::Debug for InlineRelays {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.as_slice().fmt(f)
+    }
 }
 
 /// Cached source route for a destination short address (populated from NWK `Route Record` `0x05`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SourceRouteEntry {
     pub dst_addr: u16,
-    pub relays: Vec<u16>,
+    pub relays: InlineRelays,
     pub updated_us: u64,
 }
 
@@ -1246,29 +1406,39 @@ impl SourceRouteCache {
         Self::default()
     }
 
-    /// Insert or refresh a source route for `dst_addr`, promoting it to the primary slot (index 0)
-    /// while retaining up to [`MAX_SOURCE_ROUTES_PER_DEST`] (`3`) distinct backup routes.
+    /// Zero-allocation slice variant of [`Self::insert`]: insert or refresh a source route for
+    /// `dst_addr`, promoting it to the primary slot (index 0) while retaining up to
+    /// [`MAX_SOURCE_ROUTES_PER_DEST`] (`3`) distinct backup routes.
     ///
     /// Routes exceeding [`MAX_SOURCE_ROUTE_HOPS`] (`12`) are ignored.
-    pub fn insert(&mut self, dst_addr: u16, relays: Vec<u16>, now_us: u64) {
+    pub fn insert_slice(&mut self, dst_addr: u16, relays: &[u16], now_us: u64) {
         if relays.len() > MAX_SOURCE_ROUTE_HOPS {
             return;
         }
+        let inline = InlineRelays::from_slice(relays);
         let list = self.routes.entry(dst_addr).or_default();
-        if let Some(pos) = list.iter().position(|e| e.relays == relays) {
+        if let Some(pos) = list.iter().position(|e| e.relays.as_slice() == relays) {
             list.remove(pos);
         }
         list.insert(
             0,
             SourceRouteEntry {
                 dst_addr,
-                relays,
+                relays: inline,
                 updated_us: now_us,
             },
         );
         if list.len() > MAX_SOURCE_ROUTES_PER_DEST {
             list.truncate(MAX_SOURCE_ROUTES_PER_DEST);
         }
+    }
+
+    /// Insert or refresh a source route for `dst_addr`, promoting it to the primary slot (index 0)
+    /// while retaining up to [`MAX_SOURCE_ROUTES_PER_DEST`] (`3`) distinct backup routes.
+    ///
+    /// Routes exceeding [`MAX_SOURCE_ROUTE_HOPS`] (`12`) are ignored.
+    pub fn insert(&mut self, dst_addr: u16, relays: Vec<u16>, now_us: u64) {
+        self.insert_slice(dst_addr, &relays, now_us);
     }
 
     /// Return the primary cached source route for `dst_addr`.
@@ -1293,10 +1463,11 @@ impl SourceRouteCache {
             return None;
         }
         let entry = self.routes.get(&dst_addr)?.first()?;
-        if entry.relays.is_empty() {
+        let slice = entry.relays.as_slice();
+        if slice.is_empty() {
             None
         } else {
-            Some(&entry.relays)
+            Some(slice)
         }
     }
 
@@ -1330,12 +1501,13 @@ impl SourceRouteCache {
     /// Build a [`SourceRouteSubframe`] from the primary route ready to attach to an outbound [`NwkHeader`].
     pub fn build_subframe(&self, dst_addr: u16) -> Option<SourceRouteSubframe> {
         let entry = self.get(dst_addr)?;
-        if entry.relays.is_empty() {
+        let slice = entry.relays.as_slice();
+        if slice.is_empty() {
             return None;
         }
         Some(SourceRouteSubframe {
-            relay_index: (entry.relays.len() - 1) as u8,
-            relays: entry.relays.clone(),
+            relay_index: (slice.len() - 1) as u8,
+            relays: slice.to_vec(),
         })
     }
 
@@ -1404,6 +1576,37 @@ pub fn parse_link_status_cmd(bytes: &[u8]) -> Result<(bool, bool, Vec<LinkStatus
     Ok((first_frame, last_frame, entries))
 }
 
+/// Zero-allocation scan of a Zigbee NWK `Link Status` (`0x08`) command payload for `target`.
+pub fn find_link_status_entry_for_addr(
+    bytes: &[u8],
+    target: u16,
+) -> Result<Option<LinkStatusEntry>, NwkError> {
+    if bytes.len() < 2 {
+        return Err(NwkError::TooShort);
+    }
+    if bytes[0] != NWK_CMD_LINK_STATUS {
+        return Err(NwkError::InvalidCommand(bytes[0]));
+    }
+    let count = (bytes[1] & 0x1F) as usize;
+    if bytes.len() < 2 + count * 3 {
+        return Err(NwkError::TooShort);
+    }
+    let mut found = None;
+    for i in 0..count {
+        let base = 2 + i * 3;
+        let neighbor_addr = u16::from_le_bytes([bytes[base], bytes[base + 1]]);
+        if neighbor_addr == target {
+            let cost = bytes[base + 2];
+            found = Some(LinkStatusEntry {
+                neighbor_addr,
+                incoming_cost: cost & 0x07,
+                outgoing_cost: (cost >> 4) & 0x07,
+            });
+        }
+    }
+    Ok(found)
+}
+
 /// Build a Zigbee NWK Many-to-One Route Request (`MTORR`, command `0x01`) payload.
 ///
 /// - `with_route_record_table = true` sets `many_to_one = 0b01` (routers send Route Records).
@@ -1420,8 +1623,12 @@ pub fn build_mtorr_cmd(route_req_id: u8, with_route_record_table: bool) -> Vec<u
     out
 }
 
-/// Parse an incoming NWK `Route Record` (`0x05`) command payload into its relay list.
-pub fn parse_route_record_cmd(bytes: &[u8]) -> Result<Vec<u16>, NwkError> {
+/// Parse an incoming NWK `Route Record` (`0x05`) command payload into a caller-supplied stack
+/// array without heap allocation, returning the number of relay hops written.
+pub fn parse_route_record_cmd_into(
+    bytes: &[u8],
+    out: &mut [u16; MAX_SOURCE_ROUTE_HOPS],
+) -> Result<usize, NwkError> {
     if bytes.len() < 2 {
         return Err(NwkError::TooShort);
     }
@@ -1435,12 +1642,18 @@ pub fn parse_route_record_cmd(bytes: &[u8]) -> Result<Vec<u16>, NwkError> {
     if bytes.len() < 2 + relay_count * 2 {
         return Err(NwkError::TooShort);
     }
-    let mut relays = Vec::with_capacity(relay_count);
-    for i in 0..relay_count {
+    for (i, slot) in out[..relay_count].iter_mut().enumerate() {
         let base = 2 + i * 2;
-        relays.push(u16::from_le_bytes([bytes[base], bytes[base + 1]]));
+        *slot = u16::from_le_bytes([bytes[base], bytes[base + 1]]);
     }
-    Ok(relays)
+    Ok(relay_count)
+}
+
+/// Parse an incoming NWK `Route Record` (`0x05`) command payload into its relay list.
+pub fn parse_route_record_cmd(bytes: &[u8]) -> Result<Vec<u16>, NwkError> {
+    let mut buf = [0u16; MAX_SOURCE_ROUTE_HOPS];
+    let count = parse_route_record_cmd_into(bytes, &mut buf)?;
+    Ok(buf[..count].to_vec())
 }
 
 /// Decoded Zigbee NWK `Route Request` (`0x01`) command payload (Zigbee PRO r22 §3.4.1).

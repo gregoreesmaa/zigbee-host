@@ -757,13 +757,14 @@ pub fn encode_uint21(val: u32, out: &mut [u8]) -> Result<usize, SpinelError> {
 /// Returns `(value, bytes_consumed)`.
 #[inline]
 pub fn decode_uint21(data: &[u8]) -> Result<(u32, usize), SpinelError> {
-    let mut val: u32 = 0;
-    for i in 0..3 {
-        if i >= data.len() {
-            return Err(SpinelError::TooShort);
-        }
-        let b = data[i];
-        if i > 0 && b == 0 {
+    let &b0 = data.first().ok_or(SpinelError::TooShort)?;
+    if b0 < 0x80 {
+        return Ok((b0 as u32, 1));
+    }
+    let mut val: u32 = (b0 & 0x7F) as u32;
+    for i in 1..3 {
+        let &b = data.get(i).ok_or(SpinelError::TooShort)?;
+        if b == 0 {
             return Err(SpinelError::InvalidUint21);
         }
         val |= ((b & 0x7F) as u32) << (7 * i);
@@ -877,29 +878,28 @@ pub fn encode_hdlc(payload: &[u8], out: &mut [u8]) -> Result<usize, SpinelError>
     out[pos] = HDLC_FLAG;
     pos += 1;
 
-    let mut i = 0;
-    let len = payload.len();
-    while i < len {
-        let run_start = i;
-        while i < len && !needs_escape(payload[i]) {
-            i += 1;
-        }
-        let run_len = i - run_start;
+    let mut rem = payload;
+    while !rem.is_empty() {
+        let run_len = rem
+            .iter()
+            .position(|&b| needs_escape(b))
+            .unwrap_or(rem.len());
         if run_len > 0 {
-            if out.len() < pos + run_len {
+            if out.len() - pos < run_len {
                 return Err(SpinelError::BufferTooSmall);
             }
-            out[pos..pos + run_len].copy_from_slice(&payload[run_start..i]);
+            out[pos..pos + run_len].copy_from_slice(&rem[..run_len]);
             pos += run_len;
+            rem = &rem[run_len..];
         }
-        if i < len {
-            if out.len() < pos + 2 {
+        if let Some((&esc, next)) = rem.split_first() {
+            if out.len() - pos < 2 {
                 return Err(SpinelError::BufferTooSmall);
             }
             out[pos] = HDLC_ESCAPE;
-            out[pos + 1] = payload[i] ^ HDLC_ESCAPE_XOR;
+            out[pos + 1] = esc ^ HDLC_ESCAPE_XOR;
             pos += 2;
-            i += 1;
+            rem = next;
         }
     }
 
@@ -1042,9 +1042,11 @@ impl<const N: usize> HdlcDecoder<N> {
 
             match self.state {
                 DecoderState::Overflow => {
-                    while i < len && data[i] != HDLC_FLAG {
-                        i += 1;
-                    }
+                    let skip = data[i..]
+                        .iter()
+                        .position(|&c| c == HDLC_FLAG)
+                        .unwrap_or(len - i);
+                    i += skip;
                 }
                 DecoderState::Escape => {
                     let unescaped = b ^ HDLC_ESCAPE_XOR;
@@ -1065,11 +1067,13 @@ impl<const N: usize> HdlcDecoder<N> {
                         self.state = DecoderState::Escape;
                         i += 1;
                     } else {
-                        let run_start = i;
-                        while i < len && data[i].wrapping_sub(HDLC_ESCAPE) >= 2 {
-                            i += 1;
-                        }
-                        let run = &data[run_start..i];
+                        let tail = &data[i..];
+                        let run_len = tail
+                            .iter()
+                            .position(|&c| c.wrapping_sub(HDLC_ESCAPE) < 2)
+                            .unwrap_or(tail.len());
+                        let run = &tail[..run_len];
+                        i += run_len;
                         if run.len() <= N - self.len {
                             self.buf[self.len..self.len + run.len()].copy_from_slice(run);
                             self.fcs = crc16_ccitt_update_slice(self.fcs, run);

@@ -146,11 +146,11 @@ pub use aps_zcl::{
     ZIGBEE_ALLIANCE_09_KEY_LOAD_KEY, ZIGBEE_ALLIANCE_09_KEY_TRANSPORT_KEY,
 };
 pub use host::{
-    HostError, HostEvent, ZigbeeHost, ZigbeeHostConfig, BEACON_COOLDOWN_CLOSED_US,
-    BEACON_COOLDOWN_OPEN_US, MAC_ASSOC_STATUS_PAN_ACCESS_DENIED, MAC_ASSOC_STATUS_PAN_AT_CAPACITY,
-    MAC_ASSOC_STATUS_SUCCESS, MAC_CMD_ASSOCIATION_REQUEST, MAC_CMD_ASSOCIATION_RESPONSE,
-    MAC_CMD_DATA_REQUEST, MAC_TRANSACTION_PERSISTENCE_TIME_US, MAX_INDIRECT_TX_PER_DEVICE,
-    SNAPSHOT_FC_SAFETY_JUMP,
+    HostError, HostEvent, RxApsMeta, ZigbeeHost, ZigbeeHostConfig, BEACON_COOLDOWN_CLOSED_US,
+    BEACON_COOLDOWN_OPEN_US, LINK_STATUS_JITTER_US, MAC_ASSOC_STATUS_PAN_ACCESS_DENIED,
+    MAC_ASSOC_STATUS_PAN_AT_CAPACITY, MAC_ASSOC_STATUS_SUCCESS, MAC_CMD_ASSOCIATION_REQUEST,
+    MAC_CMD_ASSOCIATION_RESPONSE, MAC_CMD_DATA_REQUEST, MAC_TRANSACTION_PERSISTENCE_TIME_US,
+    MAX_INDIRECT_TX_PER_DEVICE, SNAPSHOT_FC_SAFETY_JUMP,
 };
 pub use nwk::{
     build_end_device_timeout_req_cmd, build_end_device_timeout_rsp_cmd, build_leave_cmd,
@@ -635,9 +635,17 @@ mod tests {
             }));
         }
 
-        // At t = 0: burst capacity is 2 -> exactly 2 sent immediately.
+        // At t = 0: burst capacity is 2, but inter-broadcast spacing (500 ms = nwkPassiveAckTimeout)
+        // limits emission to 1 broadcast per tick.
         let t0 = shaper.tick(0);
-        assert_eq!(t0.len(), 2);
+        assert_eq!(t0.len(), 1);
+        assert_eq!(shaper.queued_broadcast_count(), 4);
+
+        // Before 500 ms spacing -> 0 sent.
+        assert!(shaper.tick(499_999).is_empty());
+
+        // At t = 500 ms: 2nd burst token consumed -> 1 sent.
+        assert_eq!(shaper.tick(500_000).len(), 1);
         assert_eq!(shaper.queued_broadcast_count(), 3);
 
         // At t = 1.9 s: still 0 tokens -> 0 sent.
@@ -1135,12 +1143,16 @@ mod tests {
             }));
         }
 
-        // t=0: 2 sent, 3 throttled.
-        assert_eq!(shaper.tick(0).len(), 2);
+        // t=0: 1st burst token sent (spaced 500 ms from 2nd burst token).
+        assert_eq!(shaper.tick(0).len(), 1);
+        // t=500 ms: 2nd burst token sent -> 0 tokens remain, 3 still queued.
+        assert_eq!(shaper.tick(500_000).len(), 1);
+        // t=1.0 s: spacing satisfied but 0 tokens -> 3 queued items counted as throttled once.
+        assert!(shaper.tick(1_000_000).is_empty());
         assert_eq!(shaper.stats().broadcasts_throttled, 3);
 
         // Repeated ticks before token refill must NOT inflate broadcasts_throttled!
-        for t in [100_000, 500_000, 1_000_000, 1_500_000, 1_900_000] {
+        for t in [1_500_000, 1_900_000] {
             assert!(shaper.tick(t).is_empty());
         }
         assert_eq!(shaper.stats().broadcasts_throttled, 3);
@@ -8336,10 +8348,12 @@ mod tests {
         assert!(host.enqueue_link_status());
         assert!(host.enqueue_mtorr(true));
 
-        let frames = host.tick(0);
-        assert_eq!(frames.len(), 2);
+        let frames0 = host.tick(0);
+        assert_eq!(frames0.len(), 1);
+        let frames1 = host.tick(500_000);
+        assert_eq!(frames1.len(), 1);
 
-        let sp_ls = decode_spinel_frame(&frames[0]).unwrap();
+        let sp_ls = decode_spinel_frame(&frames0[0]).unwrap();
         let mac_ls = parse_frame(sp_ls.payload).unwrap();
         let dec_ls = decrypt_nwk_frame(mac_ls.payload, &TEST_NWK_KEY, Some(COORD_IEEE)).unwrap();
         assert_eq!(dec_ls.payload[0], NWK_CMD_LINK_STATUS);
@@ -8348,7 +8362,7 @@ mod tests {
             "Zigbee PRO Link Status (0x08) must use radius=1"
         );
 
-        let sp_mtorr = decode_spinel_frame(&frames[1]).unwrap();
+        let sp_mtorr = decode_spinel_frame(&frames1[0]).unwrap();
         let mac_mtorr = parse_frame(sp_mtorr.payload).unwrap();
         let dec_mtorr =
             decrypt_nwk_frame(mac_mtorr.payload, &TEST_NWK_KEY, Some(COORD_IEEE)).unwrap();
@@ -9936,5 +9950,201 @@ mod tests {
         let p2_sp = decode_spinel_frame(&poll2[0]).unwrap();
         let p2_mac = parse_frame(p2_sp.payload).expect("valid FCS");
         assert!(!p2_mac.prefix.fcf.frame_pending);
+    }
+
+    #[test]
+    fn track3_single_pass_rx_meta_real_lqi_route_discovery_and_helpers() {
+        let cfg = ZigbeeHostConfig::new(0x1A62, COORD_IEEE, TEST_NWK_KEY, 15);
+        let mut host = ZigbeeHost::new(cfg);
+
+        // 1. nwk_cipher() + seed_source_route() + is_in_registered_group()
+        let _ = host.nwk_cipher();
+        host.seed_source_route(0x4001, &[0x2001, 0x2002], 1_000);
+        assert_eq!(
+            host.source_routes().get_relays(0x4001),
+            Some(&[0x2001, 0x2002][..])
+        );
+        assert!(!host.is_in_registered_group(0x4001));
+        host.register_group(0x1001, [0x4001, 0x4002]);
+        assert!(host.is_in_registered_group(0x4001));
+
+        // 2. Single-pass handle_mac_psdu_rx_with_meta captures RxApsMeta + real LQI -> cost
+        let ls_cmd = build_link_status_cmd(
+            &[LinkStatusEntry {
+                neighbor_addr: COORDINATOR_SHORT_ADDR,
+                incoming_cost: 2,
+                outgoing_cost: 1,
+            }],
+            true,
+            true,
+        );
+        let ls_spinel = wrap_device_spinel_data(
+            0x1A62,
+            0x2001,
+            0x0015_8D00_0000_2001,
+            &TEST_NWK_KEY,
+            1,
+            NwkFrameType::Command,
+            &ls_cmd,
+        );
+        let ls_psdu = decode_spinel_frame(&ls_spinel).unwrap().payload;
+        let (ev, meta) = host
+            .handle_mac_psdu_rx_with_meta(ls_psdu, Some(130), 2_000)
+            .unwrap();
+        assert_eq!(
+            ev,
+            HostEvent::NwkCommand {
+                src_addr: 0x2001,
+                cmd_id: NWK_CMD_LINK_STATUS,
+            }
+        );
+        assert!(meta.is_none());
+        let neigh = host.neighbors().get(0x2001).unwrap();
+        assert_eq!(neigh.lqi, 130);
+        assert_eq!(neigh.incoming_cost, 3); // 120..=159 => cost 3
+
+        // ZCL ReportAttributes returns Some(RxApsMeta) with dst_endpoint & raw_zcl
+        let zcl = build_zcl_report_attributes(
+            9,
+            &[AttributeReport {
+                attr_id: ZCL_ATTR_ON_OFF,
+                value: ZclValue::Bool(true),
+            }],
+        );
+        let mut aps = ApsHeader::unicast_ha(11, 1, CLUSTER_ON_OFF, 0x33, true).encode();
+        aps.extend_from_slice(&zcl);
+        let zcl_spinel = wrap_device_spinel_data(
+            0x1A62,
+            0x2001,
+            0x0015_8D00_0000_2001,
+            &TEST_NWK_KEY,
+            2,
+            NwkFrameType::Data,
+            &aps,
+        );
+        let zcl_psdu = decode_spinel_frame(&zcl_spinel).unwrap().payload;
+        let (ev, meta) = host
+            .handle_mac_psdu_rx_with_meta(zcl_psdu, Some(210), 3_000)
+            .unwrap();
+        assert!(matches!(ev, HostEvent::AttributeReports { .. }));
+        let meta = meta.expect("ZCL AttributeReports must capture RxApsMeta");
+        assert_eq!(meta.dst_endpoint, 11);
+        assert_eq!(meta.group_id, 0);
+        assert!(!meta.was_broadcast);
+        assert_eq!(meta.raw_zcl, zcl);
+
+        // 3. RouteDiscoveryTable suppresses duplicate/higher-cost Route Request and allows strictly lower cost
+        let _ = host.tick(4_000); // drain ACK
+        let rreq_hi = build_route_request_cmd(&RouteRequestCmd {
+            options: 0,
+            route_req_id: 7,
+            dst_addr: COORDINATOR_SHORT_ADDR,
+            path_cost: 5,
+            dst_ieee: None,
+        });
+        let rreq1 = wrap_device_spinel_data(
+            0x1A62,
+            0x2001,
+            0x0015_8D00_0000_2001,
+            &TEST_NWK_KEY,
+            3,
+            NwkFrameType::Command,
+            &rreq_hi,
+        );
+        host.handle_spinel_rx(&rreq1, 5_000).unwrap();
+        assert_eq!(host.tick(5_000).len(), 1); // first seen -> Route Reply emitted
+
+        // Same req_id, same cost within 10 s -> suppressed
+        let rreq2 = wrap_device_spinel_data(
+            0x1A62,
+            0x2001,
+            0x0015_8D00_0000_2001,
+            &TEST_NWK_KEY,
+            4,
+            NwkFrameType::Command,
+            &rreq_hi,
+        );
+        host.handle_spinel_rx(&rreq2, 6_000).unwrap();
+        assert!(host.tick(6_000).is_empty());
+
+        // Same req_id, strictly lower path_cost -> Route Reply emitted
+        let rreq_lo = build_route_request_cmd(&RouteRequestCmd {
+            options: 0,
+            route_req_id: 7,
+            dst_addr: COORDINATOR_SHORT_ADDR,
+            path_cost: 2,
+            dst_ieee: None,
+        });
+        let rreq3 = wrap_device_spinel_data(
+            0x1A62,
+            0x2001,
+            0x0015_8D00_0000_2001,
+            &TEST_NWK_KEY,
+            5,
+            NwkFrameType::Command,
+            &rreq_lo,
+        );
+        host.handle_spinel_rx(&rreq3, 7_000).unwrap();
+        assert_eq!(host.tick(7_000).len(), 1);
+
+        // 4. Stale source route expires after 30 min during tick_link_status + deterministic ±1s jitter
+        host.set_link_status_jitter_us(LINK_STATUS_JITTER_US);
+        assert!(host.tick_link_status(10_000));
+        // Still within 14 s -> never fires
+        assert!(!host.tick_link_status(10_000 + LINK_STATUS_PERIOD_US - LINK_STATUS_JITTER_US - 1));
+        // At 16 s -> guaranteed to fire
+        assert!(host.tick_link_status(10_000 + LINK_STATUS_PERIOD_US + LINK_STATUS_JITTER_US));
+        // Advance > 30 min -> source route seeded at t=1_000 expires
+        assert!(host.tick_link_status(1_800_005_000));
+        assert!(host.source_routes().get_relays(0x4001).is_none());
+    }
+
+    #[test]
+    fn track3_aps_retry_pacing_source_route_failover_and_bounded_dup_table() {
+        // 1. APS retry pacing: 2 due retries emit at most 1 per tick (gated by unicast_pacing_us)
+        let mut shaper = StormShaper::new(StormShaperConfig::default());
+        shaper.enqueue_unicast(
+            0x5001,
+            1,
+            1,
+            CLUSTER_ON_OFF,
+            PROFILE_HA,
+            build_zcl_on_off(1, OnOffCmd::On),
+        );
+        shaper.enqueue_unicast(
+            0x5002,
+            1,
+            1,
+            CLUSTER_ON_OFF,
+            PROFILE_HA,
+            build_zcl_on_off(2, OnOffCmd::On),
+        );
+        assert_eq!(shaper.tick(0).len(), 1);
+        assert_eq!(shaper.tick(20_000).len(), 1);
+        // Both are due at t = 2_000_000, but pacing emits at most 1 retry per tick
+        assert_eq!(shaper.tick(2_000_000).len(), 1);
+        assert!(shaper.tick(2_010_000).is_empty());
+        assert_eq!(shaper.tick(2_020_000).len(), 1);
+
+        // 2. APS retry >= 2 triggers source_routes.failover(dst_addr) in ZigbeeHost
+        let cfg = ZigbeeHostConfig::new(0x1A62, COORD_IEEE, TEST_NWK_KEY, 15);
+        let mut host = ZigbeeHost::new(cfg);
+        host.seed_source_route(0x5100, &[0x2001], 0); // backup route
+        host.seed_source_route(0x5100, &[0x2002], 1); // primary route
+        assert_eq!(host.source_routes().get_relays(0x5100), Some(&[0x2002][..]));
+
+        host.command_unicast_zcl(0x5100, 1, CLUSTER_ON_OFF, build_zcl_on_off(1, OnOffCmd::On));
+        assert_eq!(host.tick(0).len(), 1); // initial TX (primary 0x2002)
+        assert_eq!(host.tick(1_500_000).len(), 1); // retry #1 (still primary 0x2002)
+        assert_eq!(host.source_routes().get_relays(0x5100), Some(&[0x2002][..]));
+        assert_eq!(host.tick(3_000_000).len(), 1); // retry #2 -> fails over to backup 0x2001!
+        assert_eq!(host.source_routes().get_relays(0x5100), Some(&[0x2001][..]));
+
+        // 3. Bounded 64-entry ApsDupTable caps memory on overflow
+        let mut dup = ApsDupTable::new(APS_DUP_TTL_US);
+        for i in 0..80u8 {
+            assert!(!dup.check_and_insert(0x6000, i, 1_000 + u64::from(i)));
+        }
+        assert_eq!(dup.len(), crate::aps_zcl::APS_DUP_CAP);
     }
 }

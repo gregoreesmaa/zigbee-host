@@ -350,23 +350,24 @@ pub fn encode_snapshot_into(snap: &CoordinatorSnapshot, out: &mut [u8]) -> Resul
         &snap.outgoing_aps_fc.to_le_bytes(),
     );
 
-    let mut dev_buf = [0u8; 35];
     for dev in &snap.devices {
-        dev_buf[0..8].copy_from_slice(&dev.ieee_addr.to_le_bytes());
-        dev_buf[8..10].copy_from_slice(&dev.short_addr.to_le_bytes());
-        dev_buf[10..14].copy_from_slice(&dev.incoming_nwk_fc.to_le_bytes());
-        dev_buf[14..18].copy_from_slice(&dev.incoming_aps_fc.to_le_bytes());
-        let len = if let Some(ref key) = dev.link_key {
-            dev_buf[18] = 1;
-            dev_buf[19..35].copy_from_slice(key);
-            35
+        let val_len: u16 = if dev.link_key.is_some() { 35 } else { 19 };
+        out[pos] = TAG_DEVICE_ENTRY;
+        out[pos + 1..pos + 3].copy_from_slice(&val_len.to_le_bytes());
+        pos += TLV_HEADER_LEN;
+        out[pos..pos + 8].copy_from_slice(&dev.ieee_addr.to_le_bytes());
+        out[pos + 8..pos + 10].copy_from_slice(&dev.short_addr.to_le_bytes());
+        out[pos + 10..pos + 14].copy_from_slice(&dev.incoming_nwk_fc.to_le_bytes());
+        out[pos + 14..pos + 18].copy_from_slice(&dev.incoming_aps_fc.to_le_bytes());
+        if let Some(ref key) = dev.link_key {
+            out[pos + 18] = 1;
+            out[pos + 19..pos + 35].copy_from_slice(key);
+            pos += 35;
         } else {
-            dev_buf[18] = 0;
-            19
-        };
-        write_tlv(out, &mut pos, TAG_DEVICE_ENTRY, &dev_buf[..len]);
+            out[pos + 18] = 0;
+            pos += 19;
+        }
     }
-    dev_buf.zeroize();
     debug_assert_eq!(pos, needed);
     Ok(pos)
 }
@@ -375,7 +376,9 @@ pub fn encode_snapshot_into(snap: &CoordinatorSnapshot, out: &mut [u8]) -> Resul
 pub fn encode_snapshot(snap: &CoordinatorSnapshot) -> Vec<u8> {
     let needed = snapshot_encoded_len(snap);
     let mut out = vec![0u8; needed];
-    let written = encode_snapshot_into(snap, &mut out).expect("exact pre-computed snapshot buffer");
+    let Ok(written) = encode_snapshot_into(snap, &mut out) else {
+        panic!("exact pre-computed snapshot buffer");
+    };
     out.truncate(written);
     out
 }
@@ -413,7 +416,23 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<CoordinatorSnapshot, NvError> {
     let mut outgoing_nwk_fc: Option<u32> = None;
     let mut tc_link_key: Option<[u8; 16]> = None;
     let mut outgoing_aps_fc: Option<u32> = None;
-    let mut devices = Vec::new();
+    // Pre-scan TLV headers to count device entries so `devices` never reallocates
+    // (which would copy unzeroized TCLKs into freed heap buffers).
+    let mut est_devs = 0usize;
+    let mut scan = SNAPSHOT_HEADER_LEN;
+    while scan + TLV_HEADER_LEN <= end {
+        let tag = bytes[scan];
+        let len = u16::from_le_bytes([bytes[scan + 1], bytes[scan + 2]]) as usize;
+        scan += TLV_HEADER_LEN;
+        if end - scan < len {
+            break;
+        }
+        if tag == TAG_DEVICE_ENTRY {
+            est_devs += 1;
+        }
+        scan += len;
+    }
+    let mut devices = Vec::with_capacity(est_devs);
 
     let mut pos = SNAPSHOT_HEADER_LEN;
     while pos < end {

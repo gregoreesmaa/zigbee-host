@@ -24,3 +24,11 @@ categories = ["embedded", "no-std", "network-programming"]
 lto = true
 codegen-units = 1
 opt-level = "s"
+strip = "symbols"
+panic = "abort"
+
+[profile.release.package.aes]
+opt-level = 3
+
+[profile.release.package.ieee802154-core]
+opt-level = 3

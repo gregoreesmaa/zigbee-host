@@ -24,7 +24,8 @@ use ieee802154_core::spinel::{decode_spinel_frame, encode_hdlc, HdlcDecoder, Iid
 use zigbee_ncp::ZigbeeNcp;
 use zigbee_znp::NvStore;
 
-const NV_FILE_MAGIC: [u8; 8] = *b"ZNPNV1\0\0";
+const NV_FILE_MAGIC_V1: [u8; 8] = *b"ZNPNV1\0\0";
+const NV_FILE_MAGIC_V2: [u8; 8] = *b"ZNPNV2\0\0";
 const NV_SYS_ID_INTERNAL: u8 = 0xFE;
 const NV_ITEM_TCLK_SEED: u16 = 0x0002;
 const NV_SUB_TCLK_SEED: u16 = 0x0000;
@@ -149,10 +150,12 @@ fn parse_args() -> Result<CliConfig, String> {
     })
 }
 
-/// File-backed [`NvStore`] with atomic write-and-rename persistence.
+/// File-backed [`NvStore`] with coalesced atomic write-and-rename persistence
+/// and trailing IEEE CRC32 integrity verification (`ZNPNV2\0\0`).
 struct FileNvStore {
     path: PathBuf,
     entries: BTreeMap<(u8, u16, u16), Vec<u8>>,
+    dirty: bool,
 }
 
 impl FileNvStore {
@@ -169,10 +172,20 @@ impl FileNvStore {
                 );
             }
         }
-        Ok(Self { path, entries })
+        Ok(Self {
+            path,
+            entries,
+            dirty: false,
+        })
     }
 
-    fn persist(&self) {
+    fn flush_if_dirty(&mut self) {
+        if self.dirty && self.persist() {
+            self.dirty = false;
+        }
+    }
+
+    fn persist(&self) -> bool {
         if let Some(parent) = self.path.parent() {
             if !parent.as_os_str().is_empty() {
                 let _ = fs::create_dir_all(parent);
@@ -190,13 +203,26 @@ impl FileNvStore {
                         "zigbee-ncp-host: failed to rename NV file {}: {err}",
                         self.path.display()
                     );
+                    return false;
                 }
+                if let Some(parent) = self.path.parent() {
+                    let dir_path = if parent.as_os_str().is_empty() {
+                        Path::new(".")
+                    } else {
+                        parent
+                    };
+                    if let Ok(dir) = File::open(dir_path) {
+                        let _ = dir.sync_all();
+                    }
+                }
+                true
             }
             Err(err) => {
                 eprintln!(
                     "zigbee-ncp-host: failed to write NV file {}: {err}",
                     tmp_path.display()
                 );
+                false
             }
         }
     }
@@ -213,13 +239,13 @@ impl NvStore for FileNvStore {
             return;
         }
         self.entries.insert(key, value.to_vec());
-        self.persist();
+        self.dirty = true;
     }
 
     fn delete(&mut self, sys_id: u8, item_id: u16, sub_id: u16) -> bool {
         let removed = self.entries.remove(&(sys_id, item_id, sub_id)).is_some();
         if removed {
-            self.persist();
+            self.dirty = true;
         }
         removed
     }
@@ -229,9 +255,22 @@ impl NvStore for FileNvStore {
     }
 }
 
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+        }
+    }
+    !crc
+}
+
 fn encode_nv_file(entries: &BTreeMap<(u8, u16, u16), Vec<u8>>) -> Vec<u8> {
-    let mut out = Vec::with_capacity(12 + entries.len() * 24);
-    out.extend_from_slice(&NV_FILE_MAGIC);
+    let body_entries_len: usize = entries.values().map(|v| 9 + v.len()).sum();
+    let mut out = Vec::with_capacity(12 + body_entries_len + 4);
+    out.extend_from_slice(&NV_FILE_MAGIC_V2);
     out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
     for (&(sys_id, item_id, sub_id), val) in entries {
         out.push(sys_id);
@@ -240,38 +279,63 @@ fn encode_nv_file(entries: &BTreeMap<(u8, u16, u16), Vec<u8>>) -> Vec<u8> {
         out.extend_from_slice(&(val.len() as u32).to_le_bytes());
         out.extend_from_slice(val);
     }
+    let crc = crc32_ieee(&out);
+    out.extend_from_slice(&crc.to_le_bytes());
     out
 }
 
-fn decode_nv_file(bytes: &[u8]) -> Option<BTreeMap<(u8, u16, u16), Vec<u8>>> {
-    if bytes.len() < 12 || bytes[0..8] != NV_FILE_MAGIC {
+fn decode_nv_entries(body: &[u8]) -> Option<BTreeMap<(u8, u16, u16), Vec<u8>>> {
+    if body.len() < 12 {
         return None;
     }
-    let count = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    let count = u32::from_le_bytes([body[8], body[9], body[10], body[11]]) as usize;
     let mut pos = 12usize;
     let mut map = BTreeMap::new();
     for _ in 0..count {
-        if bytes.len().saturating_sub(pos) < 9 {
+        if body.len().saturating_sub(pos) < 9 {
             return None;
         }
-        let sys_id = bytes[pos];
-        let item_id = u16::from_le_bytes([bytes[pos + 1], bytes[pos + 2]]);
-        let sub_id = u16::from_le_bytes([bytes[pos + 3], bytes[pos + 4]]);
+        let sys_id = body[pos];
+        let item_id = u16::from_le_bytes([body[pos + 1], body[pos + 2]]);
+        let sub_id = u16::from_le_bytes([body[pos + 3], body[pos + 4]]);
         let len = u32::from_le_bytes([
-            bytes[pos + 5],
-            bytes[pos + 6],
-            bytes[pos + 7],
-            bytes[pos + 8],
+            body[pos + 5],
+            body[pos + 6],
+            body[pos + 7],
+            body[pos + 8],
         ]) as usize;
         pos += 9;
-        if bytes.len().saturating_sub(pos) < len {
+        if body.len().saturating_sub(pos) < len {
             return None;
         }
-        let val = bytes[pos..pos + len].to_vec();
+        let val = body[pos..pos + len].to_vec();
         pos += len;
         map.insert((sys_id, item_id, sub_id), val);
     }
+    if pos != body.len() {
+        return None;
+    }
     Some(map)
+}
+
+fn decode_nv_file(bytes: &[u8]) -> Option<BTreeMap<(u8, u16, u16), Vec<u8>>> {
+    if bytes.len() >= 16 && bytes[0..8] == NV_FILE_MAGIC_V2 {
+        let body = &bytes[..bytes.len() - 4];
+        let stored_crc = u32::from_le_bytes([
+            bytes[bytes.len() - 4],
+            bytes[bytes.len() - 3],
+            bytes[bytes.len() - 2],
+            bytes[bytes.len() - 1],
+        ]);
+        if crc32_ieee(body) != stored_crc {
+            return None;
+        }
+        decode_nv_entries(body)
+    } else if bytes.len() >= 12 && bytes[0..8] == NV_FILE_MAGIC_V1 {
+        decode_nv_entries(bytes)
+    } else {
+        None
+    }
 }
 
 fn load_or_create_tclk_seed(nv: &mut FileNvStore) -> [u8; 32] {
@@ -452,6 +516,7 @@ fn main() {
         }
     };
     let tclk_seed = load_or_create_tclk_seed(&mut nv);
+    nv.flush_if_dirty();
 
     let (mut spinel_writer, spinel_rx) =
         match open_spinel_transport(&cfg.spinel, cfg.baud, cfg.spinel_wire_iid) {
@@ -559,6 +624,9 @@ fn main() {
 
         // 4. Advance periodic NCP timers (Link Status, StormShaper, NV snapshot flush).
         ncp.tick(now_us);
+
+        // 4b. Coalesced atomic NV persistence once per main-loop iteration before TX flush.
+        ncp.server_mut().nv_mut().flush_if_dirty();
 
         // 5. Flush outbound ZNP frames to the active TCP client.
         let znp_out = ncp.drain_znp_tx();

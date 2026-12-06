@@ -19,8 +19,8 @@ use zigbee_host::aps_zcl::{build_zcl_on_off, parse_zcl_on_off, ZDO_DEVICE_ANNCE}
 use zigbee_host::{
     build_link_status_cmd, decrypt_nwk_frame, encrypt_nwk_frame, parse_link_status_cmd,
     ApsDeliveryMode, ApsHeader, DeviceAnnce, LinkStatusEntry, NwkAuxSecHeader, NwkFrameControl,
-    NwkFrameType, NwkHeader, OnOffCmd, CLUSTER_ON_OFF, LINK_STATUS_MAX_ENTRIES,
-    LINK_STATUS_PERIOD_US, NWK_CMD_LINK_STATUS, NWK_CMD_ROUTE_RECORD,
+    NwkFrameType, NwkHeader, OnOffCmd, CLUSTER_ON_OFF, LINK_STATUS_JITTER_US,
+    LINK_STATUS_MAX_ENTRIES, LINK_STATUS_PERIOD_US, NWK_CMD_LINK_STATUS, NWK_CMD_ROUTE_RECORD,
 };
 use zigbee_ncp::ZigbeeNcp;
 use zigbee_znp::{
@@ -540,8 +540,8 @@ fn fifty_router_link_status_scale_is_valid_bounded_and_sorted() {
         "neighbor table must contain all 50 simulated FFD routers"
     );
 
-    // Advance tick() past the 15 s periodic Link Status interval.
-    let ls_tick_ts = base_ts + LINK_STATUS_PERIOD_US + 1_000;
+    // Advance tick() past the 15 s ± 1 s jittered periodic Link Status interval.
+    let ls_tick_ts = base_ts + LINK_STATUS_PERIOD_US + LINK_STATUS_JITTER_US + 1_000;
     ncp.tick(ls_tick_ts);
     let spinel_out = ncp.drain_spinel_tx();
     assert!(
@@ -778,8 +778,8 @@ fn sustained_mixed_spinel_rx_and_znp_tx_churn_200_iterations() {
     assert!(znp_frames_total >= 250);
     assert!(spinel_frames_total >= 100);
 
-    // Let all in-flight APS retries expire cleanly (4 * 1.5 s = 6 s) and confirm queues drain.
-    for _ in 0..8 {
+    // Let all in-flight APS retries expire cleanly (paced by StormShaper) and confirm queues drain.
+    for _ in 0..48 {
         now_us += 1_500_000;
         ncp.tick(now_us);
         let _ = ncp.drain_spinel_tx();

@@ -95,11 +95,12 @@ impl Aes128 {
     }
 
     /// Encrypt two independent 16-byte blocks in one batched backend call.
-    #[inline]
-    fn encrypt_two_blocks(&self, b0: [u8; 16], b1: [u8; 16]) -> ([u8; 16], [u8; 16]) {
-        let mut blocks = [GenericArray::from(b0), GenericArray::from(b1)];
+    #[inline(always)]
+    fn encrypt_two_blocks(&self, b0: &mut [u8; 16], b1: &mut [u8; 16]) {
+        let mut blocks = [GenericArray::from(*b0), GenericArray::from(*b1)];
         self.cipher.encrypt_blocks(&mut blocks);
-        (blocks[0].into(), blocks[1].into())
+        *b0 = blocks[0].into();
+        *b1 = blocks[1].into();
     }
 
     /// Encrypt and/or authenticate `payload` in place using this pre-expanded cipher.
@@ -133,12 +134,20 @@ impl Aes128BlockCipher for Aes128 {
         Aes128::encrypt_block(self, block);
     }
 
-    #[inline]
+    #[inline(always)]
     fn encrypt_two_blocks(&self, b0: &mut [u8; 16], b1: &mut [u8; 16]) {
-        let (r0, r1) = Aes128::encrypt_two_blocks(self, *b0, *b1);
-        *b0 = r0;
-        *b1 = r1;
+        Aes128::encrypt_two_blocks(self, b0, b1);
     }
+}
+
+/// Encrypt a single 16-byte block in place with a one-shot AES-128 key expansion.
+///
+/// Avoids copying raw key material while preserving RustCrypto's automatic
+/// round-key zeroization on drop.
+#[inline]
+pub fn encrypt_block_oneshot(key: &[u8; 16], block: &mut [u8; 16]) {
+    let cipher = Aes128Enc::new(GenericArray::from_slice(key));
+    cipher.encrypt_block(GenericArray::from_mut_slice(block));
 }
 
 impl KeyedAes128Cipher for Aes128 {
@@ -325,21 +334,20 @@ fn cbc_absorb_aad_leave_last<C: Aes128BlockCipher>(cipher: &C, cbc: &mut [u8; 16
 
     let first = aad.len().min(14);
     xor_into(cbc, 2, &aad[..first]);
-    let mut rest = &aad[first..];
+    let rest = &aad[first..];
     if rest.is_empty() {
         return;
     }
 
     cipher.encrypt_block(cbc);
-    while rest.len() > 16 {
-        let Some((chunk, next)) = rest.split_first_chunk::<16>() else {
-            unreachable!()
-        };
+    let full_bytes = (rest.len() - 1) & !15;
+    let (full_blocks, tail) = rest.split_at(full_bytes);
+    let (chunks, _) = full_blocks.as_chunks::<16>();
+    for chunk in chunks {
         xor_block_u32(cbc, chunk);
         cipher.encrypt_block(cbc);
-        rest = next;
     }
-    xor_into(cbc, 0, rest);
+    xor_into(cbc, 0, tail);
 }
 
 /// Absorb two concatenated AAD slices (`aad1 || aad2`, total > 0) with 2-byte big-endian length
@@ -411,8 +419,8 @@ fn cbc_mac_auth_only<C: Aes128BlockCipher>(
 /// Write `mic_len` (`4`, `8`, or `16`) bytes of `tag ^ s0` directly into `mic_out`.
 #[inline(always)]
 fn write_mic(tag: &[u8; 16], s0: &[u8; 16], mic_len: usize, mic_out: &mut [u8]) {
-    for i in 0..mic_len {
-        mic_out[i] = tag[i] ^ s0[i];
+    for (dst, (&t, &s)) in mic_out[..mic_len].iter_mut().zip(tag.iter().zip(s0.iter())) {
+        *dst = t ^ s;
     }
 }
 
@@ -431,39 +439,44 @@ fn verify_mic_ct(tag: &[u8; 16], s0: &[u8; 16], mic: &[u8]) -> bool {
 fn ctr_crypt_from<C: Aes128BlockCipher>(
     cipher: &C,
     a_base: &[u8; 16],
-    mut data: &mut [u8],
+    data: &mut [u8],
     mut counter: u16,
 ) {
     let mut b0 = [0u8; 16];
     let mut b1 = [0u8; 16];
-    while data.len() > 16 {
+    let (blocks, rem) = data.as_chunks_mut::<16>();
+    let (pairs, last_block) = blocks.as_chunks_mut::<2>();
+    for [c0, c1] in pairs {
         set_ctr_block(&mut b0, a_base, counter);
         set_ctr_block(&mut b1, a_base, counter.wrapping_add(1));
         cipher.encrypt_two_blocks(&mut b0, &mut b1);
-        let Some((chunk0, rest0)) = data.split_first_chunk_mut::<16>() else {
-            unreachable!()
-        };
-        xor_block_u32(chunk0, &b0);
-        if rest0.len() >= 16 {
-            let Some((chunk1, rest1)) = rest0.split_first_chunk_mut::<16>() else {
-                unreachable!()
-            };
-            xor_block_u32(chunk1, &b1);
-            data = rest1;
-        } else {
-            for (dst, &k) in rest0.iter_mut().zip(b1.iter()) {
-                *dst ^= k;
-            }
-            data = &mut [];
-        }
+        xor_block_u32(c0, &b0);
+        xor_block_u32(c1, &b1);
         counter = counter.wrapping_add(2);
     }
-    if !data.is_empty() {
-        set_ctr_block(&mut b0, a_base, counter);
-        cipher.encrypt_block(&mut b0);
-        for (dst, &k) in data.iter_mut().zip(b0.iter()) {
-            *dst ^= k;
+    match (last_block.first_mut(), rem.is_empty()) {
+        (Some(c0), false) => {
+            set_ctr_block(&mut b0, a_base, counter);
+            set_ctr_block(&mut b1, a_base, counter.wrapping_add(1));
+            cipher.encrypt_two_blocks(&mut b0, &mut b1);
+            xor_block_u32(c0, &b0);
+            for (dst, &k) in rem.iter_mut().zip(b1.iter()) {
+                *dst ^= k;
+            }
         }
+        (Some(c0), true) => {
+            set_ctr_block(&mut b0, a_base, counter);
+            cipher.encrypt_block(&mut b0);
+            xor_block_u32(c0, &b0);
+        }
+        (None, false) => {
+            set_ctr_block(&mut b0, a_base, counter);
+            cipher.encrypt_block(&mut b0);
+            for (dst, &k) in rem.iter_mut().zip(b0.iter()) {
+                *dst ^= k;
+            }
+        }
+        (None, true) => {}
     }
     b0.zeroize();
     b1.zeroize();
@@ -516,17 +529,15 @@ pub fn ccm_star_encrypt_with_backend<C: Aes128BlockCipher>(
         }
 
         let mut counter = 2u16;
-        let mut rem = payload;
-        while rem.len() > 16 {
-            let Some((chunk, next_rem)) = rem.split_first_chunk_mut::<16>() else {
-                unreachable!()
-            };
+        let full_bytes = (payload.len() - 1) & !15;
+        let (full_blocks, rem) = payload.split_at_mut(full_bytes);
+        let (chunks, _) = full_blocks.as_chunks_mut::<16>();
+        for chunk in chunks {
             xor_block_u32(&mut cbc, chunk);
             xor_block_u32(chunk, &ks);
             set_ctr_block(&mut ks, &a_base, counter);
             cipher.encrypt_two_blocks(&mut cbc, &mut ks);
             counter = counter.wrapping_add(1);
-            rem = next_rem;
         }
         for (i, b) in rem.iter_mut().enumerate() {
             let pt = *b;
@@ -648,17 +659,15 @@ pub fn ccm_star_decrypt_with_backend<C: Aes128BlockCipher>(
         }
 
         let mut counter = 2u16;
-        let mut rem = &mut payload[..];
-        while rem.len() > 16 {
-            let Some((chunk, next_rem)) = rem.split_first_chunk_mut::<16>() else {
-                unreachable!()
-            };
+        let full_bytes = (payload.len() - 1) & !15;
+        let (full_blocks, rem) = payload.split_at_mut(full_bytes);
+        let (chunks, _) = full_blocks.as_chunks_mut::<16>();
+        for chunk in chunks {
             xor_block_u32(chunk, &ks);
             xor_block_u32(&mut cbc, chunk);
             set_ctr_block(&mut ks, &a_base, counter);
             cipher.encrypt_two_blocks(&mut cbc, &mut ks);
             counter = counter.wrapping_add(1);
-            rem = next_rem;
         }
         for (i, b) in rem.iter_mut().enumerate() {
             let pt = *b ^ ks[i];
@@ -761,6 +770,13 @@ mod tests {
         let aes = Aes128::new(&key);
         aes.encrypt_block(&mut block);
         assert_eq!(block, expected);
+
+        let mut oneshot_block: [u8; 16] = [
+            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+            0xee, 0xff,
+        ];
+        encrypt_block_oneshot(&key, &mut oneshot_block);
+        assert_eq!(oneshot_block, expected);
     }
 
     #[test]
@@ -780,6 +796,13 @@ mod tests {
         let aes = Aes128::new(&key);
         aes.encrypt_block(&mut block);
         assert_eq!(block, expected);
+
+        let mut oneshot_block: [u8; 16] = [
+            0x32, 0x43, 0xf6, 0xa8, 0x88, 0x5a, 0x30, 0x8d, 0x31, 0x31, 0x98, 0xa2, 0xe0, 0x37,
+            0x07, 0x34,
+        ];
+        encrypt_block_oneshot(&key, &mut oneshot_block);
+        assert_eq!(oneshot_block, expected);
     }
 
     #[test]
@@ -1095,7 +1118,8 @@ mod tests {
             0xee, 0xff,
         ];
 
-        let (o0, o1) = aes.encrypt_two_blocks(b0, b1);
+        let (mut o0, mut o1) = (b0, b1);
+        aes.encrypt_two_blocks(&mut o0, &mut o1);
         aes.encrypt_block(&mut b0);
         aes.encrypt_block(&mut b1);
         assert_eq!(o0, b0);

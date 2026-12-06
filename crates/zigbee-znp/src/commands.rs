@@ -234,25 +234,24 @@ impl ZdoDeviceState {
 // ---------------------------------------------------------------------------
 
 struct Reader<'a> {
-    buf: &'a [u8],
-    pos: usize,
+    rem: &'a [u8],
 }
 
 impl<'a> Reader<'a> {
     #[inline]
     const fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
+        Self { rem: buf }
     }
 
     #[inline]
     const fn remaining(&self) -> usize {
-        self.buf.len().saturating_sub(self.pos)
+        self.rem.len()
     }
 
     #[inline]
     fn read_u8(&mut self) -> Result<u8, CodecError> {
-        let b = *self.buf.get(self.pos).ok_or(CodecError::Truncated)?;
-        self.pos += 1;
+        let (&b, rest) = self.rem.split_first().ok_or(CodecError::Truncated)?;
+        self.rem = rest;
         Ok(b)
     }
 
@@ -263,39 +262,38 @@ impl<'a> Reader<'a> {
 
     #[inline]
     fn read_u16(&mut self) -> Result<u16, CodecError> {
-        let bytes = self.read_bytes(2)?;
-        Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
+        Ok(u16::from_le_bytes(self.read_array::<2>()?))
     }
 
     #[inline]
     fn read_u32(&mut self) -> Result<u32, CodecError> {
-        let bytes = self.read_bytes(4)?;
-        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        Ok(u32::from_le_bytes(self.read_array::<4>()?))
     }
 
     #[inline]
     fn read_array<const N: usize>(&mut self) -> Result<[u8; N], CodecError> {
-        let bytes = self.read_bytes(N)?;
-        let mut out = [0u8; N];
-        out.copy_from_slice(bytes);
-        Ok(out)
+        let (&arr, rest) = self
+            .rem
+            .split_first_chunk::<N>()
+            .ok_or(CodecError::Truncated)?;
+        self.rem = rest;
+        Ok(arr)
     }
 
     #[inline]
     fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], CodecError> {
-        let end = self.pos.checked_add(len).ok_or(CodecError::InvalidLength)?;
-        if end > self.buf.len() {
-            return Err(CodecError::Truncated);
-        }
-        let slice = &self.buf[self.pos..end];
-        self.pos = end;
-        Ok(slice)
+        let (head, rest) = self
+            .rem
+            .split_at_checked(len)
+            .ok_or(CodecError::Truncated)?;
+        self.rem = rest;
+        Ok(head)
     }
 
     #[inline]
     fn read_rest(&mut self) -> &'a [u8] {
-        let slice = &self.buf[self.pos..];
-        self.pos = self.buf.len();
+        let slice = self.rem;
+        self.rem = &[];
         slice
     }
 }

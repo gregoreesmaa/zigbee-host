@@ -196,10 +196,7 @@ impl MtFrame {
 
         let len_u8 = payload_len as u8;
         let cmd0 = self.cmd0();
-        let mut fcs = len_u8 ^ cmd0 ^ self.cmd1;
-        for &b in &self.payload {
-            fcs ^= b;
-        }
+        let fcs = xor_bytes(len_u8 ^ cmd0 ^ self.cmd1, &self.payload);
 
         out[0] = SOF;
         out[1] = len_u8;
@@ -228,32 +225,39 @@ impl MtFrame {
     /// [`MAX_PAYLOAD_LEN`] bytes so this method never panics.
     pub fn encode(&self) -> Vec<u8> {
         let payload_len = self.payload.len().min(MAX_PAYLOAD_LEN);
+        let payload = &self.payload[..payload_len];
         let len_u8 = payload_len as u8;
         let cmd0 = self.cmd0();
-        let mut fcs = len_u8 ^ cmd0 ^ self.cmd1;
+        let fcs = xor_bytes(len_u8 ^ cmd0 ^ self.cmd1, payload);
 
         let mut buf = Vec::with_capacity(payload_len + MIN_FRAME_LEN);
-        buf.push(SOF);
-        buf.push(len_u8);
-        buf.push(cmd0);
-        buf.push(self.cmd1);
-        for &b in &self.payload[..payload_len] {
-            fcs ^= b;
-            buf.push(b);
-        }
+        buf.extend_from_slice(&[SOF, len_u8, cmd0, self.cmd1]);
+        buf.extend_from_slice(payload);
         buf.push(fcs);
         buf
     }
 }
 
+/// Word-wide XOR fold over `bytes`, starting from `acc`.
+#[inline]
+fn xor_bytes(mut acc: u8, bytes: &[u8]) -> u8 {
+    let (chunks, remainder) = bytes.as_chunks::<4>();
+    let mut word = 0u32;
+    for &chunk in chunks {
+        word ^= u32::from_ne_bytes(chunk);
+    }
+    let folded = word ^ (word >> 16);
+    acc ^= (folded ^ (folded >> 8)) as u8;
+    for &b in remainder {
+        acc ^= b;
+    }
+    acc
+}
+
 /// Compute XOR frame check sequence over `len`, `cmd0`, `cmd1`, and `payload`.
 #[inline]
 pub fn compute_fcs(len: u8, cmd0: u8, cmd1: u8, payload: &[u8]) -> u8 {
-    let mut fcs = len ^ cmd0 ^ cmd1;
-    for &b in payload {
-        fcs ^= b;
-    }
-    fcs
+    xor_bytes(len ^ cmd0 ^ cmd1, payload)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -280,9 +284,6 @@ pub struct MtFrameDecoder {
     cmd1: u8,
     fcs: u8,
     payload: Vec<u8>,
-    /// Raw bytes accumulated since the current SOF (excluding the leading SOF)
-    /// for lossless resynchronization on error.
-    raw_since_sof: Vec<u8>,
     bad_fcs_count: u64,
     resync_count: u64,
 }
@@ -303,7 +304,6 @@ impl MtFrameDecoder {
             cmd1: 0,
             fcs: 0,
             payload: Vec::new(),
-            raw_since_sof: Vec::new(),
             bad_fcs_count: 0,
             resync_count: 0,
         }
@@ -317,7 +317,6 @@ impl MtFrameDecoder {
         self.cmd1 = 0;
         self.fcs = 0;
         self.payload.clear();
-        self.raw_since_sof.clear();
     }
 
     /// Number of frames rejected due to an invalid FCS.
@@ -342,17 +341,45 @@ impl MtFrameDecoder {
     /// Feed a slice of bytes into the decoder, returning all complete valid frames.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<MtFrame> {
         let mut frames = Vec::new();
-        for &b in bytes {
-            self.feed_byte_into(b, &mut frames);
-        }
+        self.feed_slice_into(bytes, &mut frames);
         frames
+    }
+
+    fn feed_slice_into(&mut self, mut rem: &[u8], out: &mut Vec<MtFrame>) {
+        while !rem.is_empty() {
+            match self.state {
+                DecoderState::WaitSof => {
+                    if let Some(pos) = rem.iter().position(|&b| b == SOF) {
+                        self.state = DecoderState::ReadLen;
+                        rem = &rem[pos + 1..];
+                    } else {
+                        break;
+                    }
+                }
+                DecoderState::ReadPayload => {
+                    let needed = self.expected_len.saturating_sub(self.payload.len());
+                    let take = needed.min(rem.len());
+                    let chunk = &rem[..take];
+                    self.payload.extend_from_slice(chunk);
+                    self.fcs = xor_bytes(self.fcs, chunk);
+                    rem = &rem[take..];
+                    if self.payload.len() >= self.expected_len {
+                        self.state = DecoderState::ReadFcs;
+                    }
+                }
+                _ => {
+                    let byte = rem[0];
+                    rem = &rem[1..];
+                    self.feed_byte_into(byte, out);
+                }
+            }
+        }
     }
 
     fn feed_byte_into(&mut self, byte: u8, out: &mut Vec<MtFrame>) {
         match self.state {
             DecoderState::WaitSof => {
                 if byte == SOF {
-                    self.raw_since_sof.clear();
                     self.state = DecoderState::ReadLen;
                 }
             }
@@ -361,23 +388,20 @@ impl MtFrameDecoder {
                     self.resync_count = self.resync_count.saturating_add(1);
                     if byte == SOF {
                         // Treat this byte as a fresh SOF.
-                        self.raw_since_sof.clear();
                         self.state = DecoderState::ReadLen;
                     } else {
                         self.reset();
                     }
                 } else {
-                    self.raw_since_sof.push(byte);
                     self.expected_len = usize::from(byte);
                     self.fcs = byte;
                     self.state = DecoderState::ReadCmd0;
                 }
             }
             DecoderState::ReadCmd0 => {
-                self.raw_since_sof.push(byte);
                 if MtCmdType::from_cmd0(byte).is_none() {
                     self.resync_count = self.resync_count.saturating_add(1);
-                    self.resync_from_buffer(out);
+                    self.resync_from_buffer(byte, out);
                 } else {
                     self.cmd0 = byte;
                     self.fcs ^= byte;
@@ -385,7 +409,6 @@ impl MtFrameDecoder {
                 }
             }
             DecoderState::ReadCmd1 => {
-                self.raw_since_sof.push(byte);
                 self.cmd1 = byte;
                 self.fcs ^= byte;
                 self.payload.clear();
@@ -397,7 +420,6 @@ impl MtFrameDecoder {
                 }
             }
             DecoderState::ReadPayload => {
-                self.raw_since_sof.push(byte);
                 self.fcs ^= byte;
                 self.payload.push(byte);
                 if self.payload.len() >= self.expected_len {
@@ -405,7 +427,6 @@ impl MtFrameDecoder {
                 }
             }
             DecoderState::ReadFcs => {
-                self.raw_since_sof.push(byte);
                 if byte == self.fcs {
                     if let Some(cmd_type) = MtCmdType::from_cmd0(self.cmd0) {
                         let subsys = MtSubsys::from_cmd0(self.cmd0);
@@ -418,20 +439,37 @@ impl MtFrameDecoder {
                 }
                 self.bad_fcs_count = self.bad_fcs_count.saturating_add(1);
                 self.resync_count = self.resync_count.saturating_add(1);
-                self.resync_from_buffer(out);
+                self.resync_from_buffer(byte, out);
             }
         }
     }
 
-    /// Search `raw_since_sof` for an embedded `SOF` and replay any trailing bytes.
-    fn resync_from_buffer(&mut self, out: &mut Vec<MtFrame>) {
-        let mut replay = core::mem::take(&mut self.raw_since_sof);
-        self.reset();
-        if let Some(pos) = replay.iter().position(|&b| b == SOF) {
-            let tail: Vec<u8> = replay.drain(pos..).collect();
-            for b in tail {
-                self.feed_byte_into(b, out);
+    /// Reconstruct bytes received since the current `SOF` into a stack buffer,
+    /// search for an embedded `SOF`, and replay any trailing bytes.
+    #[cold]
+    fn resync_from_buffer(&mut self, bad_byte: u8, out: &mut Vec<MtFrame>) {
+        let mut buf = [0u8; MAX_FRAME_LEN];
+        let mut len = 0usize;
+        match self.state {
+            DecoderState::ReadCmd0 => {
+                buf[0] = self.expected_len as u8;
+                buf[1] = bad_byte;
+                len = 2;
             }
+            DecoderState::ReadFcs => {
+                buf[0] = self.expected_len as u8;
+                buf[1] = self.cmd0;
+                buf[2] = self.cmd1;
+                let payload_len = self.payload.len().min(MAX_PAYLOAD_LEN);
+                buf[3..3 + payload_len].copy_from_slice(&self.payload[..payload_len]);
+                buf[3 + payload_len] = bad_byte;
+                len = 4 + payload_len;
+            }
+            _ => {}
+        }
+        self.reset();
+        if let Some(pos) = buf[..len].iter().position(|&b| b == SOF) {
+            self.feed_slice_into(&buf[pos..len], out);
         }
     }
 }
@@ -524,5 +562,15 @@ mod tests {
         let frames = dec.feed(&stream);
         assert_eq!(frames, vec![valid]);
         assert_eq!(dec.bad_fcs_count(), 1);
+    }
+
+    #[test]
+    fn xor_bytes_matches_scalar_for_all_alignments() {
+        let data: Vec<u8> = (0u8..=33).map(|i| i.wrapping_mul(37) ^ 0x5A).collect();
+        for len in 0..=data.len() {
+            let slice = &data[..len];
+            let scalar = slice.iter().fold(0xA5u8, |acc, &b| acc ^ b);
+            assert_eq!(xor_bytes(0xA5, slice), scalar);
+        }
     }
 }

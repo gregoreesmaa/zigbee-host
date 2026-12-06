@@ -14,8 +14,9 @@ categories = ["embedded", "no-std", "network-programming"]
 crate-type = ["rlib"]
 
 [features]
-default = ["ffi"]
+default = ["ffi", "ffi-nv-fallback"]
 ffi = []
+ffi-nv-fallback = []
 std = []
 
 [[bin]]

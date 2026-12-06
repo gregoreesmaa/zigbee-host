@@ -96,6 +96,15 @@ pub trait NvStore {
     /// Fetch the full byte value for `(sys_id, item_id, sub_id)`, if present.
     fn get(&self, sys_id: u8, item_id: u16, sub_id: u16) -> Option<Vec<u8>>;
 
+    /// Copy up to `out.len()` bytes of `(sys_id, item_id, sub_id)` into `out`,
+    /// returning the full stored byte length if present.
+    fn get_into(&self, sys_id: u8, item_id: u16, sub_id: u16, out: &mut [u8]) -> Option<usize> {
+        let data = self.get(sys_id, item_id, sub_id)?;
+        let n = data.len().min(out.len());
+        out[..n].copy_from_slice(&data[..n]);
+        Some(data.len())
+    }
+
     /// Insert or replace `(sys_id, item_id, sub_id)` with `value`.
     fn set(&mut self, sys_id: u8, item_id: u16, sub_id: u16, value: &[u8]);
 
@@ -131,10 +140,24 @@ pub trait NvStore {
     }
 }
 
+#[inline]
+const fn pack_key(sys_id: u8, item_id: u16, sub_id: u16) -> u64 {
+    ((sys_id as u64) << 32) | ((item_id as u64) << 16) | (sub_id as u64)
+}
+
+#[inline]
+const fn unpack_key(key: u64) -> (u8, u16, u16) {
+    (
+        ((key >> 32) & 0xFF) as u8,
+        ((key >> 16) & 0xFFFF) as u16,
+        (key & 0xFFFF) as u16,
+    )
+}
+
 /// Pure-Rust `BTreeMap`-backed [`NvStore`] implementation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InMemoryNvStore {
-    entries: BTreeMap<(u8, u16, u16), Vec<u8>>,
+    entries: BTreeMap<u64, Vec<u8>>,
 }
 
 impl InMemoryNvStore {
@@ -156,27 +179,45 @@ impl InMemoryNvStore {
     }
 
     /// Iterate over all `(sys_id, item_id, sub_id)` entries and their byte slices.
-    pub fn iter(&self) -> impl Iterator<Item = (&(u8, u16, u16), &[u8])> {
-        self.entries.iter().map(|(k, v)| (k, v.as_slice()))
+    pub fn iter(&self) -> impl Iterator<Item = ((u8, u16, u16), &[u8])> {
+        self.entries
+            .iter()
+            .map(|(&k, v)| (unpack_key(k), v.as_slice()))
     }
 }
 
 impl NvStore for InMemoryNvStore {
     fn get(&self, sys_id: u8, item_id: u16, sub_id: u16) -> Option<Vec<u8>> {
-        self.entries.get(&(sys_id, item_id, sub_id)).cloned()
+        self.entries.get(&pack_key(sys_id, item_id, sub_id)).cloned()
+    }
+
+    fn get_into(&self, sys_id: u8, item_id: u16, sub_id: u16, out: &mut [u8]) -> Option<usize> {
+        let data = self.entries.get(&pack_key(sys_id, item_id, sub_id))?;
+        let n = data.len().min(out.len());
+        out[..n].copy_from_slice(&data[..n]);
+        Some(data.len())
     }
 
     fn set(&mut self, sys_id: u8, item_id: u16, sub_id: u16, value: &[u8]) {
         self.entries
-            .insert((sys_id, item_id, sub_id), value.to_vec());
+            .entry(pack_key(sys_id, item_id, sub_id))
+            .and_modify(|v| {
+                v.clear();
+                v.extend_from_slice(value);
+            })
+            .or_insert_with(|| value.to_vec());
     }
 
     fn delete(&mut self, sys_id: u8, item_id: u16, sub_id: u16) -> bool {
-        self.entries.remove(&(sys_id, item_id, sub_id)).is_some()
+        self.entries
+            .remove(&pack_key(sys_id, item_id, sub_id))
+            .is_some()
     }
 
     fn len(&self, sys_id: u8, item_id: u16, sub_id: u16) -> Option<usize> {
-        self.entries.get(&(sys_id, item_id, sub_id)).map(Vec::len)
+        self.entries
+            .get(&pack_key(sys_id, item_id, sub_id))
+            .map(Vec::len)
     }
 }
 
@@ -199,5 +240,33 @@ mod tests {
         assert!(store.delete_osal(NV_PANID));
         assert!(!store.delete_osal(NV_PANID));
         assert_eq!(store.get_osal(NV_PANID), None);
+    }
+
+    #[test]
+    fn get_into_and_iter_roundtrip() {
+        let mut store = InMemoryNvStore::new();
+        store.set(NV_SYS_ID_ZSTACK, EX_TCLK_TABLE, 0x0042, &[1, 2, 3, 4, 5]);
+
+        let mut small = [0u8; 3];
+        assert_eq!(
+            store.get_into(NV_SYS_ID_ZSTACK, EX_TCLK_TABLE, 0x0042, &mut small),
+            Some(5)
+        );
+        assert_eq!(small, [1, 2, 3]);
+
+        // Overwrite in place (reuses capacity) and verify updated value.
+        store.set(NV_SYS_ID_ZSTACK, EX_TCLK_TABLE, 0x0042, &[9, 8]);
+        let mut exact = [0u8; 4];
+        assert_eq!(
+            store.get_into(NV_SYS_ID_ZSTACK, EX_TCLK_TABLE, 0x0042, &mut exact),
+            Some(2)
+        );
+        assert_eq!(&exact[..2], &[9, 8]);
+
+        let items: Vec<_> = store.iter().collect();
+        assert_eq!(
+            items,
+            alloc::vec![((NV_SYS_ID_ZSTACK, EX_TCLK_TABLE, 0x0042), &[9u8, 8][..])]
+        );
     }
 }

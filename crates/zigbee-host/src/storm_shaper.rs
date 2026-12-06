@@ -23,6 +23,8 @@ pub const DEFAULT_VERIFICATION_STAGGER_US: u64 = 25_000;
 /// Maximum time to wait for a ZCL `ReadAttributesResponse` after a verification probe's APS ACK
 /// before expiring the stale `PendingVerification` entry (`2_000_000` us = 2 s).
 pub const DEFAULT_VERIFICATION_TIMEOUT_US: u64 = 2_000_000;
+/// Minimum inter-broadcast spacing (`500_000` us = 500 ms = `nwkPassiveAckTimeout`).
+pub const MIN_BROADCAST_SPACING_US: u64 = 500_000;
 
 /// Configuration for [`StormShaper`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,12 +186,15 @@ pub(crate) enum HostScheduledTx {
     GroupcastOnOff { group_id: u16, on: bool },
     InFlightUnicast { dst_addr: u16, aps_counter: u8 },
     Broadcast(BroadcastTx),
+    /// Trigger source-route failover for `dst_addr` (on APS retry >= 2 or TX exhaustion).
+    RouteFailover(u16),
 }
 
 trait ScheduledSink {
     fn push_groupcast(&mut self, group_id: u16, on: bool);
     fn push_broadcast(&mut self, tx: BroadcastTx);
     fn push_unicast_retry(&mut self, tx: &UnicastTx);
+    fn on_route_failover(&mut self, dst_addr: u16);
     fn insert_and_push_unicast(
         &mut self,
         in_flight: &mut FxHashMap<(u16, u8), UnicastTx>,
@@ -212,6 +217,9 @@ impl ScheduledSink for Vec<ScheduledTx> {
     fn push_unicast_retry(&mut self, tx: &UnicastTx) {
         self.push(ScheduledTx::Unicast(tx.clone()));
     }
+
+    #[inline]
+    fn on_route_failover(&mut self, _dst_addr: u16) {}
 
     #[inline]
     fn insert_and_push_unicast(
@@ -241,6 +249,11 @@ impl ScheduledSink for Vec<HostScheduledTx> {
             dst_addr: tx.dst_addr,
             aps_counter: tx.aps_counter,
         });
+    }
+
+    #[inline]
+    fn on_route_failover(&mut self, dst_addr: u16) {
+        self.push(HostScheduledTx::RouteFailover(dst_addr));
     }
 
     #[inline]
@@ -376,7 +389,7 @@ impl SmallGroupList {
 /// Small inline open-addressed map for pending `OnOff` commands in the current coalescing window.
 ///
 /// Handles up to 32 distinct lights in a 64-slot L1-resident table with O(N) drain/reset,
-/// automatically spilling to `FxHashMap` if a single window exceeds 32 lights.
+/// automatically spilling to `Vec<(u16, bool)>` if a single window exceeds 32 lights.
 #[derive(Clone, Debug)]
 pub(crate) struct PendingOnOffMap {
     keys: [u16; 64],
@@ -385,7 +398,7 @@ pub(crate) struct PendingOnOffMap {
     occupied: [u8; 32],
     pub(crate) occupied_len: usize,
     pub(crate) active_len: usize,
-    pub(crate) overflow: FxHashMap<u16, bool>,
+    pub(crate) overflow: Vec<(u16, bool)>,
 }
 
 impl Default for PendingOnOffMap {
@@ -396,7 +409,7 @@ impl Default for PendingOnOffMap {
             occupied: [0; 32],
             occupied_len: 0,
             active_len: 0,
-            overflow: FxHashMap::default(),
+            overflow: Vec::new(),
         }
     }
 }
@@ -412,10 +425,20 @@ impl PendingOnOffMap {
         self.active_len == 0 && self.overflow.is_empty()
     }
 
+    fn insert_overflow(&mut self, addr: u16, on: bool) -> bool {
+        if let Some(entry) = self.overflow.iter_mut().find(|(k, _)| *k == addr) {
+            entry.1 = on;
+            true
+        } else {
+            self.overflow.push((addr, on));
+            false
+        }
+    }
+
     #[inline]
     pub(crate) fn insert(&mut self, addr: u16, on: bool) -> bool {
         if !self.overflow.is_empty() {
-            return self.overflow.insert(addr, on).is_some();
+            return self.insert_overflow(addr, on);
         }
         let val = if on { 2 } else { 1 };
         let mut slot = Self::slot_for(addr);
@@ -431,7 +454,7 @@ impl PendingOnOffMap {
                 }
                 if self.occupied_len == 32 {
                     self.spill_to_overflow();
-                    return self.overflow.insert(addr, on).is_some();
+                    return self.insert_overflow(addr, on);
                 }
                 self.keys[slot] = addr;
                 self.states[slot] = val;
@@ -454,7 +477,9 @@ impl PendingOnOffMap {
 
     pub(crate) fn remove(&mut self, addr: u16) {
         if !self.overflow.is_empty() {
-            self.overflow.remove(&addr);
+            if let Some(pos) = self.overflow.iter().position(|(k, _)| *k == addr) {
+                self.overflow.swap_remove(pos);
+            }
             return;
         }
         if self.active_len == 0 {
@@ -483,14 +508,15 @@ impl PendingOnOffMap {
 
     #[cold]
     fn spill_to_overflow(&mut self) {
+        self.overflow.reserve(self.active_len + 1);
         for &slot in &self.occupied[..self.occupied_len] {
             let idx = usize::from(slot);
             let st = self.states[idx];
             self.states[idx] = 0;
             if st == 2 {
-                self.overflow.insert(self.keys[idx], true);
+                self.overflow.push((self.keys[idx], true));
             } else if st == 1 {
-                self.overflow.insert(self.keys[idx], false);
+                self.overflow.push((self.keys[idx], false));
             }
         }
         self.occupied_len = 0;
@@ -500,7 +526,7 @@ impl PendingOnOffMap {
     #[inline]
     fn drain_split(&mut self, off_out: &mut Vec<u16>, on_out: &mut Vec<u16>) {
         if !self.overflow.is_empty() {
-            for (addr, on) in core::mem::take(&mut self.overflow) {
+            for (addr, on) in self.overflow.drain(..) {
                 if on {
                     on_out.push(addr);
                 } else {
@@ -568,9 +594,8 @@ fn group_safe_two_pointer(
             {
                 return false;
             }
-            if in_flight.values().any(|tx| {
-                tx.dst_addr == m
-                    && tx.cluster_id == CLUSTER_ON_OFF
+            if in_flight.range((m, 0)..=(m, u8::MAX)).any(|(_, tx)| {
+                tx.cluster_id == CLUSTER_ON_OFF
                     && tx.dst_ep == 1
                     && tx.last_tx_us >= updated_at_us
             }) {
@@ -608,12 +633,50 @@ fn remove_sorted_in_place(targets: &mut Vec<u16>, to_remove: &[u16]) {
     targets.truncate(write);
 }
 
+/// O(log N) removal of all `in_flight` entries for `addr` matching `pred` (zero heap allocs).
+fn remove_in_flight_for_addr(
+    in_flight: &mut FxHashMap<(u16, u8), UnicastTx>,
+    next_in_flight_timeout_us: &mut u64,
+    addr: u16,
+    pred: impl Fn(&UnicastTx) -> bool,
+) {
+    if in_flight.is_empty() {
+        return;
+    }
+    loop {
+        let mut counters = [0u8; 8];
+        let mut n = 0usize;
+        for (&(_, cnt), tx) in in_flight.range((addr, 0)..=(addr, u8::MAX)) {
+            if pred(tx) {
+                counters[n] = cnt;
+                n += 1;
+                if n == counters.len() {
+                    break;
+                }
+            }
+        }
+        if n == 0 {
+            break;
+        }
+        for &cnt in &counters[..n] {
+            in_flight.remove(&(addr, cnt));
+        }
+        if n < counters.len() {
+            break;
+        }
+    }
+    if in_flight.is_empty() {
+        *next_in_flight_timeout_us = u64::MAX;
+    }
+}
+
 /// Zigbee Burst & Storm Shaper.
 #[derive(Clone, Debug)]
 pub struct StormShaper {
     config: StormShaperConfig,
     broadcast_bucket: BroadcastTokenBucket,
     broadcast_queue: VecDeque<QueuedBroadcast>,
+    last_broadcast_tx_us: Option<u64>,
     /// Registered Zigbee groups: `group_id -> sorted, deduped member short addresses`.
     groups: FxHashMap<u16, Vec<u16>>,
     /// Reverse index: `member short address -> registered group_ids`.
@@ -658,6 +721,7 @@ impl StormShaper {
             ),
             config,
             broadcast_queue: VecDeque::new(),
+            last_broadcast_tx_us: None,
             groups: FxHashMap::default(),
             member_to_groups: FxHashMap::default(),
             known_light_states: FxHashMap::default(),
@@ -698,6 +762,11 @@ impl StormShaper {
 
     pub fn queued_unicast_count(&self) -> usize {
         self.unicast_queue.len()
+    }
+
+    /// Return `true` if `short_addr` belongs to at least one registered Zigbee group.
+    pub fn is_in_registered_group(&self, short_addr: u16) -> bool {
+        self.member_to_groups.contains_key(&short_addr)
     }
 
     /// Register a Zigbee Group and its member short addresses for automatic burst coalescing.
@@ -845,14 +914,12 @@ impl StormShaper {
     }
 
     fn cancel_on_off_unicasts(&mut self, short_addr: u16) {
-        if !self.in_flight.is_empty() {
-            self.in_flight.retain(|_, tx| {
-                !(tx.dst_addr == short_addr && tx.cluster_id == CLUSTER_ON_OFF && tx.dst_ep == 1)
-            });
-            if self.in_flight.is_empty() {
-                self.next_in_flight_timeout_us = u64::MAX;
-            }
-        }
+        remove_in_flight_for_addr(
+            &mut self.in_flight,
+            &mut self.next_in_flight_timeout_us,
+            short_addr,
+            |tx| tx.cluster_id == CLUSTER_ON_OFF && tx.dst_ep == 1,
+        );
         if !self.unicast_queue.is_empty() {
             self.unicast_queue.retain(|tx| {
                 !(tx.dst_addr == short_addr && tx.cluster_id == CLUSTER_ON_OFF && tx.dst_ep == 1)
@@ -923,14 +990,12 @@ impl StormShaper {
     ) {
         // Supersede any un-ACKed in-flight transaction to the same endpoint & cluster so stale
         // retries cannot rubber-band sliders or reverse newer commands.
-        if !self.in_flight.is_empty() {
-            self.in_flight.retain(|_, tx| {
-                !(tx.dst_addr == dst_addr && tx.dst_ep == dst_ep && tx.cluster_id == cluster_id)
-            });
-            if self.in_flight.is_empty() {
-                self.next_in_flight_timeout_us = u64::MAX;
-            }
-        }
+        remove_in_flight_for_addr(
+            &mut self.in_flight,
+            &mut self.next_in_flight_timeout_us,
+            dst_addr,
+            |tx| tx.dst_ep == dst_ep && tx.cluster_id == cluster_id,
+        );
         if cluster_id == CLUSTER_ON_OFF && dst_ep == 1 && !self.pending_verifications.is_empty() {
             let before = self.pending_verifications.len();
             self.pending_verifications
@@ -1040,24 +1105,42 @@ impl StormShaper {
             }
         }
 
-        // 2. Check in-flight APS unicasts for retry timeouts in a single pass (O(1) gated).
+        // 2. Check in-flight APS unicasts for retry timeouts in a single pass (O(1) gated),
+        //    pacing retries via `can_send_unicast` (at most 1 retry per tick) so bursts never
+        //    starve concurrent Thread CSL windows.
+        let mut can_send_unicast = match self.last_unicast_tx_us {
+            None => true,
+            Some(last) => now_us.saturating_sub(last) >= self.config.unicast_pacing_us,
+        };
         if !self.in_flight.is_empty() && now_us >= self.next_in_flight_timeout_us {
             let ack_timeout_us = self.config.aps_ack_timeout_us;
             let max_retries = self.config.max_aps_retries;
             let stats = &mut self.stats;
             let pending_verifications = &mut self.pending_verifications;
+            let last_unicast_tx_us = &mut self.last_unicast_tx_us;
             let mut next_timeout = u64::MAX;
             self.in_flight.retain(|_, tx| {
                 if now_us.saturating_sub(tx.last_tx_us) >= ack_timeout_us {
                     if tx.retries < max_retries {
-                        tx.retries += 1;
-                        tx.last_tx_us = now_us;
-                        next_timeout = next_timeout.min(now_us.saturating_add(ack_timeout_us));
-                        stats.aps_retries_sent += 1;
-                        out.push_unicast_retry(tx);
+                        if can_send_unicast {
+                            tx.retries += 1;
+                            tx.last_tx_us = now_us;
+                            *last_unicast_tx_us = Some(now_us);
+                            can_send_unicast = false;
+                            next_timeout = next_timeout.min(now_us.saturating_add(ack_timeout_us));
+                            stats.aps_retries_sent += 1;
+                            if tx.retries >= 2 {
+                                out.on_route_failover(tx.dst_addr);
+                            }
+                            out.push_unicast_retry(tx);
+                        } else {
+                            next_timeout =
+                                next_timeout.min(tx.last_tx_us.saturating_add(ack_timeout_us));
+                        }
                         true
                     } else {
                         stats.aps_tx_failures += 1;
+                        out.on_route_failover(tx.dst_addr);
                         if tx.cluster_id == CLUSTER_ON_OFF
                             && tx.dst_ep == 1
                             && !pending_verifications.is_empty()
@@ -1078,34 +1161,36 @@ impl StormShaper {
             self.next_in_flight_timeout_us = next_timeout;
         }
 
-        // 3. Drain NWK broadcast queue respecting token bucket.
-        while !self.broadcast_queue.is_empty() {
-            if self.broadcast_bucket.try_acquire(now_us) {
-                if let Some(item) = self.broadcast_queue.pop_front() {
-                    self.stats.broadcasts_sent += 1;
-                    out.push_broadcast(item.tx);
-                }
-            } else {
-                for item in &mut self.broadcast_queue {
-                    if !item.throttled_counted {
-                        item.throttled_counted = true;
-                        self.stats.broadcasts_throttled += 1;
+        // 3. Drain NWK broadcast queue respecting token bucket and minimum inter-broadcast
+        //    spacing (max 1 broadcast per tick, >= 500 ms = nwkPassiveAckTimeout).
+        if !self.broadcast_queue.is_empty() {
+            let can_send_broadcast = match self.last_broadcast_tx_us {
+                None => true,
+                Some(last) => now_us.saturating_sub(last) >= MIN_BROADCAST_SPACING_US,
+            };
+            if can_send_broadcast {
+                if self.broadcast_bucket.try_acquire(now_us) {
+                    if let Some(item) = self.broadcast_queue.pop_front() {
+                        self.last_broadcast_tx_us = Some(now_us);
+                        self.stats.broadcasts_sent += 1;
+                        out.push_broadcast(item.tx);
+                    }
+                } else {
+                    for item in &mut self.broadcast_queue {
+                        if !item.throttled_counted {
+                            item.throttled_counted = true;
+                            self.stats.broadcasts_throttled += 1;
+                        }
                     }
                 }
-                break;
             }
         }
 
         // 4. Drain paced unicast queue (or emit a due post-Groupcast verification probe).
         let has_due_verification =
             self.unsent_verifications > 0 && now_us >= self.next_verification_due_us;
-        if !self.unicast_queue.is_empty() || has_due_verification {
-            let can_send_unicast = match self.last_unicast_tx_us {
-                None => true,
-                Some(last) => now_us.saturating_sub(last) >= self.config.unicast_pacing_us,
-            };
-            if can_send_unicast {
-                if let Some(mut tx) = self.unicast_queue.pop_front() {
+        if can_send_unicast && (!self.unicast_queue.is_empty() || has_due_verification) {
+            if let Some(mut tx) = self.unicast_queue.pop_front() {
                     if tx.cluster_id == CLUSTER_ON_OFF
                         && tx.dst_ep == 1
                         && tx.payload.len() == 3
@@ -1176,7 +1261,6 @@ impl StormShaper {
                         out.insert_and_push_unicast(&mut self.in_flight, tx);
                     }
                 }
-            }
         }
     }
 
@@ -1356,13 +1440,13 @@ impl StormShaper {
                             }
                         }
                         if !self.in_flight.is_empty() {
-                            self.in_flight.retain(|_, tx| {
-                                !(tx.cluster_id == CLUSTER_ON_OFF
-                                    && tx.dst_ep == 1
-                                    && members.binary_search(&tx.dst_addr).is_ok())
-                            });
-                            if self.in_flight.is_empty() {
-                                self.next_in_flight_timeout_us = u64::MAX;
+                            for &addr in members {
+                                remove_in_flight_for_addr(
+                                    &mut self.in_flight,
+                                    &mut self.next_in_flight_timeout_us,
+                                    addr,
+                                    |tx| tx.cluster_id == CLUSTER_ON_OFF && tx.dst_ep == 1,
+                                );
                             }
                         }
                         if !self.unicast_queue.is_empty() {

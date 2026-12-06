@@ -9,7 +9,9 @@ use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::slice;
 
-use zigbee_znp::{InMemoryNvStore, NvStore};
+#[cfg(feature = "ffi-nv-fallback")]
+use zigbee_znp::InMemoryNvStore;
+use zigbee_znp::NvStore;
 
 use crate::ncp::ZigbeeNcp;
 
@@ -53,34 +55,48 @@ pub struct ZigbeeNcpNvVtable {
     >,
 }
 
-/// [`NvStore`] adapter backed by a C vtable, with automatic fallback to
-/// [`InMemoryNvStore`] when both `get` and `set` function pointers are `NULL`.
+/// [`NvStore`] adapter backed by a C vtable, with optional fallback to
+/// [`InMemoryNvStore`] (when feature `ffi-nv-fallback` is enabled) if both
+/// `get` and `set` function pointers are `NULL`.
 pub struct FfiNvStore {
     vtable: ZigbeeNcpNvVtable,
+    #[cfg(feature = "ffi-nv-fallback")]
     fallback: Option<InMemoryNvStore>,
 }
 
 impl FfiNvStore {
     fn new(vtable: ZigbeeNcpNvVtable) -> Self {
+        #[cfg(feature = "ffi-nv-fallback")]
         let fallback = if vtable.get.is_none() && vtable.set.is_none() {
             Some(InMemoryNvStore::new())
         } else {
             None
         };
-        Self { vtable, fallback }
+        Self {
+            vtable,
+            #[cfg(feature = "ffi-nv-fallback")]
+            fallback,
+        }
     }
 }
 
 impl NvStore for FfiNvStore {
     fn get(&self, sys_id: u8, item_id: u16, sub_id: u16) -> Option<Vec<u8>> {
+        #[cfg(feature = "ffi-nv-fallback")]
         if let Some(ref mem) = self.fallback {
             return mem.get(sys_id, item_id, sub_id);
         }
         let get_fn = self.vtable.get?;
-        let cap = self
-            .len(sys_id, item_id, sub_id)
-            .unwrap_or(DEFAULT_NV_READ_CAP)
-            .max(1);
+        let cap = if let Some(len_fn) = self.vtable.len {
+            // SAFETY: Caller guarantees `vtable.len` and `vtable.ctx` are valid.
+            let n = unsafe { len_fn(self.vtable.ctx, sys_id, item_id, sub_id) };
+            if n < 0 {
+                return None;
+            }
+            (n as usize).max(1)
+        } else {
+            DEFAULT_NV_READ_CAP
+        };
         let mut buf = vec![0u8; cap];
         // SAFETY: `buf` is valid for `cap` writable bytes; caller guarantees
         // `vtable.get` respects `buf_cap` and `vtable.ctx` outlives the handle.
@@ -102,7 +118,32 @@ impl NvStore for FfiNvStore {
         Some(buf)
     }
 
+    fn get_into(&self, sys_id: u8, item_id: u16, sub_id: u16, out: &mut [u8]) -> Option<usize> {
+        #[cfg(feature = "ffi-nv-fallback")]
+        if let Some(ref mem) = self.fallback {
+            return mem.get_into(sys_id, item_id, sub_id, out);
+        }
+        let get_fn = self.vtable.get?;
+        // SAFETY: `out` is valid for `out.len()` writable bytes; caller guarantees
+        // `vtable.get` respects `buf_cap` and `vtable.ctx` outlives the handle.
+        let n = unsafe {
+            get_fn(
+                self.vtable.ctx,
+                sys_id,
+                item_id,
+                sub_id,
+                out.as_mut_ptr(),
+                out.len(),
+            )
+        };
+        if n < 0 {
+            return None;
+        }
+        Some(n as usize)
+    }
+
     fn set(&mut self, sys_id: u8, item_id: u16, sub_id: u16, value: &[u8]) {
+        #[cfg(feature = "ffi-nv-fallback")]
         if let Some(ref mut mem) = self.fallback {
             mem.set(sys_id, item_id, sub_id, value);
             return;
@@ -123,6 +164,7 @@ impl NvStore for FfiNvStore {
     }
 
     fn delete(&mut self, sys_id: u8, item_id: u16, sub_id: u16) -> bool {
+        #[cfg(feature = "ffi-nv-fallback")]
         if let Some(ref mut mem) = self.fallback {
             return mem.delete(sys_id, item_id, sub_id);
         }
@@ -136,6 +178,7 @@ impl NvStore for FfiNvStore {
     }
 
     fn len(&self, sys_id: u8, item_id: u16, sub_id: u16) -> Option<usize> {
+        #[cfg(feature = "ffi-nv-fallback")]
         if let Some(ref mem) = self.fallback {
             return mem.len(sys_id, item_id, sub_id);
         }
@@ -181,21 +224,23 @@ pub struct ZigbeeNcpHandle {
 
 impl ZigbeeNcpHandle {
     fn flush_outputs(&mut self) {
-        let znp_frames = self.ncp.drain_znp_tx();
-        if let Some(cb) = self.znp_tx_cb {
-            for frame in znp_frames {
+        let znp_cb = self.znp_tx_cb;
+        let znp_ctx = self.znp_tx_ctx;
+        self.ncp.drain_znp_tx_with(|frame| {
+            if let Some(cb) = znp_cb {
                 // SAFETY: `frame` is valid for `frame.len()` bytes during callback.
-                unsafe { cb(frame.as_ptr(), frame.len(), self.znp_tx_ctx) };
+                unsafe { cb(frame.as_ptr(), frame.len(), znp_ctx) };
             }
-        }
+        });
 
-        let spinel_frames = self.ncp.drain_spinel_tx();
-        if let Some(cb) = self.spinel_tx_cb {
-            for frame in spinel_frames {
+        let spinel_cb = self.spinel_tx_cb;
+        let spinel_ctx = self.spinel_tx_ctx;
+        self.ncp.drain_spinel_tx_with(|frame| {
+            if let Some(cb) = spinel_cb {
                 // SAFETY: `frame` is valid for `frame.len()` bytes during callback.
-                unsafe { cb(frame.as_ptr(), frame.len(), self.spinel_tx_ctx) };
+                unsafe { cb(frame.as_ptr(), frame.len(), spinel_ctx) };
             }
-        }
+        });
     }
 }
 
