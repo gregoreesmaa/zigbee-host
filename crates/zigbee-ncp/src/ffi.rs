@@ -246,6 +246,21 @@ impl NvStore for FfiNvStore {
             return None;
         }
         if n < 0 {
+            if let Some(len_fn) = self.vtable.len {
+                // SAFETY: Caller guarantees `vtable.len` and `vtable.ctx` are valid.
+                let full = unsafe { len_fn(self.vtable.ctx, sys_id, item_id, sub_id) };
+                if full >= 0 && (full as usize) > out.len() {
+                    if out.is_empty() {
+                        return Some(full as usize);
+                    }
+                    let mut data = self.get(sys_id, item_id, sub_id)?;
+                    let copy_len = data.len().min(out.len());
+                    out[..copy_len].copy_from_slice(&data[..copy_len]);
+                    let full_len = data.len();
+                    data.zeroize();
+                    return Some(full_len);
+                }
+            }
             return None;
         }
         let n_usize = n as usize;

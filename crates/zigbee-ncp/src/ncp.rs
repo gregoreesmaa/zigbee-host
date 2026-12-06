@@ -167,6 +167,7 @@ enum DeferredServerAction {
     PermitJoin {
         dst_addr: u16,
         duration: u8,
+        tc_significance: u8,
     },
     SetTxPower {
         dbm: i8,
@@ -355,14 +356,14 @@ impl<N: NvStore> ZigbeeNcp<N> {
                         && req.sub_id == 0
                         && req.offset < 4
                     {
-                        let mut sec_buf = [0u8; 4];
+                        let mut sec_buf = [0u8; 12];
                         let stored_fc = if self
                             .server
                             .nv()
                             .get_into(NV_SYS_ID_ZSTACK, EX_NWK_SEC_MATERIAL_TABLE, 0, &mut sec_buf)
                             .is_some_and(|n| n >= 4)
                         {
-                            u32::from_le_bytes(sec_buf)
+                            u32::from_le_bytes([sec_buf[0], sec_buf[1], sec_buf[2], sec_buf[3]])
                         } else {
                             0
                         };
@@ -445,13 +446,14 @@ impl<N: NvStore> ZigbeeNcp<N> {
                                 addr_mode: _,
                                 dst_addr,
                                 duration,
-                                tc_significance: _,
+                                tc_significance,
                             } => {
                                 if deferred_len < deferred.len() {
                                     deferred[deferred_len] =
                                         Some(DeferredServerAction::PermitJoin {
                                             dst_addr,
                                             duration,
+                                            tc_significance,
                                         });
                                     deferred_len += 1;
                                 }
@@ -696,22 +698,80 @@ impl<N: NvStore> ZigbeeNcp<N> {
                     0,
                 );
             }
-            DeferredServerAction::PermitJoin { dst_addr, duration } => {
-                let mut flush = false;
-                if let Some(host) = self.host.as_mut() {
-                    if dst_addr == NWK_BROADCAST_ROUTERS || dst_addr == MAC_BROADCAST_ADDR {
-                        let _ = host.enqueue_permit_join_broadcast(duration, now_us);
-                        flush = true;
-                    } else {
-                        host.permit_join(duration, now_us);
+            DeferredServerAction::PermitJoin {
+                dst_addr,
+                duration,
+                tc_significance,
+            } => {
+                if dst_addr >= 0xFFF8 {
+                    if let Some(host) = self.host.as_mut() {
+                        if tc_significance != 0 {
+                            let _ = host.enqueue_permit_join_broadcast(duration, now_us);
+                        } else {
+                            host.permit_join(duration, now_us);
+                            let tsn = self.zdo_tsn;
+                            self.zdo_tsn = self.zdo_tsn.wrapping_add(1);
+                            let aps_counter = host.alloc_aps_counter();
+                            let aps = ApsHeader::zdo(
+                                ApsDeliveryMode::Broadcast,
+                                0x0036,
+                                aps_counter,
+                                false,
+                            );
+                            let mut aps_buf = [0u8; MAX_PSDU_LEN];
+                            let hdr_len = aps.encode_into(&mut aps_buf);
+                            let total = hdr_len + 3;
+                            if total <= MAX_PSDU_LEN {
+                                aps_buf[hdr_len] = tsn;
+                                aps_buf[hdr_len + 1] = duration;
+                                aps_buf[hdr_len + 2] = tc_significance;
+                                let _ = host.enqueue_aps_broadcast(
+                                    dst_addr,
+                                    30,
+                                    aps_buf[..total].to_vec(),
+                                );
+                            }
+                        }
+                        self.permit_join_was_open = duration > 0;
                     }
-                    self.permit_join_was_open = duration > 0;
-                }
-                if flush {
                     self.flush_host_spinel(now_us);
+                    self.push_zdo_permit_join_ind(duration);
+                    self.push_zdo_mgmt_permit_join_rsp(
+                        COORD_SHORT_ADDR,
+                        ZnpStatus::Success.as_u8(),
+                    );
+                } else if dst_addr == COORD_SHORT_ADDR {
+                    if let Some(host) = self.host.as_mut() {
+                        host.permit_join(duration, now_us);
+                        self.permit_join_was_open = duration > 0;
+                    }
+                    self.push_zdo_permit_join_ind(duration);
+                    self.push_zdo_mgmt_permit_join_rsp(
+                        COORD_SHORT_ADDR,
+                        ZnpStatus::Success.as_u8(),
+                    );
+                } else {
+                    let tsn = self.zdo_tsn;
+                    self.zdo_tsn = self.zdo_tsn.wrapping_add(1);
+                    if let Some(host) = self.host.as_mut() {
+                        let _ = host.enqueue_unicast(
+                            dst_addr,
+                            0,
+                            0,
+                            0x0036,
+                            PROFILE_ZDO,
+                            alloc::vec![tsn, duration, tc_significance],
+                        );
+                        if tc_significance != 0 {
+                            host.permit_join(duration, now_us);
+                            self.permit_join_was_open = duration > 0;
+                        }
+                    }
+                    self.flush_host_spinel(now_us);
+                    if tc_significance != 0 {
+                        self.push_zdo_permit_join_ind(duration);
+                    }
                 }
-                self.push_zdo_permit_join_ind(duration);
-                self.push_zdo_mgmt_permit_join_rsp(COORD_SHORT_ADDR, ZnpStatus::Success.as_u8());
             }
             DeferredServerAction::SetTxPower { dbm } => {
                 self.tx_power_dbm = dbm;

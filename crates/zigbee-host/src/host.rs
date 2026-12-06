@@ -3337,7 +3337,10 @@ impl ZigbeeHost {
                         }
                     } else if zcl_hdr.cmd_id == ZCL_CMD_REPORT_ATTRIBUTES {
                         let (_, reports) = parse_zcl_report_attributes(aps_payload)?;
-                        if cluster_id == CLUSTER_ON_OFF && src_ep == 1 {
+                        if zcl_hdr.manufacturer_code.is_none()
+                            && cluster_id == CLUSTER_ON_OFF
+                            && src_ep == 1
+                        {
                             for r in &reports {
                                 if r.attr_id == ZCL_ATTR_ON_OFF {
                                     if let ZclValue::Bool(on) = r.value {
@@ -3359,7 +3362,10 @@ impl ZigbeeHost {
                         ));
                     } else if zcl_hdr.cmd_id == ZCL_CMD_READ_ATTRIBUTES_RESPONSE {
                         let (_, records) = parse_zcl_read_attributes_response(aps_payload)?;
-                        if cluster_id == CLUSTER_ON_OFF && src_ep == 1 {
+                        if zcl_hdr.manufacturer_code.is_none()
+                            && cluster_id == CLUSTER_ON_OFF
+                            && src_ep == 1
+                        {
                             for rec in &records {
                                 if rec.attr_id == ZCL_ATTR_ON_OFF
                                     && rec.status == ZCL_STATUS_SUCCESS
