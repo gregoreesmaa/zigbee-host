@@ -4020,9 +4020,17 @@ mod tests {
         assert_eq!(NWK_INTERPAN_FCF, [0x0B, 0x00]);
         assert!(is_interpan_nwk_fcf(&NWK_INTERPAN_FCF));
         assert!(!is_interpan_nwk_fcf(&[0x0B]));
+        assert!(!is_interpan_nwk_fcf(&[0x1B, 0x00]));
+        assert!(!is_interpan_nwk_fcf(&[0x0C, 0x00]));
         assert!(!is_interpan_nwk_fcf(&[0x0F, 0x00]));
-        assert!(is_green_power_nwk_fcf(&[0x0F]));
-        assert!(is_green_power_nwk_fcf(&[0x8F, 0x10]));
+        assert!(is_green_power_nwk_fcf(&[0x0C]));
+        assert!(is_green_power_nwk_fcf(&[0x8C, 0x10]));
+        assert!(is_green_power_nwk_fcf(&[0x0D, 0xE3, 0x0F]));
+        assert!(is_green_power_nwk_fcf(&[0x8D, 0x00]));
+        assert!(!is_green_power_nwk_fcf(&[0x0E]));
+        assert!(!is_green_power_nwk_fcf(&[0x0F]));
+        assert!(!is_green_power_nwk_fcf(&[0x8F, 0x10]));
+        assert!(!is_green_power_nwk_fcf(&[0x1C]));
         assert!(!is_green_power_nwk_fcf(&[]));
         assert!(!is_green_power_nwk_fcf(&NWK_INTERPAN_FCF));
     }

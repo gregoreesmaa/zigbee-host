@@ -405,6 +405,12 @@ impl<N: NvStore> ZnpServer<N> {
         self.interpan_channel
     }
 
+    /// Clear any active Inter-PAN channel override (e.g. after restoring the home channel).
+    #[inline]
+    pub fn clear_interpan_channel(&mut self) {
+        self.interpan_channel = None;
+    }
+
     /// Registered Inter-PAN endpoint if configured via `AF_INTER_PAN_CTL(Reg)`.
     #[inline]
     pub const fn interpan_endpoint(&self) -> Option<u8> {
@@ -486,6 +492,7 @@ impl<N: NvStore> ZnpServer<N> {
         self.pan_id = pan_id;
         self.extended_pan_id = extended_pan_id;
         self.channel = channel;
+        self.interpan_channel = None;
         self.device_state = ZdoDeviceState::ZbCoord;
 
         let ieee_addr = self.ieee_addr;
@@ -1179,6 +1186,9 @@ impl<N: NvStore> ZnpServer<N> {
             },
             af_cmd::DELETE => match AfDeleteReq::decode(frame.payload) {
                 Ok(req) => {
+                    if self.interpan_endpoint == Some(req.endpoint) {
+                        self.interpan_endpoint = None;
+                    }
                     let status = if self.endpoints.remove(&req.endpoint).is_some() {
                         ZnpStatus::Success.as_u8()
                     } else {
@@ -1341,8 +1351,9 @@ impl<N: NvStore> ZnpServer<N> {
                         );
                     }
                     Some(InterPanCtlCmd::Chk) if req.data_len >= 3 => {
+                        let pan_id = u16::from_le_bytes([req.data[0], req.data[1]]);
                         let ep = req.data[2];
-                        let status = if self.interpan_endpoint == Some(ep) {
+                        let status = if ep == 0xFE || (pan_id != 0 && pan_id != self.pan_id) {
                             ZnpStatus::Success.as_u8()
                         } else {
                             ZnpStatus::Failure.as_u8()

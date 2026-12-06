@@ -22,15 +22,16 @@ pub const NWK_PROTOCOL_VERSION_PRO: u8 = 2;
 pub const NWK_INTERPAN_FCF: [u8; 2] = [0x0B, 0x00];
 
 /// Return `true` if `bytes` begins with a Zigbee PRO Inter-PAN Stub NWK Frame Control
-/// (`frame_type = 3`, `protocol_version = 2` -> `(bytes[0] & 0x0F) == 0x0B`).
+/// (`frame_type = 3`, 4-bit `protocol_version = 2` -> `(bytes[0] & 0x3F) == 0x0B`).
 pub const fn is_interpan_nwk_fcf(bytes: &[u8]) -> bool {
-    bytes.len() >= 2 && (bytes[0] & 0x0F) == 0x0B
+    bytes.len() >= 2 && (bytes[0] & 0x3F) == 0x0B
 }
 
 /// Return `true` if `bytes` begins with a Zigbee Green Power Stub NWK Frame Control
-/// (`frame_type = 3`, `protocol_version = 3` -> `(bytes[0] & 0x0F) == 0x0F`).
+/// (ZGP `14-0563` §A.1.4.1.1: `frame_type in {0 (Data), 1 (Maintenance)}`,
+/// 4-bit `protocol_version = 3` in bits 2..=5 -> `(bytes[0] & 0x3C) == 0x0C && (bytes[0] & 0x03) <= 0x01`).
 pub const fn is_green_power_nwk_fcf(bytes: &[u8]) -> bool {
-    !bytes.is_empty() && (bytes[0] & 0x0F) == 0x0F
+    !bytes.is_empty() && (bytes[0] & 0x3C) == 0x0C && (bytes[0] & 0x03) <= 0x01
 }
 
 /// Zigbee PRO Stack Profile (`2`).

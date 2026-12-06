@@ -186,8 +186,8 @@ pub mod gp_cmd {
     pub const DATA_REQ: u8 = 0x01;
     pub const SEC_RSP: u8 = 0x02;
     // AREQ
-    pub const DATA_IND: u8 = 0x02;
     pub const SEC_REQ: u8 = 0x03;
+    pub const DATA_IND: u8 = 0x04;
     pub const DATA_CNF: u8 = 0x05;
 }
 
@@ -1620,6 +1620,118 @@ impl AfIncomingMsg {
     }
 }
 
+/// Borrowed encode/decode view of `AF_INCOMING_MSG_EXT` indication (`AREQ 0x44 0x82`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AfIncomingMsgExtRef<'a> {
+    pub group_id: u16,
+    pub cluster_id: u16,
+    pub src_addr_mode: u8,
+    pub src_addr: [u8; 8],
+    pub src_endpoint: u8,
+    pub src_pan_id: u16,
+    pub dst_endpoint: u8,
+    pub was_broadcast: u8,
+    pub link_quality: u8,
+    pub security_use: u8,
+    pub timestamp: u32,
+    pub trans_seq_num: u8,
+    pub data: &'a [u8],
+}
+
+impl<'a> AfIncomingMsgExtRef<'a> {
+    /// Fixed header length before `data` bytes (27 bytes).
+    pub const HEADER_LEN: usize = 27;
+
+    /// Wire payload length in bytes.
+    #[inline]
+    pub const fn payload_len(&self) -> usize {
+        Self::HEADER_LEN + self.data.len()
+    }
+
+    pub fn decode(payload: &'a [u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(payload);
+        let group_id = r.read_u16()?;
+        let cluster_id = r.read_u16()?;
+        let src_addr_mode = r.read_u8()?;
+        let src_addr = r.read_array::<8>()?;
+        let src_endpoint = r.read_u8()?;
+        let src_pan_id = r.read_u16()?;
+        let dst_endpoint = r.read_u8()?;
+        let was_broadcast = r.read_u8()?;
+        let link_quality = r.read_u8()?;
+        let security_use = r.read_u8()?;
+        let timestamp = r.read_u32()?;
+        let trans_seq_num = r.read_u8()?;
+        let len = usize::from(r.read_u16()?);
+        let data = r.read_bytes(len)?;
+        Ok(Self {
+            group_id,
+            cluster_id,
+            src_addr_mode,
+            src_addr,
+            src_endpoint,
+            src_pan_id,
+            dst_endpoint,
+            was_broadcast,
+            link_quality,
+            security_use,
+            timestamp,
+            trans_seq_num,
+            data,
+        })
+    }
+
+    /// Encode the `AF_INCOMING_MSG_EXT` payload directly into `out`, returning bytes written.
+    ///
+    /// Enforces `27 + self.data.len() <= MAX_PAYLOAD_LEN` (250 bytes) to prevent silent
+    /// truncation or `AF_DATA_RETRIEVE` desync on the host.
+    pub fn encode_payload_into(&self, out: &mut [u8]) -> Result<usize, FrameError> {
+        let total = self.payload_len();
+        if total > MAX_PAYLOAD_LEN {
+            return Err(FrameError::PayloadTooLong(total));
+        }
+        if out.len() < total {
+            return Err(FrameError::BufferTooSmall {
+                required: total,
+                available: out.len(),
+            });
+        }
+        out[0..2].copy_from_slice(&self.group_id.to_le_bytes());
+        out[2..4].copy_from_slice(&self.cluster_id.to_le_bytes());
+        out[4] = self.src_addr_mode;
+        out[5..13].copy_from_slice(&self.src_addr);
+        out[13] = self.src_endpoint;
+        out[14..16].copy_from_slice(&self.src_pan_id.to_le_bytes());
+        out[16] = self.dst_endpoint;
+        out[17] = self.was_broadcast;
+        out[18] = self.link_quality;
+        out[19] = self.security_use;
+        out[20..24].copy_from_slice(&self.timestamp.to_le_bytes());
+        out[24] = self.trans_seq_num;
+        out[25..27].copy_from_slice(&(self.data.len() as u16).to_le_bytes());
+        out[27..total].copy_from_slice(self.data);
+        Ok(total)
+    }
+
+    pub fn to_owned(&self) -> AfIncomingMsgExt {
+        AfIncomingMsgExt {
+            group_id: self.group_id,
+            cluster_id: self.cluster_id,
+            src_addr_mode: self.src_addr_mode,
+            src_addr: self.src_addr,
+            src_endpoint: self.src_endpoint,
+            src_pan_id: self.src_pan_id,
+            dst_endpoint: self.dst_endpoint,
+            was_broadcast: self.was_broadcast,
+            link_quality: self.link_quality,
+            security_use: self.security_use,
+            timestamp: self.timestamp,
+            trans_seq_num: self.trans_seq_num,
+            data: self.data.to_vec(),
+        }
+    }
+}
+
 /// `AF_INCOMING_MSG_EXT` indication (`AREQ 0x44 0x82`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AfIncomingMsgExt {
@@ -1639,41 +1751,41 @@ pub struct AfIncomingMsgExt {
 }
 
 impl AfIncomingMsgExt {
+    /// Borrow this message as an [`AfIncomingMsgExtRef`].
+    #[inline]
+    pub fn as_ref(&self) -> AfIncomingMsgExtRef<'_> {
+        AfIncomingMsgExtRef {
+            group_id: self.group_id,
+            cluster_id: self.cluster_id,
+            src_addr_mode: self.src_addr_mode,
+            src_addr: self.src_addr,
+            src_endpoint: self.src_endpoint,
+            src_pan_id: self.src_pan_id,
+            dst_endpoint: self.dst_endpoint,
+            was_broadcast: self.was_broadcast,
+            link_quality: self.link_quality,
+            security_use: self.security_use,
+            timestamp: self.timestamp,
+            trans_seq_num: self.trans_seq_num,
+            data: &self.data,
+        }
+    }
+
     pub fn decode(payload: &[u8]) -> Result<Self, CodecError> {
-        let mut r = Reader::new(payload);
-        let group_id = r.read_u16()?;
-        let cluster_id = r.read_u16()?;
-        let src_addr_mode = r.read_u8()?;
-        let src_addr = r.read_array::<8>()?;
-        let src_endpoint = r.read_u8()?;
-        let src_pan_id = r.read_u16()?;
-        let dst_endpoint = r.read_u8()?;
-        let was_broadcast = r.read_u8()?;
-        let link_quality = r.read_u8()?;
-        let security_use = r.read_u8()?;
-        let timestamp = r.read_u32()?;
-        let trans_seq_num = r.read_u8()?;
-        let len = usize::from(r.read_u16()?);
-        let data = r.read_bytes(len)?.to_vec();
-        Ok(Self {
-            group_id,
-            cluster_id,
-            src_addr_mode,
-            src_addr,
-            src_endpoint,
-            src_pan_id,
-            dst_endpoint,
-            was_broadcast,
-            link_quality,
-            security_use,
-            timestamp,
-            trans_seq_num,
-            data,
-        })
+        AfIncomingMsgExtRef::decode(payload).map(|r| r.to_owned())
     }
 
     pub fn to_frame(&self) -> MtFrame {
-        let mut out = Vec::with_capacity(27 + self.data.len());
+        let view = self.as_ref();
+        let total = view.payload_len();
+        if total <= MAX_PAYLOAD_LEN {
+            let mut out = vec![0u8; total];
+            if let Ok(n) = view.encode_payload_into(&mut out) {
+                out.truncate(n);
+                return MtFrame::areq(MtSubsys::Af, af_cmd::INCOMING_MSG_EXT, out);
+            }
+        }
+        let mut out = Vec::with_capacity(total);
         out.extend_from_slice(&self.group_id.to_le_bytes());
         out.extend_from_slice(&self.cluster_id.to_le_bytes());
         out.push(self.src_addr_mode);
@@ -2751,7 +2863,7 @@ impl SapiWriteConfigurationReq {
 // GP (Green Power) commands
 // ---------------------------------------------------------------------------
 
-/// Borrowed encode/decode view of `GP_DATA_IND` (`AREQ 0x55 0x02`).
+/// Borrowed encode/decode view of `GP_DATA_IND` (`AREQ 0x55 0x04`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GpDataIndRef<'a> {
     pub status: u8,

@@ -20,11 +20,11 @@ pub const CLUSTER_GREEN_POWER: u16 = 0x0021;
 /// Zigbee Green Power reserved Endpoint (`242` / `0xF2`, ZGP `14-0563`).
 pub const ENDPOINT_GREEN_POWER: u8 = 242;
 
-/// Stub NWK Frame Control mask for Frame Type (bits 0..1).
+/// Stub NWK Frame Control mask for Frame Type (bits 0..=1).
 pub const GP_NWK_FCF_MASK_TYPE: u8 = 0x03;
-/// Stub NWK Frame Control mask for Protocol Version (bits 2..3).
-pub const GP_NWK_FCF_PROTO_VER_MASK: u8 = 0x0C;
-/// Stub NWK Frame Control Protocol Version for Green Power (`3 << 2 = 0x0C`).
+/// Stub NWK Frame Control mask for Protocol Version (bits 2..=5).
+pub const GP_NWK_FCF_PROTO_VER_MASK: u8 = 0x3C;
+/// Stub NWK Frame Control Protocol Version for Green Power (`0b0011 << 2 = 0x0C`).
 pub const GP_NWK_FCF_PROTO_VER_GP: u8 = 0x0C;
 /// Stub NWK Frame Control Auto-Commissioning bit (bit 6).
 pub const GP_NWK_FCF_AUTO_COMM_BIT: u8 = 0x40;
@@ -37,6 +37,16 @@ pub const GP_CCM_SECURITY_CONTROL: u8 = 0x05;
 
 /// Fixed capacity of [`GpReplayTable`] (`32` devices, zero heap allocations).
 pub const GP_REPLAY_CAP: usize = 32;
+
+/// Green Power Stub NWK Frame Type (NWK FCF bits 0..=1, ZGP `14-0563` §A.1.4.1.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum GpFrameType {
+    /// Data GPDF (`0b00`).
+    Data = 0,
+    /// Maintenance GPDF (`0b01`).
+    Maintenance = 1,
+}
 
 /// Green Power Application ID (Extended NWK FCF bits 0..2, ZGP `14-0563` §A.1.4.1.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,6 +170,8 @@ impl From<CcmError> for GpError {
 pub struct GpFrame<'a> {
     /// Raw Stub NWK Frame Control byte (byte 0).
     pub nwk_fcf: u8,
+    /// Stub NWK Frame Type (`Data = 0` or `Maintenance = 1`, `nwk_fcf` bits 0..=1).
+    pub frame_type: GpFrameType,
     /// Auto-Commissioning bit (`nwk_fcf` bit 6).
     pub auto_commissioning: bool,
     /// Whether Extended NWK Frame Control byte (`nwk_fcf` bit 7) is present.
@@ -210,6 +222,9 @@ impl<'a> GpFrame<'a> {
         if self.needs_ext_fcf() {
             len += 1; // ext_fcf
         }
+        if matches!(self.frame_type, GpFrameType::Maintenance) {
+            return len;
+        }
         len += match self.app_id {
             GpAppId::SrcId => 4,
             GpAppId::Ieee => 1,
@@ -222,9 +237,14 @@ impl<'a> GpFrame<'a> {
 
     /// Exact encoded wire length of this GP frame (header + `command_id` + `command_payload` + optional 4B MIC).
     pub const fn encoded_len(&self) -> usize {
-        let mic_len = match self.security_level {
-            GpSecurityLevel::NoSecurity => 0,
-            GpSecurityLevel::Full4ByteFc4ByteMic | GpSecurityLevel::Encrypted4ByteFc4ByteMic => 4,
+        let mic_len = if matches!(self.frame_type, GpFrameType::Maintenance) {
+            0
+        } else {
+            match self.security_level {
+                GpSecurityLevel::NoSecurity => 0,
+                GpSecurityLevel::Full4ByteFc4ByteMic
+                | GpSecurityLevel::Encrypted4ByteFc4ByteMic => 4,
+            }
         };
         self.header_len() + 1 + self.command_payload.len() + mic_len
     }
@@ -240,9 +260,14 @@ pub fn parse_gp_frame<'a>(
     mac_src_ieee: Option<u64>,
 ) -> Result<GpFrame<'a>, GpError> {
     let (&b0, mut cur) = nwk_payload.split_first().ok_or(GpError::TooShort)?;
-    if (b0 & GP_NWK_FCF_MASK_TYPE) != 0x03 || (b0 & GP_NWK_FCF_PROTO_VER_MASK) != GP_NWK_FCF_PROTO_VER_GP {
+    if (b0 & GP_NWK_FCF_PROTO_VER_MASK) != GP_NWK_FCF_PROTO_VER_GP {
         return Err(GpError::InvalidNwkFrameControl(b0));
     }
+    let frame_type = match b0 & GP_NWK_FCF_MASK_TYPE {
+        0 => GpFrameType::Data,
+        1 => GpFrameType::Maintenance,
+        _ => return Err(GpError::InvalidNwkFrameControl(b0)),
+    };
 
     let auto_commissioning = (b0 & GP_NWK_FCF_AUTO_COMM_BIT) != 0;
     let ext_nwk_fcf_present = (b0 & GP_NWK_FCF_EXT_BIT) != 0;
@@ -267,37 +292,52 @@ pub fn parse_gp_frame<'a>(
         )
     };
 
-    let (src_id, src_ieee, endpoint) = match app_id {
-        GpAppId::SrcId => {
-            let (raw_id, rest) = cur.split_first_chunk::<4>().ok_or(GpError::TooShort)?;
-            cur = rest;
-            (Some(u32::from_le_bytes(*raw_id)), None, None)
-        }
-        GpAppId::Ieee => {
-            let (&ep, rest) = cur.split_first().ok_or(GpError::TooShort)?;
-            cur = rest;
-            let ieee = mac_src_ieee.ok_or(GpError::MissingMacSrcIeee)?;
-            (None, Some(ieee), Some(ep))
-        }
-    };
-
-    let (sec_frame_counter, mic, payload_slice) = match security_level {
-        GpSecurityLevel::NoSecurity => {
+    let (src_id, src_ieee, endpoint, sec_frame_counter, mic, payload_slice) = match frame_type {
+        GpFrameType::Maintenance => {
+            // Per ZGP 14-0563 §A.1.4.1: Maintenance GPDFs omit SrcID/Endpoint/SecFC/MIC
+            // and carry only command_id + command_payload.
             if cur.is_empty() {
                 return Err(GpError::TooShort);
             }
-            (None, None, cur)
+            (None, None, None, None, None, cur)
         }
-        GpSecurityLevel::Full4ByteFc4ByteMic | GpSecurityLevel::Encrypted4ByteFc4ByteMic => {
-            let (raw_fc, rest) = cur.split_first_chunk::<4>().ok_or(GpError::TooShort)?;
-            cur = rest;
-            // Must contain at least 1 byte command_id + 4 bytes MIC.
-            if cur.len() < 5 {
-                return Err(GpError::TooShort);
-            }
-            let (body, mic_slice) = cur.split_at(cur.len() - 4);
-            let mic_arr: [u8; 4] = [mic_slice[0], mic_slice[1], mic_slice[2], mic_slice[3]];
-            (Some(u32::from_le_bytes(*raw_fc)), Some(mic_arr), body)
+        GpFrameType::Data => {
+            let (src_id, src_ieee, endpoint) = match app_id {
+                GpAppId::SrcId => {
+                    let (raw_id, rest) = cur.split_first_chunk::<4>().ok_or(GpError::TooShort)?;
+                    cur = rest;
+                    (Some(u32::from_le_bytes(*raw_id)), None, None)
+                }
+                GpAppId::Ieee => {
+                    let (&ep, rest) = cur.split_first().ok_or(GpError::TooShort)?;
+                    cur = rest;
+                    let ieee = mac_src_ieee.ok_or(GpError::MissingMacSrcIeee)?;
+                    (None, Some(ieee), Some(ep))
+                }
+            };
+
+            let (sec_frame_counter, mic, payload_slice) = match security_level {
+                GpSecurityLevel::NoSecurity => {
+                    if cur.is_empty() {
+                        return Err(GpError::TooShort);
+                    }
+                    (None, None, cur)
+                }
+                GpSecurityLevel::Full4ByteFc4ByteMic
+                | GpSecurityLevel::Encrypted4ByteFc4ByteMic => {
+                    let (raw_fc, rest) = cur.split_first_chunk::<4>().ok_or(GpError::TooShort)?;
+                    cur = rest;
+                    // Must contain at least 1 byte command_id + 4 bytes MIC.
+                    if cur.len() < 5 {
+                        return Err(GpError::TooShort);
+                    }
+                    let (body, mic_slice) = cur.split_at(cur.len() - 4);
+                    let mic_arr: [u8; 4] = [mic_slice[0], mic_slice[1], mic_slice[2], mic_slice[3]];
+                    (Some(u32::from_le_bytes(*raw_fc)), Some(mic_arr), body)
+                }
+            };
+
+            (src_id, src_ieee, endpoint, sec_frame_counter, mic, payload_slice)
         }
     };
 
@@ -306,6 +346,7 @@ pub fn parse_gp_frame<'a>(
 
     Ok(GpFrame {
         nwk_fcf: b0,
+        frame_type,
         auto_commissioning,
         ext_nwk_fcf_present,
         app_id,
@@ -332,7 +373,7 @@ fn encode_gp_header_into(frame: &GpFrame<'_>, out: &mut [u8]) -> Result<usize, G
     }
 
     let need_ext = frame.needs_ext_fcf();
-    let mut b0 = 0x03 | GP_NWK_FCF_PROTO_VER_GP;
+    let mut b0 = (frame.frame_type as u8) | GP_NWK_FCF_PROTO_VER_GP;
     if frame.auto_commissioning {
         b0 |= GP_NWK_FCF_AUTO_COMM_BIT;
     }
@@ -350,6 +391,11 @@ fn encode_gp_header_into(frame: &GpFrame<'_>, out: &mut [u8]) -> Result<usize, G
             | ((frame.direction as u8) << 7);
         out[pos] = ext;
         pos += 1;
+    }
+
+    if matches!(frame.frame_type, GpFrameType::Maintenance) {
+        debug_assert_eq!(pos, hdr_len);
+        return Ok(pos);
     }
 
     match frame.app_id {
@@ -394,7 +440,9 @@ pub fn encode_gp_frame_into(frame: &GpFrame<'_>, out: &mut [u8]) -> Result<usize
     out[pos..pl_end].copy_from_slice(frame.command_payload);
     pos = pl_end;
 
-    if !matches!(frame.security_level, GpSecurityLevel::NoSecurity) {
+    if !matches!(frame.frame_type, GpFrameType::Maintenance)
+        && !matches!(frame.security_level, GpSecurityLevel::NoSecurity)
+    {
         let mic = frame.mic.ok_or(GpError::MissingMic)?;
         out[pos..pos + 4].copy_from_slice(&mic);
         pos += 4;
@@ -459,6 +507,25 @@ pub fn encrypt_gp_frame_into(
         return Err(GpError::BufferTooSmall);
     }
 
+    // Validate `sec_frame_counter` and construct the CCM* nonce BEFORE writing
+    // `command_id` / `command_payload` into `out` so plaintext never leaks on error.
+    let nonce = if matches!(frame.frame_type, GpFrameType::Maintenance)
+        || matches!(frame.security_level, GpSecurityLevel::NoSecurity)
+    {
+        None
+    } else {
+        let fc = frame
+            .sec_frame_counter
+            .ok_or(GpError::MissingSecurityFrameCounter)?;
+        Some(build_gp_nonce(
+            frame.app_id,
+            frame.direction,
+            frame.src_id,
+            frame.src_ieee,
+            fc,
+        )?)
+    };
+
     let hdr_len = encode_gp_header_into(frame, out)?;
     let body_len = 1 + frame.command_payload.len();
     let body_end = hdr_len + body_len;
@@ -466,19 +533,13 @@ pub fn encrypt_gp_frame_into(
     out[hdr_len] = frame.command_id;
     out[hdr_len + 1..body_end].copy_from_slice(frame.command_payload);
 
+    let Some(nonce) = nonce else {
+        return Ok(body_end);
+    };
+
     match frame.security_level {
         GpSecurityLevel::NoSecurity => Ok(body_end),
         GpSecurityLevel::Full4ByteFc4ByteMic => {
-            let fc = frame
-                .sec_frame_counter
-                .ok_or(GpError::MissingSecurityFrameCounter)?;
-            let nonce = build_gp_nonce(
-                frame.app_id,
-                frame.direction,
-                frame.src_id,
-                frame.src_ieee,
-                fc,
-            )?;
             let (aad, mic_rest) = out.split_at_mut(body_end);
             if let Err(e) = ccm_star_encrypt(
                 key,
@@ -494,16 +555,6 @@ pub fn encrypt_gp_frame_into(
             Ok(total_len)
         }
         GpSecurityLevel::Encrypted4ByteFc4ByteMic => {
-            let fc = frame
-                .sec_frame_counter
-                .ok_or(GpError::MissingSecurityFrameCounter)?;
-            let nonce = build_gp_nonce(
-                frame.app_id,
-                frame.direction,
-                frame.src_id,
-                frame.src_ieee,
-                fc,
-            )?;
             let (aad, rest) = out.split_at_mut(hdr_len);
             let (ct_buf, mic_rest) = rest.split_at_mut(body_len);
             if let Err(e) = ccm_star_encrypt(
@@ -536,6 +587,12 @@ pub fn decrypt_gp_frame_into(
     let body_len = 1 + frame.command_payload.len();
     if out.len() < body_len {
         return Err(GpError::BufferTooSmall);
+    }
+
+    if matches!(frame.frame_type, GpFrameType::Maintenance) {
+        out[0] = frame.command_id;
+        out[1..body_len].copy_from_slice(frame.command_payload);
+        return Ok(body_len);
     }
 
     match frame.security_level {
@@ -716,6 +773,11 @@ impl GpReplayTable {
 
     /// Convenience helper to check and update replay state directly from a parsed [`GpFrame`].
     ///
+    /// # Security
+    /// Callers **MUST** verify the CCM* MIC (via [`decrypt_gp_frame_into`]) BEFORE calling
+    /// `check_frame`. Advancing the replay counter on an unauthenticated frame would allow an
+    /// attacker to spoof a high frame counter and permanently deny service to the legitimate GPD.
+    ///
     /// Unsecured frames (`NoSecurity`) have no frame counter and are always accepted.
     pub fn check_frame(&mut self, frame: &GpFrame<'_>) -> Result<(), GpError> {
         let Some(fc) = frame.sec_frame_counter else {
@@ -763,9 +825,10 @@ mod tests {
 
     #[test]
     fn gp_appid0_no_security_compact_and_extended_roundtrip() {
-        // Compact header (no ext_fcf): b0 = 0x0F (type=3, ver=3, auto_comm=0, ext=0)
+        // Compact Data header (no ext_fcf): b0 = 0x0C (type=0 Data, ver=3, auto_comm=0, ext=0)
         let frame = GpFrame {
-            nwk_fcf: 0x0F,
+            nwk_fcf: 0x0C,
+            frame_type: GpFrameType::Data,
             auto_commissioning: false,
             ext_nwk_fcf_present: false,
             app_id: GpAppId::SrcId,
@@ -785,7 +848,7 @@ mod tests {
         let mut wire = [0u8; 64];
         let len = encode_gp_frame_into(&frame, &mut wire).unwrap();
         assert_eq!(len, 1 + 4 + 1 + 2);
-        assert_eq!(wire[0], 0x0F);
+        assert_eq!(wire[0], 0x0C);
 
         let parsed = parse_gp_frame(&wire[..len], None).unwrap();
         assert_eq!(parsed, frame);
@@ -796,9 +859,45 @@ mod tests {
     }
 
     #[test]
+    fn gp_maintenance_gpdf_roundtrip() {
+        // Compact Maintenance GPDF (e.g., Channel Request 0xE3): [0x0D, 0xE3, ch]
+        let frame = GpFrame {
+            nwk_fcf: 0x0D,
+            frame_type: GpFrameType::Maintenance,
+            auto_commissioning: false,
+            ext_nwk_fcf_present: false,
+            app_id: GpAppId::SrcId,
+            security_level: GpSecurityLevel::NoSecurity,
+            security_key: false,
+            rx_after_tx: false,
+            direction: GpDirection::FromZgpd,
+            src_id: None,
+            src_ieee: None,
+            endpoint: None,
+            sec_frame_counter: None,
+            payload_offset: 1,
+            command_id: 0xE3, // Channel Request
+            command_payload: &[0x0F],
+            mic: None,
+        };
+        let mut wire = [0u8; 16];
+        let len = encode_gp_frame_into(&frame, &mut wire).unwrap();
+        assert_eq!(len, 3);
+        assert_eq!(&wire[..len], &[0x0D, 0xE3, 0x0F]);
+
+        let parsed = parse_gp_frame(&wire[..len], None).unwrap();
+        assert_eq!(parsed, frame);
+
+        let mut pt = [0u8; 16];
+        let pt_len = decrypt_gp_frame_into(&wire[..len], &parsed, &GP_TEST_KEY, &mut pt).unwrap();
+        assert_eq!(&pt[..pt_len], &[0xE3, 0x0F]);
+    }
+
+    #[test]
     fn gp_appid0_seclevel2_mic32_roundtrip_and_tamper_rejection() {
         let frame = GpFrame {
-            nwk_fcf: 0x8F,
+            nwk_fcf: 0x8C,
+            frame_type: GpFrameType::Data,
             auto_commissioning: false,
             ext_nwk_fcf_present: true,
             app_id: GpAppId::SrcId,
@@ -871,7 +970,8 @@ mod tests {
     fn gp_appid0_seclevel3_enc_mic32_both_directions_and_tamper() {
         for direction in [GpDirection::FromZgpd, GpDirection::ToZgpd] {
             let frame = GpFrame {
-                nwk_fcf: 0x8F,
+                nwk_fcf: 0x8C,
+                frame_type: GpFrameType::Data,
                 auto_commissioning: false,
                 ext_nwk_fcf_present: true,
                 app_id: GpAppId::SrcId,
@@ -947,7 +1047,8 @@ mod tests {
     #[test]
     fn gp_appid2_ieee_seclevel3_roundtrip_and_missing_ieee_rejection() {
         let frame = GpFrame {
-            nwk_fcf: 0x8F,
+            nwk_fcf: 0xCC,
+            frame_type: GpFrameType::Data,
             auto_commissioning: true,
             ext_nwk_fcf_present: true,
             app_id: GpAppId::Ieee,
@@ -969,6 +1070,7 @@ mod tests {
         let len = encrypt_gp_frame_into(&frame, &GP_TEST_KEY, &mut wire).unwrap();
         // 1 (nwk_fcf) + 1 (ext_fcf) + 1 (ep) + 4 (fc) + 2 (body) + 4 (mic) = 13
         assert_eq!(len, 13);
+        assert_eq!(wire[0], 0xCC);
 
         // Missing MAC IEEE -> error
         assert_eq!(
@@ -1029,10 +1131,54 @@ mod tests {
             parse_gp_frame(&[0x0B, 0x00, 0x01, 0x02, 0x03, 0x04, 0x22], None),
             Err(GpError::InvalidNwkFrameControl(0x0B))
         );
+        // Reserved GP frame types 2 (0x0E) and 3 (0x0F) rejected per 14-0563 §A.1.4.1.1
+        assert_eq!(
+            parse_gp_frame(&[0x0E, 0x01, 0x02, 0x03, 0x04, 0x22], None),
+            Err(GpError::InvalidNwkFrameControl(0x0E))
+        );
+        assert_eq!(
+            parse_gp_frame(&[0x0F, 0x01, 0x02, 0x03, 0x04, 0x22], None),
+            Err(GpError::InvalidNwkFrameControl(0x0F))
+        );
+        // Non-GP 4-bit protocol version (bits 2..=5 = 0b0111 = 7 -> 0x1C) rejected
+        assert_eq!(
+            parse_gp_frame(&[0x1C, 0x01, 0x02, 0x03, 0x04, 0x22], None),
+            Err(GpError::InvalidNwkFrameControl(0x1C))
+        );
         // Reserved SecLevel 1 (ext_fcf = 0b0000_1000 = 0x08)
         assert_eq!(
-            parse_gp_frame(&[0x8F, 0x08, 0x01, 0x02, 0x03, 0x04, 0x22], None),
+            parse_gp_frame(&[0x8C, 0x08, 0x01, 0x02, 0x03, 0x04, 0x22], None),
             Err(GpError::InvalidSecurityLevel(1))
         );
+    }
+
+    #[test]
+    fn gp_encrypt_error_does_not_leak_plaintext_into_out_buffer() {
+        // Missing src_ieee for AppId::Ieee with SecLevel 3 must fail before writing plaintext.
+        let frame = GpFrame {
+            nwk_fcf: 0x8C,
+            frame_type: GpFrameType::Data,
+            auto_commissioning: false,
+            ext_nwk_fcf_present: true,
+            app_id: GpAppId::Ieee,
+            security_level: GpSecurityLevel::Encrypted4ByteFc4ByteMic,
+            security_key: true,
+            rx_after_tx: false,
+            direction: GpDirection::FromZgpd,
+            src_id: None,
+            src_ieee: None,
+            endpoint: Some(0x01),
+            sec_frame_counter: Some(1),
+            payload_offset: 7,
+            command_id: 0x21,
+            command_payload: &[0xDE, 0xAD, 0xBE, 0xEF],
+            mic: None,
+        };
+        let mut out = [0xAAu8; 32];
+        assert_eq!(
+            encrypt_gp_frame_into(&frame, &GP_TEST_KEY, &mut out),
+            Err(GpError::MissingMacSrcIeee)
+        );
+        assert_eq!(out, [0xAAu8; 32]);
     }
 }

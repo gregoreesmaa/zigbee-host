@@ -1,26 +1,28 @@
 //! End-to-end integration tests for Inter-PAN / Touchlink (`13-0402` §10),
-//! Zigbee Green Power (`14-0563`) stub-NWK RX (`GP_DATA_IND`), and EP 242
-//! `PROFILE_GP` (`0xA1E0`) Green Power Proxy Basic ZCL roundtrip.
+//! Zigbee Green Power (`14-0563`) stub-NWK RX (EP 242 `AF_INCOMING_MSG` ZCL GP
+//! Notification / Commissioning Notification), and EP 242 `PROFILE_GP` (`0xA1E0`)
+//! Green Power Proxy Basic ZCL roundtrip.
 
 use ieee802154_core::frame::{
     build_frame, parse_frame, Addr, AddrMode, FrameBuilder, FrameControl, FrameType, FrameVersion,
     MAX_PSDU_LEN,
 };
 use ieee802154_core::spinel::{
-    decode_spinel_frame, encode_spinel_frame, Iid, SpinelCmd, SpinelFrame, SpinelHeader, SpinelProp,
+    decode_spinel_frame, encode_spinel_frame, encode_stream_raw_rx, Iid, SpinelCmd, SpinelFrame,
+    SpinelHeader, SpinelProp, StreamRawRxMeta,
 };
 use zigbee_host::{
     decrypt_nwk_frame, encode_gp_frame_into, encrypt_nwk_frame, ApsDeliveryMode, ApsFrameType,
-    ApsHeader, GpAppId, GpDirection, GpFrame, GpSecurityLevel, HostEvent, NwkAuxSecHeader,
-    NwkFrameControl, NwkFrameType, NwkHeader, CLUSTER_GREEN_POWER, CLUSTER_TOUCHLINK,
-    ENDPOINT_GREEN_POWER, NWK_INTERPAN_FCF, PROFILE_GP, PROFILE_ZLL,
+    ApsHeader, GpAppId, GpDirection, GpFrame, GpFrameType, GpSecurityLevel, HostEvent,
+    NwkAuxSecHeader, NwkFrameControl, NwkFrameType, NwkHeader, CLUSTER_GREEN_POWER,
+    CLUSTER_TOUCHLINK, ENDPOINT_GREEN_POWER, NWK_INTERPAN_FCF, PROFILE_GP, PROFILE_ZLL,
 };
 use zigbee_ncp::ZigbeeNcp;
 use zigbee_znp::{
-    af_cmd, bdb_mode, gp_cmd, AfDataConfirm, AfDataRequest, AfDataRequestExt, AfIncomingMsg,
+    af_cmd, bdb_mode, AfDataConfirm, AfDataRequest, AfDataRequestExt, AfIncomingMsg,
     AfIncomingMsgExt, AfInterPanCtlReq, AfRegisterReq, AppCnfBdbSetChannelReq,
-    AppCnfBdbStartCommissioningReq, GpDataIndRef, InMemoryNvStore, InterPanCtlCmd, MtCmdType,
-    MtFrame, MtFrameDecoder, MtSubsys, SysOsalNvWriteReq, ZnpStatus, NV_PANID, NV_PRECFGKEY,
+    AppCnfBdbStartCommissioningReq, InMemoryNvStore, InterPanCtlCmd, MtCmdType, MtFrame,
+    MtFrameDecoder, MtSubsys, SysOsalNvWriteReq, ZnpStatus, NV_PANID, NV_PRECFGKEY,
 };
 
 const COORD_IEEE: u64 = 0x0012_4B00_14A5_0001;
@@ -334,12 +336,13 @@ fn interpan_touchlink_ctl_tx_rx_and_channel_restore() {
 }
 
 #[test]
-fn green_power_stub_nwk_rx_emits_gp_data_ind() {
+fn green_power_stub_nwk_rx_emits_ep242_zcl_gp_notification() {
     let mut ncp = form_test_network();
 
-    // Build a valid Green Power Data Frame (GPDF): SrcId 0x01020304, Toggle command 0x22.
+    // 1. Standard unsecured Data GPDF (`0x0C`): SrcId 0x01020304, Toggle command 0x22.
     let gp = GpFrame {
-        nwk_fcf: 0x0F,
+        nwk_fcf: 0x0C,
+        frame_type: GpFrameType::Data,
         auto_commissioning: false,
         ext_nwk_fcf_present: false,
         app_id: GpAppId::SrcId,
@@ -401,17 +404,193 @@ fn green_power_stub_nwk_rx_emits_gp_data_ind() {
     let znp_inds = decode_znp_frames(&ncp.drain_znp_tx());
     assert_eq!(znp_inds.len(), 1);
     assert_eq!(znp_inds[0].cmd_type, MtCmdType::Areq);
-    assert_eq!(znp_inds[0].subsys, MtSubsys::Gp);
-    assert_eq!(znp_inds[0].cmd1, gp_cmd::DATA_IND);
+    assert_eq!(znp_inds[0].subsys, MtSubsys::Af);
+    assert_eq!(znp_inds[0].cmd1, af_cmd::INCOMING_MSG);
 
-    let ind = GpDataIndRef::decode(&znp_inds[0].payload).unwrap();
-    assert_eq!(ind.status, ZnpStatus::Success.as_u8());
-    assert_eq!(ind.seq_num, 0x42);
-    assert_eq!(ind.src_addr_mode, 0x00);
-    assert_eq!(ind.dst_addr_mode, 0x02);
-    assert_eq!(ind.dst_pan_id, 0xFFFF);
-    assert_eq!(&ind.dst_addr[..2], &0xFFFFu16.to_le_bytes());
-    assert_eq!(ind.gp_mpdu, &gpdf[..gpdf_len]);
+    let inc = AfIncomingMsg::decode(&znp_inds[0].payload).unwrap();
+    assert_eq!(inc.src_addr, 0x0000);
+    assert_eq!(inc.src_endpoint, ENDPOINT_GREEN_POWER);
+    assert_eq!(inc.dst_endpoint, ENDPOINT_GREEN_POWER);
+    assert_eq!(inc.cluster_id, CLUSTER_GREEN_POWER);
+    assert_eq!(inc.trans_seq_num, 0x42);
+    // ZCL GP Notification (0x00):
+    // [0x01, tsn=0x42, cmd=0x00, options=0x4000 LE, src_id=0x01020304 LE,
+    //  sec_fc=0x00000042 LE, gpd_cmd=0x22, payload_len=0, gpp_short=0x0000 LE, gpp_distance=0xFF]
+    let expected_zcl = vec![
+        0x01, 0x42, 0x00, // ZCL hdr: cluster-specific C->S, tsn, GP Notification
+        0x00, 0x40, // options: AppId=0, ProxyInfoPresent (bit 14)
+        0x04, 0x03, 0x02, 0x01, // gpd_id (SrcId)
+        0x42, 0x00, 0x00, 0x00, // gpd_sec_fc (MAC seq_num for unsecured)
+        0x22, // gpd_cmd_id (Toggle)
+        0x00, // gpd_cmd_payload_len
+        0x00, 0x00, // gpp_short_addr (coordinator 0x0000)
+        0xFF, // gpp_distance (unknown / bare PSDU fallback)
+    ];
+    assert_eq!(inc.data, expected_zcl);
+
+    // 2. Extended Data GPDF (`0x8C`) Commissioning (`0xE0`) with StreamRawRxMeta (RSSI=-50, LQI=220).
+    let comm_payload = [0x02u8, 0x11];
+    let gp_comm = GpFrame {
+        nwk_fcf: 0x8C,
+        frame_type: GpFrameType::Data,
+        auto_commissioning: false,
+        ext_nwk_fcf_present: true,
+        app_id: GpAppId::SrcId,
+        security_level: GpSecurityLevel::NoSecurity,
+        security_key: false,
+        rx_after_tx: true,
+        direction: GpDirection::FromZgpd,
+        src_id: Some(0xAABB_CCDD),
+        src_ieee: None,
+        endpoint: None,
+        sec_frame_counter: None,
+        command_id: 0xE0,
+        command_payload: &comm_payload,
+        mic: None,
+        payload_offset: 0,
+    };
+    let mut comm_gpdf = [0u8; 32];
+    let comm_len = encode_gp_frame_into(&gp_comm, &mut comm_gpdf).unwrap();
+    let comm_builder = FrameBuilder {
+        seq_num: Some(0x77),
+        payload: &comm_gpdf[..comm_len],
+        ..builder
+    };
+    let comm_psdu_len = build_frame(&comm_builder, &mut psdu).unwrap();
+    let rx_meta = StreamRawRxMeta {
+        rssi: -50,
+        noise_floor: -95,
+        flags: 0,
+        channel: TEST_CHANNEL,
+        lqi: 220,
+        timestamp_us: 200_000,
+        rx_error: 0,
+        ack_key_id: 0,
+        ack_frame_counter: 0,
+    };
+    let mut raw_rx = [0u8; MAX_PSDU_LEN + 32];
+    let raw_rx_len = encode_stream_raw_rx(&psdu[..comm_psdu_len], &rx_meta, &mut raw_rx).unwrap();
+
+    let ev_comm = ncp
+        .feed_spinel_frame(&wrap_spinel_rx_psdu(&raw_rx[..raw_rx_len]), 200_000)
+        .unwrap();
+    assert!(matches!(ev_comm, Some(HostEvent::GreenPowerFrame { seq_num: 0x77, .. })));
+
+    let comm_inds = decode_znp_frames(&ncp.drain_znp_tx());
+    assert_eq!(comm_inds.len(), 1);
+    let comm_inc = AfIncomingMsg::decode(&comm_inds[0].payload).unwrap();
+    assert_eq!(comm_inc.src_endpoint, ENDPOINT_GREEN_POWER);
+    assert_eq!(comm_inc.dst_endpoint, ENDPOINT_GREEN_POWER);
+    assert_eq!(comm_inc.cluster_id, CLUSTER_GREEN_POWER);
+    assert_eq!(comm_inc.link_quality, 220);
+    // Commissioning Notification (0x04): options = RxAfterTx(bit 3) | ProxyInfoPresent(bit 11) = 0x0808
+    // gpp_distance: lqi_2bit = (220 >> 6) = 3, rssi_6bit = ((-50 + 110) / 2) = 30 -> (3 << 6) | 30 = 0xDE
+    let expected_comm_zcl = vec![
+        0x01, 0x77, 0x04, // ZCL hdr: GP Commissioning Notification
+        0x08, 0x08, // options: RxAfterTx | ProxyInfoPresent
+        0xDD, 0xCC, 0xBB, 0xAA, // gpd_id
+        0x77, 0x00, 0x00, 0x00, // gpd_sec_fc
+        0xE0, // gpd_cmd_id (Commissioning)
+        0x02, 0x02, 0x11, // payload_len + payload
+        0x00, 0x00, // gpp_short_addr
+        0xDE, // gpp_distance from meta.rssi=-50 & meta.lqi=220
+    ];
+    assert_eq!(comm_inc.data, expected_comm_zcl);
+}
+
+#[test]
+fn intra_pan_ep12_not_hijacked_after_interpan_reg() {
+    let mut ncp = form_test_network();
+
+    // Register Inter-PAN endpoint 12 (typical Z2M Touchlink setup).
+    let reg_rsps = send_znp(
+        &mut ncp,
+        &AfInterPanCtlReq {
+            cmd: InterPanCtlCmd::Reg.as_u8(),
+            data: [12, 0, 0, 0],
+            data_len: 1,
+        }
+        .to_frame(),
+        10_000,
+    );
+    assert_eq!(reg_rsps[0].payload, vec![ZnpStatus::Success.as_u8()]);
+    assert_eq!(ncp.server().interpan_endpoint(), Some(12));
+
+    // Send a normal intra-PAN ZCL command from EP 12 to dst_endpoint=1, dst_pan_id=0.
+    let mut dst_addr = [0u8; 8];
+    dst_addr[..2].copy_from_slice(&ROUTER_SHORT.to_le_bytes());
+    let zcl_toggle = vec![0x01, 0x05, 0x02];
+    let tx_rsps = send_znp(
+        &mut ncp,
+        &AfDataRequestExt {
+            dst_addr_mode: 0x02,
+            dst_addr,
+            dst_endpoint: 1,
+            dst_pan_id: 0x0000,
+            src_endpoint: 12,
+            cluster_id: 0x0006,
+            trans_id: 0x10,
+            options: 0x00,
+            radius: 30,
+            data: zcl_toggle.clone(),
+        }
+        .to_frame(),
+        20_000,
+    );
+    let confirm = tx_rsps
+        .iter()
+        .find(|f| f.cmd_type == MtCmdType::Areq && f.cmd1 == af_cmd::DATA_CONFIRM)
+        .expect("AF_DATA_CONFIRM expected");
+    assert_eq!(
+        AfDataConfirm::decode(&confirm.payload).unwrap().status,
+        ZnpStatus::Success.as_u8()
+    );
+
+    // Must be a normal encrypted intra-PAN NWK/APS frame, NOT an Inter-PAN stub-NWK frame!
+    let spinel_tx = ncp.drain_spinel_tx();
+    assert_eq!(spinel_tx.len(), 1);
+    let sp = decode_spinel_frame(&spinel_tx[0]).unwrap();
+    assert_eq!(sp.prop, Some(SpinelProp::StreamRaw));
+    let mac = parse_frame(sp.payload).unwrap();
+    assert_ne!(&mac.payload[..2], &NWK_INTERPAN_FCF);
+    let decrypted = decrypt_nwk_frame(mac.payload, &TEST_NWK_KEY, Some(COORD_IEEE)).unwrap();
+    let (aps, aps_len) = ApsHeader::parse(&decrypted.payload).unwrap();
+    assert_eq!(aps.frame_type, ApsFrameType::Data);
+    assert_eq!(aps.dst_endpoint, Some(1));
+    assert_eq!(aps.src_endpoint, Some(12));
+    assert_eq!(aps.cluster_id, Some(0x0006));
+    assert_eq!(&decrypted.payload[aps_len..], zcl_toggle.as_slice());
+}
+
+#[test]
+fn on_host_disconnect_restores_channel_from_interpan() {
+    let mut ncp = form_test_network();
+
+    // Switch to Touchlink channel 11 via AF_INTER_PAN_CTL(Set, 11).
+    let set_rsps = send_znp(
+        &mut ncp,
+        &AfInterPanCtlReq {
+            cmd: InterPanCtlCmd::Set.as_u8(),
+            data: [11, 0, 0, 0],
+            data_len: 1,
+        }
+        .to_frame(),
+        10_000,
+    );
+    assert_eq!(set_rsps[0].payload, vec![ZnpStatus::Success.as_u8()]);
+    assert_eq!(ncp.server().interpan_channel(), Some(11));
+    let _ = ncp.drain_spinel_tx();
+
+    // Simulate host USB/serial disconnect mid-scan.
+    ncp.on_host_disconnect();
+
+    assert_eq!(ncp.server().interpan_channel(), None);
+    let spinel_tx = ncp.drain_spinel_tx();
+    assert_eq!(spinel_tx.len(), 1);
+    let sp = decode_spinel_frame(&spinel_tx[0]).unwrap();
+    assert_eq!(sp.cmd, SpinelCmd::PropValueSet);
+    assert_eq!(sp.prop, Some(SpinelProp::PhyChan));
+    assert_eq!(sp.payload, &[TEST_CHANNEL]);
 }
 
 #[test]

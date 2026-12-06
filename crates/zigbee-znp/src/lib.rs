@@ -18,7 +18,7 @@ pub use commands::{
     af_cmd, app_cnf_cmd, bdb_mode, gp_cmd, mt_cap, rpc_err, sapi_cmd, sys_cmd, util_cmd, zdo_cmd,
     AfDataConfirm, AfDataRequest, AfDataRequestExt, AfDataRequestExtRef, AfDataRequestRef,
     AfDataRequestSrcRtg, AfDataRequestSrcRtgRef, AfDeleteReq, AfIncomingMsg, AfIncomingMsgExt,
-    AfIncomingMsgRef, AfInterPanCtlReq, AfRegisterReq, AppCnfBdbAddInstallCodeReq,
+    AfIncomingMsgExtRef, AfIncomingMsgRef, AfInterPanCtlReq, AfRegisterReq, AppCnfBdbAddInstallCodeReq,
     AppCnfBdbCommissioningNotification, AppCnfBdbSetChannelReq,
     AppCnfBdbSetJoinUsesInstallCodeKeyReq, AppCnfBdbSetTcRequireKeyExchangeReq,
     AppCnfBdbStartCommissioningReq, CodecError, GpDataIndRef, InterPanCtlCmd,

@@ -159,10 +159,10 @@ pub use aps_zcl::{
 };
 pub use green_power::{
     build_gp_nonce, decrypt_gp_frame_into, encode_gp_frame_into, encrypt_gp_frame_into,
-    parse_gp_frame, GpAppId, GpDirection, GpError, GpFrame, GpReplayTable, GpSecurityLevel,
-    CLUSTER_GREEN_POWER, ENDPOINT_GREEN_POWER, GP_CCM_SECURITY_CONTROL, GP_NWK_FCF_AUTO_COMM_BIT,
-    GP_NWK_FCF_EXT_BIT, GP_NWK_FCF_MASK_TYPE, GP_NWK_FCF_PROTO_VER_GP, GP_NWK_FCF_PROTO_VER_MASK,
-    GP_REPLAY_CAP, PROFILE_GP,
+    parse_gp_frame, GpAppId, GpDirection, GpError, GpFrame, GpFrameType, GpReplayTable,
+    GpSecurityLevel, CLUSTER_GREEN_POWER, ENDPOINT_GREEN_POWER, GP_CCM_SECURITY_CONTROL,
+    GP_NWK_FCF_AUTO_COMM_BIT, GP_NWK_FCF_EXT_BIT, GP_NWK_FCF_MASK_TYPE, GP_NWK_FCF_PROTO_VER_GP,
+    GP_NWK_FCF_PROTO_VER_MASK, GP_REPLAY_CAP, PROFILE_GP,
 };
 pub use host::{
     HostError, HostEvent, RxApsMeta, ZigbeeHost, ZigbeeHostConfig, BEACON_COOLDOWN_CLOSED_US,

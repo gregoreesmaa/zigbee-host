@@ -12,12 +12,13 @@ use ieee802154_core::spinel::{
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 use zigbee_host::{
-    decode_snapshot, encode_snapshot, ApsDeliveryMode, ApsFrameType, ApsHeader, CoalescedZclCmd,
-    HostError, HostEvent, RxApsMeta, UpdateDeviceStatus, ZigbeeHost, ZigbeeHostConfig,
-    CLUSTER_COLOR_CONTROL, CLUSTER_GROUPS, CLUSTER_LEVEL_CONTROL, CLUSTER_ON_OFF,
-    CLUSTER_TOUCHLINK, ENDPOINT_GREEN_POWER, LINK_STATUS_JITTER_US, MAC_ASSOC_STATUS_SUCCESS,
-    NWK_CMD_ROUTE_RECORD, PROFILE_GP, PROFILE_HA, PROFILE_ZDO, PROFILE_ZLL,
-    SNAPSHOT_FC_SAFETY_JUMP, ZCL_CMD_COLOR_MOVE_TO_COLOR, ZCL_CMD_COLOR_MOVE_TO_COLOR_TEMPERATURE,
+    decode_snapshot, encode_snapshot, parse_gp_frame, ApsDeliveryMode, ApsFrameType, ApsHeader,
+    CoalescedZclCmd, GpAppId, GpSecurityLevel, HostError, HostEvent, RxApsMeta,
+    UpdateDeviceStatus, ZigbeeHost, ZigbeeHostConfig, CLUSTER_COLOR_CONTROL, CLUSTER_GREEN_POWER,
+    CLUSTER_GROUPS, CLUSTER_LEVEL_CONTROL, CLUSTER_ON_OFF, CLUSTER_TOUCHLINK,
+    ENDPOINT_GREEN_POWER, LINK_STATUS_JITTER_US, MAC_ASSOC_STATUS_SUCCESS, NWK_CMD_ROUTE_RECORD,
+    PROFILE_GP, PROFILE_HA, PROFILE_ZDO, PROFILE_ZLL, SNAPSHOT_FC_SAFETY_JUMP,
+    ZCL_CMD_COLOR_MOVE_TO_COLOR, ZCL_CMD_COLOR_MOVE_TO_COLOR_TEMPERATURE,
     ZCL_CMD_COLOR_MOVE_TO_HUE_AND_SATURATION, ZCL_CMD_LEVEL_MOVE_TO_LEVEL,
     ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF,
 };
@@ -26,9 +27,9 @@ use zigbee_znp::nv::{
     NV_SYS_ID_OSAL, NV_SYS_ID_ZSTACK,
 };
 use zigbee_znp::{
-    af_cmd, app_cnf_cmd, bdb_mode, gp_cmd, sys_cmd, zdo_cmd, AfIncomingMsgExt, AfIncomingMsgRef,
-    AfSendRequestRef, GpDataIndRef, InterPanCtlCmd, MtFrame, MtFrameDecoder, MtFrameRef, MtSubsys,
-    NvStore, SysNvReadReq, ZdoLeaveInd, ZdoMsgCbIncomingRef, ZnpActionRef, ZnpServer, ZnpStatus,
+    af_cmd, app_cnf_cmd, bdb_mode, sys_cmd, zdo_cmd, AfIncomingMsgExtRef, AfIncomingMsgRef,
+    AfSendRequestRef, InterPanCtlCmd, MtFrame, MtFrameDecoder, MtFrameRef, MtSubsys, NvStore,
+    SysNvReadReq, ZdoLeaveInd, ZdoMsgCbIncomingRef, ZnpActionRef, ZnpServer, ZnpStatus,
     MAX_PAYLOAD_LEN,
 };
 
@@ -332,9 +333,8 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 self.group_members.entry(group_id).or_default();
             }
 
-            // Pre-compute registered profile_id and Inter-PAN endpoint for AF_DATA_REQUEST* so
-            // SendAfData can run zero-alloc while `self.server` is borrowed by
-            // `handle_frame_ref_with`.
+            // Pre-compute registered profile_id for AF_DATA_REQUEST* so SendAfData can run
+            // zero-alloc while `self.server` is borrowed by `handle_frame_ref_with`.
             let af_registered_profile_id = if frame.subsys == MtSubsys::Af {
                 let src_ep = match frame.cmd1 {
                     af_cmd::DATA_REQUEST | af_cmd::DATA_REQUEST_SRC_RTG => {
@@ -347,7 +347,6 @@ impl<N: NvStore> ZigbeeNcp<N> {
             } else {
                 None
             };
-            let interpan_endpoint = self.server.interpan_endpoint();
 
             // Live NWK frame-counter overlay for SYS_NV_READ on EX_NWK_SEC_MATERIAL_TABLE[0..4]
             // so coordinator backup exports always observe the current monotonic FC without
@@ -498,7 +497,6 @@ impl<N: NvStore> ZigbeeNcp<N> {
                                     use_ot_meta,
                                     last_tick_us,
                                     af_registered_profile_id,
-                                    interpan_endpoint,
                                     req,
                                     now_us,
                                 );
@@ -597,14 +595,17 @@ impl<N: NvStore> ZigbeeNcp<N> {
 
         // Auto-detect OpenThread StreamRaw RX framing (`u16 LE len || psdu || meta`)
         // vs bare PSDU without copying or re-encoding.
-        let (psdu, rx_lqi_opt): (&[u8], Option<u8>) = if sp.cmd == SpinelCmd::PropValueIs {
-            match decode_stream_raw_rx(sp.payload) {
-                Ok((p, meta)) if p.len() >= 3 && p.len() <= MAX_PSDU_LEN => (p, Some(meta.lqi)),
-                _ => (sp.payload, None),
-            }
-        } else {
-            (sp.payload, None)
-        };
+        let (psdu, rx_lqi_opt, rx_rssi): (&[u8], Option<u8>, i8) =
+            if sp.cmd == SpinelCmd::PropValueIs {
+                match decode_stream_raw_rx(sp.payload) {
+                    Ok((p, meta)) if p.len() >= 3 && p.len() <= MAX_PSDU_LEN => {
+                        (p, Some(meta.lqi), meta.rssi)
+                    }
+                    _ => (sp.payload, None, 0),
+                }
+            } else {
+                (sp.payload, None, 0)
+            };
 
         let (event, aps_meta) = match self.host.as_mut() {
             Some(host) => host.handle_mac_psdu_rx_raw(psdu, rx_lqi_opt, now_us)?,
@@ -618,7 +619,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
         self.flush_host_spinel(now_us);
 
         // Translate `HostEvent` into ZNP AREQ indications + Trust Center actions.
-        self.handle_host_event(&event, now_us, rx_lqi, aps_meta);
+        self.handle_host_event(&event, now_us, rx_lqi, rx_rssi, aps_meta);
         if let Some(host) = self.host.as_mut() {
             let addr_dirty = host.take_addr_table_dirty();
             let rx_fc_dirty = host.take_rx_fc_dirty();
@@ -662,10 +663,17 @@ impl<N: NvStore> ZigbeeNcp<N> {
     }
 
     /// Handle USB/serial host disconnect without tearing down the Zigbee network
-    /// or Spinel `IID 1` radio state.
+    /// or Spinel `IID 1` radio state. Restores the network channel if the host
+    /// disconnected mid-Inter-PAN scan.
     pub fn on_host_disconnect(&mut self) {
         self.decoder.reset();
         self.znp_tx.clear();
+        if self.server.interpan_channel().is_some() {
+            self.server.clear_interpan_channel();
+            if let Some(ch) = self.host.as_ref().map(|h| h.config().channel) {
+                self.push_spinel_set(SpinelProp::PhyChan, &[ch]);
+            }
+        }
     }
 
     /// Drain all queued outbound ZNP MT wire frames (ready to write to host serial/USB).
@@ -1087,6 +1095,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
         event: &HostEvent,
         now_us: u64,
         link_quality: u8,
+        rx_rssi: i8,
         aps_meta: Option<RxApsMeta>,
     ) {
         match event {
@@ -1335,7 +1344,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                     (0x00, [0u8; 8])
                 };
                 let tsn = payload.get(1).copied().unwrap_or(0);
-                let msg = AfIncomingMsgExt {
+                let msg = AfIncomingMsgExtRef {
                     group_id: group_id.unwrap_or(0),
                     cluster_id: *cluster_id,
                     src_addr_mode,
@@ -1348,42 +1357,124 @@ impl<N: NvStore> ZigbeeNcp<N> {
                     security_use: 0,
                     timestamp: (now_us / 1_000) as u32,
                     trans_seq_num: tsn,
-                    data: payload.clone(),
+                    data: payload,
                 };
-                let frame = self.server.build_af_incoming_msg_ext(&msg);
-                self.push_znp_frame(&frame);
+                let mut buf = [0u8; MAX_PAYLOAD_LEN];
+                if let Ok(n) = msg.encode_payload_into(&mut buf) {
+                    self.push_znp_frame_ref(MtFrameRef::areq(
+                        MtSubsys::Af,
+                        af_cmd::INCOMING_MSG_EXT,
+                        &buf[..n],
+                    ));
+                }
             }
             HostEvent::GreenPowerFrame {
                 seq_num,
-                src_pan_id,
                 src_addr_mode,
                 src_addr,
-                dst_pan_id,
-                dst_addr_mode,
-                dst_addr,
                 gp_mpdu,
+                ..
             } => {
-                let ind = GpDataIndRef {
-                    status: ZnpStatus::Success.as_u8(),
-                    rssi: 0,
-                    link_quality,
-                    seq_num: *seq_num,
-                    src_addr_mode: *src_addr_mode,
-                    src_pan_id: *src_pan_id,
-                    src_addr: *src_addr,
-                    dst_addr_mode: *dst_addr_mode,
-                    dst_pan_id: *dst_pan_id,
-                    dst_addr: *dst_addr,
-                    gp_mpdu,
+                let mac_src_ieee = if *src_addr_mode == 0x03 {
+                    Some(u64::from_le_bytes(*src_addr))
+                } else {
+                    None
                 };
-                let mut buf = [0u8; MAX_PAYLOAD_LEN];
-                if let Ok(len) = ind.encode_payload_into(&mut buf) {
-                    self.push_znp_frame_ref(MtFrameRef::areq(
-                        MtSubsys::Gp,
-                        gp_cmd::DATA_IND,
-                        &buf[..len],
-                    ));
+                let Ok(gp) = parse_gp_frame(gp_mpdu, mac_src_ieee) else {
+                    return;
+                };
+                let is_commissioning =
+                    gp.auto_commissioning || matches!(gp.command_id, 0xE0 | 0xE4);
+                let zcl_cmd = if is_commissioning { 0x04u8 } else { 0x00u8 };
+                let sec_level = (gp.security_level as u16) & 0x03;
+                let sec_key_type: u16 = match gp.security_level {
+                    GpSecurityLevel::NoSecurity => 0,
+                    GpSecurityLevel::Full4ByteFc4ByteMic
+                    | GpSecurityLevel::Encrypted4ByteFc4ByteMic => {
+                        if gp.security_key {
+                            4
+                        } else {
+                            1
+                        }
+                    }
+                };
+                // ZGP 14-0563 §A.3.3.4.1 (GP Notification 0x00, Table 23) &
+                // §A.3.3.4.3 (GP Commissioning Notification 0x04, Table 25).
+                let options: u16 = if is_commissioning {
+                    ((gp.app_id as u16) & 0x07)
+                        | (u16::from(gp.rx_after_tx) << 3)
+                        | (sec_level << 4)
+                        | (sec_key_type << 6)
+                        | (1u16 << 11) // ProxyInfoPresent
+                } else {
+                    ((gp.app_id as u16) & 0x07)
+                        | (sec_level << 6)
+                        | (sec_key_type << 8)
+                        | (u16::from(gp.rx_after_tx) << 11)
+                        | (1u16 << 14) // ProxyInfoPresent
+                };
+                let gpp_distance = if rx_rssi == 0 {
+                    0xFF
+                } else {
+                    let rssi_6bit =
+                        (((i16::from(rx_rssi)).clamp(-110, 16) + 110) / 2) as u8 & 0x3F;
+                    let lqi_2bit = (link_quality >> 6) & 0x03;
+                    (lqi_2bit << 6) | rssi_6bit
+                };
+                let sec_fc = gp.sec_frame_counter.unwrap_or(u32::from(*seq_num));
+
+                let mut zcl_buf = [0u8; 128];
+                zcl_buf[0] = 0x01; // ZCL cluster-specific, client-to-server
+                zcl_buf[1] = *seq_num;
+                zcl_buf[2] = zcl_cmd;
+                zcl_buf[3..5].copy_from_slice(&options.to_le_bytes());
+                let mut pos = 5;
+                match gp.app_id {
+                    GpAppId::SrcId => {
+                        zcl_buf[pos..pos + 4]
+                            .copy_from_slice(&gp.src_id.unwrap_or(0).to_le_bytes());
+                        pos += 4;
+                    }
+                    GpAppId::Ieee => {
+                        zcl_buf[pos..pos + 8]
+                            .copy_from_slice(&gp.src_ieee.unwrap_or(0).to_le_bytes());
+                        pos += 8;
+                        zcl_buf[pos] = gp.endpoint.unwrap_or(0);
+                        pos += 1;
+                    }
                 }
+                zcl_buf[pos..pos + 4].copy_from_slice(&sec_fc.to_le_bytes());
+                pos += 4;
+                zcl_buf[pos] = gp.command_id;
+                pos += 1;
+                let payload_len = gp.command_payload.len();
+                if pos + 1 + payload_len + 3 > zcl_buf.len() {
+                    return;
+                }
+                zcl_buf[pos] = payload_len as u8;
+                pos += 1;
+                zcl_buf[pos..pos + payload_len].copy_from_slice(gp.command_payload);
+                pos += payload_len;
+                zcl_buf[pos..pos + 2].copy_from_slice(&COORD_SHORT_ADDR.to_le_bytes());
+                pos += 2;
+                zcl_buf[pos] = gpp_distance;
+                pos += 1;
+
+                let gp_meta = RxApsMeta {
+                    dst_endpoint: ENDPOINT_GREEN_POWER,
+                    group_id: 0x0000,
+                    was_broadcast: false,
+                    raw_zcl: Vec::new(),
+                };
+                self.emit_af_incoming(
+                    COORD_SHORT_ADDR,
+                    ENDPOINT_GREEN_POWER,
+                    CLUSTER_GREEN_POWER,
+                    &zcl_buf[..pos],
+                    link_quality,
+                    now_us,
+                    Some(&gp_meta),
+                );
             }
             HostEvent::SpinelControl { .. } | HostEvent::IgnoredMacFrame(_) => {}
             _ => {}
@@ -1470,6 +1561,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
             Some(host) => host.init_spinel_frames(),
             None => return,
         };
+        self.server.clear_interpan_channel();
         for f in init_frames {
             self.push_spinel_tx(&f);
         }
@@ -1788,7 +1880,6 @@ fn handle_send_af_data(
     use_ot_stream_raw_meta: bool,
     last_tick_us: u64,
     registered_profile_id: Option<u16>,
-    interpan_endpoint: Option<u8>,
     req: AfSendRequestRef<'_>,
     now_us: u64,
 ) -> u8 {
@@ -1796,11 +1887,11 @@ fn handle_send_af_data(
         return ZnpStatus::Failure.as_u8();
     };
 
-    // Inter-PAN / Touchlink TX (13-0402 §10.2.1): triggered when dst_pan_id differs from the
-    // coordinator's PAN (including 0xFFFF broadcast PAN) or when transmitting from the endpoint
-    // registered via AF_INTER_PAN_CTL(Reg).
-    let is_interpan = (req.dst_pan_id != 0 && req.dst_pan_id != host.config().pan_id)
-        || interpan_endpoint.is_some_and(|ep| ep == req.src_endpoint);
+    // Inter-PAN / Touchlink TX (13-0402 §10.2.1): matches TI Z-Stack's
+    // `StubAPS_InterPan(panId, endPoint)` rule so normal intra-PAN ZLL traffic
+    // from an endpoint registered via `AF_INTER_PAN_CTL(Reg)` is never hijacked.
+    let is_interpan = req.dst_endpoint == 0xFE
+        || (req.dst_pan_id != 0 && req.dst_pan_id != host.config().pan_id);
     if is_interpan {
         let dst_pan_id = if req.dst_pan_id == 0 {
             MAC_BROADCAST_ADDR

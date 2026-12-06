@@ -5,7 +5,8 @@ use zigbee_znp::server::{DEFAULT_CHANNEL, DEFAULT_PAN_ID, DEFAULT_SECURITY_LEVEL
 use zigbee_znp::{
     af_cmd, app_cnf_cmd, bdb_mode, compute_fcs, gp_cmd, mt_cap, rpc_err, sapi_cmd, sys_cmd,
     util_cmd, zdo_cmd, AfDataConfirm, AfDataRequest, AfDataRequestExt, AfDataRequestSrcRtg,
-    AfDeleteReq, AfIncomingMsg, AfIncomingMsgExt, AfInterPanCtlReq, AfRegisterReq,
+    AfDeleteReq, AfIncomingMsg, AfIncomingMsgExt, AfIncomingMsgExtRef, AfInterPanCtlReq,
+    AfRegisterReq,
     AppCnfBdbAddInstallCodeReq, AppCnfBdbCommissioningNotification, AppCnfBdbSetChannelReq,
     AppCnfBdbSetJoinUsesInstallCodeKeyReq, AppCnfBdbSetTcRequireKeyExchangeReq,
     AppCnfBdbStartCommissioningReq, FrameError, GpDataIndRef, InMemoryNvStore, InterPanCtlCmd,
@@ -2331,17 +2332,58 @@ fn af_inter_pan_ctl_set_reg_chk_clr_and_validation() {
     assert_eq!(server.interpan_channel(), None);
     assert_eq!(server.interpan_endpoint(), None);
 
-    // Chk before Reg returns Failure
-    let chk_req = AfInterPanCtlReq {
+    // Chk semantics match TI Z-Stack StubAPS_InterPan(panId, endPoint):
+    // Success iff ep == 0xFE || (pan_id != 0 && pan_id != self.pan_id).
+    let chk_same_pan = AfInterPanCtlReq {
         cmd: InterPanCtlCmd::Chk.as_u8(),
-        data: [0x62, 0x1A, 13, 0],
+        data: [
+            (DEFAULT_PAN_ID & 0xFF) as u8,
+            (DEFAULT_PAN_ID >> 8) as u8,
+            13,
+            0,
+        ],
         data_len: 3,
     };
-    let out = wire_dispatch(&mut server, chk_req.to_frame());
+    let out = wire_dispatch(&mut server, chk_same_pan.to_frame());
     assert_eq!(out.responses[0].subsys, MtSubsys::Af);
     assert_eq!(out.responses[0].cmd1, af_cmd::INTER_PAN_CTL);
     assert_eq!(out.responses[0].payload, vec![ZnpStatus::Failure.as_u8()]);
     assert!(out.actions.is_empty());
+
+    // pan_id == 0 with non-0xFE endpoint -> Failure
+    let chk_zero_pan = AfInterPanCtlReq {
+        cmd: InterPanCtlCmd::Chk.as_u8(),
+        data: [0x00, 0x00, 13, 0],
+        data_len: 3,
+    };
+    let out = wire_dispatch(&mut server, chk_zero_pan.to_frame());
+    assert_eq!(out.responses[0].payload, vec![ZnpStatus::Failure.as_u8()]);
+
+    // ep == 0xFE (StubAPS Inter-PAN endpoint) -> Success even with pan_id == 0 or self.pan_id
+    for pan in [0x0000u16, DEFAULT_PAN_ID] {
+        let [lo, hi] = pan.to_le_bytes();
+        let chk_ep_fe = AfInterPanCtlReq {
+            cmd: InterPanCtlCmd::Chk.as_u8(),
+            data: [lo, hi, 0xFE, 0],
+            data_len: 3,
+        };
+        let out = wire_dispatch(&mut server, chk_ep_fe.to_frame());
+        assert_eq!(out.responses[0].payload, vec![ZnpStatus::Success.as_u8()]);
+        assert!(out.actions.is_empty());
+    }
+
+    // Foreign non-zero pan_id (0x1234, 0xFFFF) with normal endpoint -> Success
+    for foreign_pan in [0x1234u16, 0xFFFFu16] {
+        let [lo, hi] = foreign_pan.to_le_bytes();
+        let chk_foreign = AfInterPanCtlReq {
+            cmd: InterPanCtlCmd::Chk.as_u8(),
+            data: [lo, hi, 13, 0],
+            data_len: 3,
+        };
+        let out = wire_dispatch(&mut server, chk_foreign.to_frame());
+        assert_eq!(out.responses[0].payload, vec![ZnpStatus::Success.as_u8()]);
+        assert!(out.actions.is_empty());
+    }
 
     // Set invalid channel (10, 27) and truncated Set -> InvalidParam, no state change
     for bad_payload in [vec![1, 10], vec![1, 27], vec![1]] {
@@ -2395,19 +2437,7 @@ fn af_inter_pan_ctl_set_reg_chk_clr_and_validation() {
     );
     assert_eq!(server.interpan_endpoint(), Some(13));
 
-    // Chk matching endpoint -> Success; mismatched endpoint -> Failure; truncated -> InvalidParam
-    let out = wire_dispatch(&mut server, chk_req.to_frame());
-    assert_eq!(out.responses[0].payload, vec![ZnpStatus::Success.as_u8()]);
-    assert!(out.actions.is_empty());
-
-    let mismatch_chk = AfInterPanCtlReq {
-        cmd: InterPanCtlCmd::Chk.as_u8(),
-        data: [0x62, 0x1A, 12, 0],
-        data_len: 3,
-    };
-    let out = wire_dispatch(&mut server, mismatch_chk.to_frame());
-    assert_eq!(out.responses[0].payload, vec![ZnpStatus::Failure.as_u8()]);
-
+    // Chk truncated -> InvalidParam
     let out = wire_dispatch(
         &mut server,
         MtFrame::sreq(MtSubsys::Af, af_cmd::INTER_PAN_CTL, vec![3, 0x62, 0x1A]),
@@ -2462,12 +2492,145 @@ fn af_inter_pan_ctl_set_reg_chk_clr_and_validation() {
     let _ = wire_dispatch(&mut server, SysResetReq { reset_type: 1 }.to_frame());
     assert_eq!(server.interpan_channel(), None);
     assert_eq!(server.interpan_endpoint(), None);
+
+    // clear_interpan_channel() and set_network_formed() both clear interpan_channel
+    let _ = wire_dispatch(
+        &mut server,
+        AfInterPanCtlReq {
+            cmd: InterPanCtlCmd::Set.as_u8(),
+            data: [20, 0, 0, 0],
+            data_len: 1,
+        }
+        .to_frame(),
+    );
+    assert_eq!(server.interpan_channel(), Some(20));
+    server.clear_interpan_channel();
+    assert_eq!(server.interpan_channel(), None);
+
+    let _ = wire_dispatch(
+        &mut server,
+        AfInterPanCtlReq {
+            cmd: InterPanCtlCmd::Set.as_u8(),
+            data: [25, 0, 0, 0],
+            data_len: 1,
+        }
+        .to_frame(),
+    );
+    assert_eq!(server.interpan_channel(), Some(25));
+    let _ = server.set_network_formed(0x2345, [0x11; 8], 15);
+    assert_eq!(server.interpan_channel(), None);
+
+    // AF_DELETE clears interpan_endpoint when deleting the registered Inter-PAN endpoint,
+    // and preserves it when deleting a different endpoint.
+    for ep in [12u8, 13u8] {
+        let out = wire_dispatch(
+            &mut server,
+            AfRegisterReq {
+                endpoint: ep,
+                app_prof_id: 0x0104,
+                app_device_id: 0x0005,
+                app_dev_ver: 0,
+                latency_req: 0,
+                in_clusters: vec![],
+                out_clusters: vec![],
+            }
+            .to_frame(),
+        );
+        assert_eq!(out.responses[0].payload, vec![ZnpStatus::Success.as_u8()]);
+    }
+    let _ = wire_dispatch(
+        &mut server,
+        AfInterPanCtlReq {
+            cmd: InterPanCtlCmd::Reg.as_u8(),
+            data: [13, 0, 0, 0],
+            data_len: 1,
+        }
+        .to_frame(),
+    );
+    assert_eq!(server.interpan_endpoint(), Some(13));
+
+    // Deleting unrelated endpoint 12 leaves interpan_endpoint intact
+    let out = wire_dispatch(&mut server, AfDeleteReq { endpoint: 12 }.to_frame());
+    assert_eq!(out.responses[0].payload, vec![ZnpStatus::Success.as_u8()]);
+    assert_eq!(server.interpan_endpoint(), Some(13));
+
+    // Deleting registered Inter-PAN endpoint 13 clears interpan_endpoint
+    let out = wire_dispatch(&mut server, AfDeleteReq { endpoint: 13 }.to_frame());
+    assert_eq!(out.responses[0].payload, vec![ZnpStatus::Success.as_u8()]);
+    assert_eq!(server.interpan_endpoint(), None);
+}
+
+#[test]
+fn af_incoming_msg_ext_ref_zero_alloc_and_oversize_rejection() {
+    let payload_data = [0x11, 0x22, 0x33, 0x44, 0x55];
+    let msg = AfIncomingMsgExt {
+        group_id: 0x0000,
+        cluster_id: 0x1000,
+        src_addr_mode: 0x03,
+        src_addr: [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08],
+        src_endpoint: 0x0B,
+        src_pan_id: 0xABCD,
+        dst_endpoint: 13,
+        was_broadcast: 0,
+        link_quality: 220,
+        security_use: 0,
+        timestamp: 0x0102_0304,
+        trans_seq_num: 9,
+        data: payload_data.to_vec(),
+    };
+    let view: AfIncomingMsgExtRef<'_> = msg.as_ref();
+    assert_eq!(view.payload_len(), 27 + payload_data.len());
+
+    let mut buf = [0u8; MAX_PAYLOAD_LEN];
+    let n = view.encode_payload_into(&mut buf).unwrap();
+    assert_eq!(n, 27 + payload_data.len());
+    assert_eq!(&buf[..n], msg.to_frame().payload.as_slice());
+
+    let decoded_ref = AfIncomingMsgExtRef::decode(&buf[..n]).unwrap();
+    assert_eq!(decoded_ref, view);
+    assert_eq!(decoded_ref.to_owned(), msg);
+
+    // Exact maximum boundary: 27 + 223 == 250 == MAX_PAYLOAD_LEN succeeds
+    let max_data = [0xABu8; MAX_PAYLOAD_LEN - 27];
+    assert_eq!(max_data.len(), 223);
+    let max_view = AfIncomingMsgExtRef {
+        data: &max_data,
+        ..view
+    };
+    assert_eq!(max_view.encode_payload_into(&mut buf), Ok(MAX_PAYLOAD_LEN));
+
+    // Oversize rejection: 224 bytes -> 27 + 224 == 251 > MAX_PAYLOAD_LEN
+    let oversize_data = [0xCDu8; MAX_PAYLOAD_LEN - 27 + 1];
+    assert_eq!(oversize_data.len(), 224);
+    let oversize_view = AfIncomingMsgExtRef {
+        data: &oversize_data,
+        ..view
+    };
+    assert_eq!(
+        oversize_view.encode_payload_into(&mut buf),
+        Err(FrameError::PayloadTooLong(MAX_PAYLOAD_LEN + 1))
+    );
+
+    // Small output buffer rejection
+    let mut tiny = [0u8; 16];
+    assert_eq!(
+        view.encode_payload_into(&mut tiny),
+        Err(FrameError::BufferTooSmall {
+            required: 27 + payload_data.len(),
+            available: 16,
+        })
+    );
 }
 
 #[test]
 fn gp_subsystem_sreq_and_gp_data_ind_wire_encoding() {
     assert_eq!(MtSubsys::from_u8(0x15), MtSubsys::Gp);
     assert_eq!(MtSubsys::Gp.as_u8(), 0x15);
+    assert_eq!(gp_cmd::DATA_REQ, 0x01);
+    assert_eq!(gp_cmd::SEC_RSP, 0x02);
+    assert_eq!(gp_cmd::SEC_REQ, 0x03);
+    assert_eq!(gp_cmd::DATA_IND, 0x04);
+    assert_eq!(gp_cmd::DATA_CNF, 0x05);
     assert_eq!(
         MtFrame::sreq(MtSubsys::Gp, gp_cmd::DATA_REQ, vec![]).cmd0(),
         0x35
