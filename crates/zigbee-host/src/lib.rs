@@ -1615,11 +1615,25 @@ mod tests {
         host_std.handle_spinel_rx(&annce_rx, 1_000).unwrap();
         host_cmp.handle_spinel_rx(&annce_rx, 1_000).unwrap();
 
-        // Send identical unicast OnOff::On to 0x5555 on both hosts.
+        // First unicast after Device_annce MUST still carry extended_nonce = true so 0x5555
+        // learns the coordinator's EUI-64 before compact nonces are enabled.
         host_std.command_light_on_off(0x5555, true, 10_000);
         host_cmp.command_light_on_off(0x5555, true, 10_000);
-        let std_frames = host_std.tick(120_000);
-        let cmp_frames = host_cmp.tick(120_000);
+        let std_first = host_std.tick(120_000);
+        let cmp_first = host_cmp.tick(120_000);
+        assert_eq!(std_first.len(), 1);
+        assert_eq!(cmp_first.len(), 1);
+        let cmp_first_mac =
+            parse_frame(decode_spinel_frame(&cmp_first[0]).unwrap().payload).unwrap();
+        let dec_first = decrypt_nwk_frame(cmp_first_mac.payload, &TEST_NWK_KEY, None).unwrap();
+        assert!(dec_first.aux_sec.unwrap().extended_nonce);
+        assert!(host_cmp.is_established_next_hop(0x5555));
+
+        // Second unicast to 0x5555 on host_cmp now uses compact 6-byte NWK aux header!
+        host_std.command_light_on_off(0x5555, false, 130_000);
+        host_cmp.command_light_on_off(0x5555, false, 130_000);
+        let std_frames = host_std.tick(140_000);
+        let cmp_frames = host_cmp.tick(140_000);
         assert_eq!(std_frames.len(), 1);
         assert_eq!(cmp_frames.len(), 1);
 
@@ -10670,9 +10684,14 @@ mod tests {
         assert_eq!(host.ieee_to_short(DEVICE_IEEE), Some(0x4001));
         assert!(host.take_addr_table_dirty());
         assert!(!host.take_addr_table_dirty());
-        assert!(host.is_established_next_hop(0x4001));
+        // Not yet established until coordinator has also sent an extended_nonce frame to 0x4001.
+        assert!(!host.is_established_next_hop(0x4001));
         // State was updated to true -> commanding ON is deduplicated!
         assert!(!host.command_light_on_off(0x4001, true, 2_000));
+        // Commanding OFF emits a first extended_nonce unicast, establishing the next hop!
+        assert!(host.command_light_on_off(0x4001, false, 2_500));
+        assert_eq!(host.tick(2_500).len(), 1);
+        assert!(host.is_established_next_hop(0x4001));
 
         // Repeated NWK fc == 0 rejected as ReplayDetected!
         assert_eq!(
@@ -10681,10 +10700,22 @@ mod tests {
         );
 
         // 2. Snapshot roundtrip from consolidated devices map preserves binding & counters.
+        //    (With incoming_nwk_fc == 0, restored host has DEV_FLAG_SENT_EXT_NONCE set via
+        //    persisted short_addr, and becomes established once a frame with fc >= 1 is seen.)
         let snap = host.export_snapshot();
         assert_eq!(snap.devices.len(), 1);
         assert_eq!(snap.devices[0].ieee_addr, DEVICE_IEEE);
         assert_eq!(snap.devices[0].short_addr, 0x4001);
+        let mut snap_fc1 = snap;
+        snap_fc1.devices[0].incoming_nwk_fc = 1;
+        let mut restored = ZigbeeHost::new(ZigbeeHostConfig::new(
+            0x1A62,
+            COORD_IEEE,
+            TEST_NWK_KEY,
+            15,
+        ));
+        restored.restore_snapshot(&snap_fc1);
+        assert!(restored.is_established_next_hop(0x4001));
 
         // 3. NCP-facing broadcast/permit-join helpers work cleanly.
         assert!(host.enqueue_permit_join_broadcast(60, 4_000));
@@ -10692,5 +10723,162 @@ mod tests {
         assert!(host.enqueue_aps_broadcast(0xFFFD, 30, vec![0x00, 0x01]));
         let tx = host.tick(4_000);
         assert_eq!(tx.len(), 1);
+    }
+
+    #[test]
+    fn review1_skip_zcl_value_long_string_struct_and_bool_sentinel_0xff() {
+        // (a) ReportAttributes: LongCharString (0x44) + Struct (0x4C with nested Array 0x48,
+        //     UTCTime 0xE2, 128-bit key 0xF1, NoData 0x00, invalid LongOctetString 0x43)
+        //     followed by OnOff = 0xFF (invalid sentinel, ignored) and OnOff = 0x01 (true).
+        let mut report = vec![
+            0x18, // Global, server->client, disable_default_response
+            0x01, // TSN
+            ZCL_CMD_REPORT_ATTRIBUTES,
+            // Attr 0x0001: LongCharString (0x44), len = 4 ("test")
+            0x01, 0x00, 0x44, 0x04, 0x00, b't', b'e', b's', b't',
+            // Attr 0x0002: Struct (0x4C), count = 5
+            0x02, 0x00, 0x4C, 0x05, 0x00,
+            //   elem 0: UTCTime (0xE2) = 4 bytes
+            0xE2, 1, 2, 3, 4,
+            //   elem 1: Array (0x48) of uint16 (0x21), count = 2
+            0x48, 0x21, 0x02, 0x00, 0xAA, 0xBB, 0xCC, 0xDD,
+            //   elem 2: NoData (0x00) = 0 bytes
+            0x00,
+            //   elem 3: LongOctetString (0x43) invalid sentinel (0xFFFF => 0 bytes)
+            0x43, 0xFF, 0xFF,
+            //   elem 4: 128-bit SecurityKey (0xF1) = 16 bytes
+            0xF1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+            // Attr 0x0000 (OnOff): Bool (0x10) = 0xFF (ZCL invalid sentinel -> MUST be ignored!)
+            0x00, 0x00, ZCL_TYPE_BOOL, 0xFF,
+            // Attr 0x0000 (OnOff): Bool (0x10) = 0x01 (true)
+            0x00, 0x00, ZCL_TYPE_BOOL, 0x01,
+            // Attr 0x0000 (OnOff): Bool (0x10) = 0x00 (false)
+            0x00, 0x00, ZCL_TYPE_BOOL, 0x00,
+        ];
+        let mut seen = Vec::new();
+        scan_zcl_report_on_off(&report, |v| seen.push(v));
+        assert_eq!(seen, vec![true, false]);
+
+        // (b) ReadAttributesResponse with LongCharString + Struct + 0xFF sentinel + valid OnOff.
+        let mut read_rsp = vec![
+            0x18,
+            0x02,
+            ZCL_CMD_READ_ATTRIBUTES_RESPONSE,
+            // Attr 0x0001: status=SUCCESS, LongCharString (0x44), len=2 ("ok")
+            0x01, 0x00, ZCL_STATUS_SUCCESS, 0x44, 0x02, 0x00, b'o', b'k',
+            // Attr 0x0002: status=SUCCESS, Struct (0x4C), count=1 (DoubleFloat 0x3A = 8 bytes)
+            0x02, 0x00, ZCL_STATUS_SUCCESS, 0x4C, 0x01, 0x00, 0x3A, 0, 1, 2, 3, 4, 5, 6, 7,
+            // Attr 0x0000: status=SUCCESS, Bool = 0xFF (ignored)
+            0x00, 0x00, ZCL_STATUS_SUCCESS, ZCL_TYPE_BOOL, 0xFF,
+            // Attr 0x0000: status=SUCCESS, Bool = 0x01 (true)
+            0x00, 0x00, ZCL_STATUS_SUCCESS, ZCL_TYPE_BOOL, 0x01,
+        ];
+        let mut rsp_seen = Vec::new();
+        scan_zcl_read_attr_rsp_on_off(&read_rsp, |v| rsp_seen.push(v));
+        assert_eq!(rsp_seen, vec![true]);
+
+        // Ensure non-0x00/0x01 sentinel (e.g. 0x02) is also ignored without dropping trailing record.
+        report.extend_from_slice(&[0x00, 0x00, ZCL_TYPE_BOOL, 0x02, 0x00, 0x00, ZCL_TYPE_BOOL, 0x01]);
+        seen.clear();
+        scan_zcl_report_on_off(&report, |v| seen.push(v));
+        assert_eq!(seen, vec![true, false, true]);
+        read_rsp.clear();
+    }
+
+    #[test]
+    fn review1_pre_decrypt_echo_drop_link_status_ext_nonce_and_tick_with() {
+        let mut cfg = ZigbeeHostConfig::new(0x1A62, COORD_IEEE, TEST_NWK_KEY, 15);
+        cfg.compact_unicast_nonce = true;
+        let mut host = ZigbeeHost::new(cfg);
+
+        // 1. Pre-decrypt drop of echoed coordinator broadcast: NWK FCF has security=1 (bit 9)
+        //    and nwk_src == 0x0000, with intentionally garbage ciphertext/MIC that would fail
+        //    AES-CCM* if decryption were attempted!
+        let fake_echo_nwk = [
+            0x00, 0x02, // NWK FCF: security = 1 (bit 9)
+            0xFC, 0xFF, // nwk_dst = 0xFFFC
+            0x00, 0x00, // nwk_src = 0x0000 (coordinator!)
+            0x1D, // radius
+            0x05, // seq
+            0xDE, 0xAD, 0xBE, 0xEF, // garbage aux/ciphertext/MIC
+        ];
+        let mac_builder = FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::Data,
+                security_enabled: false,
+                frame_pending: false,
+                ack_request: false,
+                pan_id_compression: true,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::Short,
+                frame_version: FrameVersion::Ieee2003,
+                src_addr_mode: AddrMode::Short,
+            },
+            seq_num: Some(1),
+            dst_pan_id: Some(0x1A62),
+            dst_addr: Addr::Short(0xFFFF),
+            src_pan_id: None,
+            src_addr: Addr::Short(0x2222),
+            aux_security: None,
+            header_ies: &[],
+            payload: &fake_echo_nwk,
+        };
+        let mut psdu = [0u8; MAX_PSDU_LEN];
+        let psdu_len = build_frame(&mac_builder, &mut psdu).unwrap();
+        let (ev, meta) = host
+            .handle_mac_psdu_rx_raw(&psdu[..psdu_len], Some(200), 1_000)
+            .unwrap();
+        assert_eq!(ev, HostEvent::IgnoredMacFrame(FrameType::Data));
+        assert!(meta.is_none());
+
+        // 2. Link Status from router 0x2222 reporting 0x0000 with outgoing_cost > 0 establishes
+        //    both DEV_FLAG_HAS_NWK_FC and DEV_FLAG_SENT_EXT_NONCE.
+        let ls_payload = build_link_status_cmd(
+            &[LinkStatusEntry {
+                neighbor_addr: COORDINATOR_SHORT_ADDR,
+                incoming_cost: 1,
+                outgoing_cost: 2,
+            }],
+            true,
+            true,
+        );
+        let ls_rx = wrap_device_spinel_data(
+            0x1A62,
+            0x2222,
+            DEVICE_IEEE,
+            &TEST_NWK_KEY,
+            1,
+            NwkFrameType::Command,
+            &ls_payload,
+        );
+        host.handle_spinel_rx(&ls_rx, 2_000).unwrap();
+        assert!(host.is_established_next_hop(0x2222));
+
+        // TrustCenterRejoin via router clears DEV_FLAG_SENT_EXT_NONCE!
+        host.permit_join(60, 3_000);
+        host.handle_update_device(
+            0x3333,
+            UpdateDeviceCommand {
+                device_ieee: DEVICE_IEEE,
+                device_short: 0x2222,
+                status: UpdateDeviceStatus::TrustCenterRejoin,
+            },
+            3_000,
+        )
+        .unwrap();
+        assert!(!host.is_established_next_hop(0x2222));
+
+        // 3. tick_with emits scheduled frames without allocating Vec<Vec<u8>>.
+        host.register_group(0x1001, [0x4001, 0x4002]);
+        host.command_light_on_off(0x4001, true, 10_000);
+        host.command_light_on_off(0x4002, true, 10_000);
+        let mut emitted = Vec::new();
+        host.tick_with(120_000, |frame| emitted.push(frame.to_vec()));
+        // 1 immediate_tx (Tunnel-Data from TrustCenterRejoin) + 1 coalesced Groupcast
+        assert_eq!(emitted.len(), 2);
+        let sp = decode_spinel_frame(&emitted[1]).unwrap();
+        assert_eq!(sp.header.iid, Iid::Zigbee);
+        assert_eq!(sp.prop, Some(SpinelProp::StreamRaw));
     }
 }

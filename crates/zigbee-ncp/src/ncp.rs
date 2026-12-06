@@ -9,7 +9,7 @@ use ieee802154_core::spinel::{
     decode_spinel_frame, decode_stream_raw_rx, decode_uint21, encode_spinel_frame, Iid, SpinelCmd,
     SpinelFrame, SpinelHeader, SpinelProp,
 };
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 use zigbee_host::{
     decode_snapshot, encode_snapshot, ApsDeliveryMode, ApsFrameType, ApsHeader, CoalescedZclCmd,
     HostError, HostEvent, RxApsMeta, UpdateDeviceStatus, ZigbeeHost, ZigbeeHostConfig,
@@ -65,8 +65,6 @@ const SNAPSHOT_FLUSH_INTERVAL_US: u64 = 60_000_000;
 const SPINEL_STATUS_RESET_MIN: u32 = 112;
 const SPINEL_STATUS_RESET_MAX: u32 = 120;
 
-/// Z-Stack `ZDO_EXT_ADD_GROUP` command ID (`0x47`).
-const ZDO_EXT_ADD_GROUP_CMD: u8 = 0x47;
 /// Default LQI reported on `AF_INCOMING_MSG` when bare-PSDU Spinel RX has no metadata.
 const DEFAULT_LINK_QUALITY: u8 = 200;
 
@@ -172,6 +170,16 @@ enum DeferredServerAction {
     SoftReset,
 }
 
+/// Owned byte buffer whose contents are zeroized on drop (`no_std` + `alloc`
+/// compatible without requiring the `zeroize/alloc` feature).
+struct ZeroizedBytes(Vec<u8>);
+
+impl Drop for ZeroizedBytes {
+    fn drop(&mut self) {
+        self.0.as_mut_slice().zeroize();
+    }
+}
+
 /// Complete onboard Zigbee 3.0 Network Co-Processor bridging Z-Stack 3.x.0 ZNP
 /// serial MT frames to OpenThread Multi-IID Spinel (`IID 1`) radio frames.
 pub struct ZigbeeNcp<N: NvStore> {
@@ -183,7 +191,7 @@ pub struct ZigbeeNcp<N: NvStore> {
     znp_tx: FrameQueue,
     spinel_tx: FrameQueue,
     permit_join_was_open: bool,
-    pending_install_codes: Vec<(u64, Vec<u8>)>,
+    pending_install_codes: Vec<(u64, ZeroizedBytes)>,
     use_ot_stream_raw_meta: bool,
     tx_power_dbm: i8,
     snapshot_dirty: bool,
@@ -193,6 +201,7 @@ pub struct ZigbeeNcp<N: NvStore> {
     persisted_aps_fc: u32,
     group_members: BTreeMap<u16, Vec<u16>>,
     spinel_tid: u8,
+    zdo_tsn: u8,
     init_nwk_fc: u32,
     init_aps_fc: u32,
 }
@@ -201,9 +210,6 @@ impl<N: NvStore> Drop for ZigbeeNcp<N> {
     fn drop(&mut self) {
         if let Some(ref mut seed) = self.tclk_seed {
             seed.zeroize();
-        }
-        for (_, code) in &mut self.pending_install_codes {
-            code.zeroize();
         }
     }
 }
@@ -233,6 +239,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
             persisted_aps_fc: 0,
             group_members: BTreeMap::new(),
             spinel_tid: 1,
+            zdo_tsn: 1,
             init_nwk_fc: 1,
             init_aps_fc: 1,
         }
@@ -305,9 +312,9 @@ impl<N: NvStore> ZigbeeNcp<N> {
         self.last_tick_us = self.last_tick_us.max(now_us);
         let mut decoder = core::mem::take(&mut self.decoder);
         decoder.feed_with(bytes, |frame| {
-            // Track ZDO_EXT_ADD_GROUP (subsys=Zdo, cmd1=0x47: ep(1) + group_id(2)).
+            // Track ZDO_EXT_ADD_GROUP (subsys=Zdo, cmd1=0x4B: ep(1) + group_id(2)).
             if frame.subsys == MtSubsys::Zdo
-                && frame.cmd1 == ZDO_EXT_ADD_GROUP_CMD
+                && frame.cmd1 == zdo_cmd::EXT_ADD_GROUP
                 && frame.payload.len() >= 3
             {
                 let group_id = u16::from_le_bytes([frame.payload[1], frame.payload[2]]);
@@ -377,6 +384,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 let host = &mut self.host;
                 let group_members = &mut self.group_members;
                 let pending_install_codes = &mut self.pending_install_codes;
+                let zdo_tsn = &mut self.zdo_tsn;
                 let use_ot_meta = self.use_ot_stream_raw_meta;
                 let last_tick_us = self.last_tick_us;
 
@@ -466,7 +474,8 @@ impl<N: NvStore> ZigbeeNcp<N> {
                                 if let Some(h) = host.as_mut() {
                                     let _ = h.register_install_code(ieee, code);
                                 } else {
-                                    pending_install_codes.push((ieee, code.to_vec()));
+                                    pending_install_codes
+                                        .push((ieee, ZeroizedBytes(code.to_vec())));
                                 }
                             }
                             ZnpActionRef::SendAfData(req) => {
@@ -491,6 +500,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                                     host.as_deref_mut(),
                                     spinel_tx,
                                     use_ot_meta,
+                                    zdo_tsn,
                                     cluster_id,
                                     payload,
                                     now_us,
@@ -785,12 +795,24 @@ impl<N: NvStore> ZigbeeNcp<N> {
             self.derive_default_network_key()
         });
 
+        let persisted_nwk_fc = fc_nwk.max(sec_mat_fc);
+        let safe_persisted_nwk_fc = if persisted_nwk_fc > 0 {
+            persisted_nwk_fc.saturating_add(SNAPSHOT_FC_SAFETY_JUMP)
+        } else {
+            0
+        };
+        let safe_persisted_aps_fc = if fc_aps > 0 {
+            fc_aps.saturating_add(SNAPSHOT_FC_SAFETY_JUMP)
+        } else {
+            0
+        };
+
         let mut cfg = ZigbeeHostConfig::new(pan_id, coord_ieee, key, channel);
         cfg.extended_pan_id = ext_pan_u64;
         cfg.tclk_rng_seed = self.tclk_seed;
         cfg.compact_unicast_nonce = true;
-        cfg.initial_nwk_frame_counter = self.init_nwk_fc.max(sec_mat_fc).max(fc_nwk).max(1);
-        cfg.initial_aps_frame_counter = self.init_aps_fc.max(fc_aps).max(1);
+        cfg.initial_nwk_frame_counter = self.init_nwk_fc.max(safe_persisted_nwk_fc).max(1);
+        cfg.initial_aps_frame_counter = self.init_aps_fc.max(safe_persisted_aps_fc).max(1);
 
         let mut host = Box::new(ZigbeeHost::new(cfg));
         host.set_periodic_link_status(true);
@@ -825,7 +847,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
         // Apply any install codes registered prior to network formation.
         let pending = core::mem::take(&mut self.pending_install_codes);
         for (ieee, code) in pending {
-            let _ = host.register_install_code(ieee, &code);
+            let _ = host.register_install_code(ieee, &code.0);
         }
 
         // Apply any previously registered StormShaper groups.
@@ -929,7 +951,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                     // allocated directly from ZigbeeHost so CCM* nonces never collide.
                     if let Some(aps_fc) = self.alloc_host_aps_fc() {
                         let tk_frame = self.host.as_mut().and_then(|host| {
-                            let tc_key = host.device_link_key(*device_ieee);
+                            let tc_key = Zeroizing::new(host.device_link_key(*device_ieee));
                             host.build_transport_key_spinel(
                                 *assigned_short,
                                 *device_ieee,
@@ -1164,8 +1186,6 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 &encoded,
             );
             encoded.zeroize();
-            self.persisted_nwk_fc = snap.outgoing_nwk_fc;
-            self.persisted_aps_fc = snap.outgoing_aps_fc;
             self.snapshot_dirty = false;
             self.last_snapshot_save_us = now_us;
         }
@@ -1433,26 +1453,26 @@ fn push_spinel_tx_into(spinel_tx: &mut FrameQueue, use_ot_stream_raw_meta: bool,
             if sp.cmd == SpinelCmd::PropValueSet && sp.prop == Some(SpinelProp::StreamRaw) {
                 let psdu = sp.payload;
                 if psdu.len() <= MAX_PSDU_LEN {
+                    const _: () = assert!(
+                        SpinelCmd::PropValueSet.to_u32() < 0x80
+                            && SpinelProp::StreamRaw.to_u32() < 0x80
+                    );
                     let ack_req = psdu.first().is_some_and(|b| (b & (1 << 5)) != 0);
-                    // Trimmed OpenThread StreamRaw TX metadata:
-                    // - ack_req == true:  [psdu_len_le(2) || psdu] (15 B saved; decode defaults ch=0, csma=4, retries=3, csma_ca=true)
-                    // - ack_req == false: [psdu_len_le(2) || psdu || 0, 4, 0] (12 B saved; max_frame_retries=0)
-                    let mut tx_payload = [0u8; MAX_PSDU_LEN + 5];
-                    tx_payload[0..2].copy_from_slice(&(psdu.len() as u16).to_le_bytes());
-                    tx_payload[2..2 + psdu.len()].copy_from_slice(psdu);
-                    let tx_len = if ack_req {
-                        2 + psdu.len()
-                    } else {
-                        tx_payload[2 + psdu.len()..5 + psdu.len()].copy_from_slice(&[0, 4, 0]);
-                        5 + psdu.len()
-                    };
-                    let wrapped = SpinelFrame {
-                        header: SpinelHeader::new(Iid::Zigbee, 0),
-                        cmd: sp.cmd,
-                        prop: sp.prop,
-                        payload: &tx_payload[..tx_len],
-                    };
-                    spinel_tx.push_with(tx_len + 16, |out| encode_spinel_frame(&wrapped, out).ok());
+                    // Trimmed OpenThread StreamRaw TX metadata written directly into spinel_tx:
+                    // - ack_req == true:  [hdr, cmd, prop, psdu_len_le(2), psdu]
+                    // - ack_req == false: [hdr, cmd, prop, psdu_len_le(2), psdu, 0, 4, 0]
+                    let total_len = 5 + psdu.len() + if ack_req { 0 } else { 3 };
+                    spinel_tx.push_with(total_len, |out| {
+                        out[0] = SpinelHeader::new(Iid::Zigbee, 0).to_byte();
+                        out[1] = SpinelCmd::PropValueSet as u8;
+                        out[2] = SpinelProp::StreamRaw.to_u32() as u8;
+                        out[3..5].copy_from_slice(&(psdu.len() as u16).to_le_bytes());
+                        out[5..5 + psdu.len()].copy_from_slice(psdu);
+                        if !ack_req {
+                            out[5 + psdu.len()..total_len].copy_from_slice(&[0, 4, 0]);
+                        }
+                        Some(total_len)
+                    });
                     return;
                 }
             }
@@ -1470,10 +1490,9 @@ fn flush_host_spinel_into(
     let Some(host) = host else {
         return;
     };
-    let frames = host.tick(now_us);
-    for f in frames {
-        push_spinel_tx_into(spinel_tx, use_ot_stream_raw_meta, &f);
-    }
+    host.tick_with(now_us, |frame| {
+        push_spinel_tx_into(spinel_tx, use_ot_stream_raw_meta, frame);
+    });
 }
 
 fn register_group_in(
@@ -1727,6 +1746,7 @@ fn handle_send_zdo(
     host: Option<&mut ZigbeeHost>,
     spinel_tx: &mut FrameQueue,
     use_ot_stream_raw_meta: bool,
+    zdo_tsn: &mut u8,
     cluster_id: u16,
     payload: &[u8],
     now_us: u64,
@@ -1734,23 +1754,29 @@ fn handle_send_zdo(
     let Some(host) = host else {
         return;
     };
-    let dst_short = if payload.len() >= 3 {
-        u16::from_le_bytes([payload[1], payload[2]])
+    let (dst_short, body) = if payload.len() >= 2 {
+        (u16::from_le_bytes([payload[0], payload[1]]), &payload[2..])
     } else {
-        NWK_BROADCAST_ROUTERS
+        (NWK_BROADCAST_ROUTERS, &[][..])
     };
+    let tsn = *zdo_tsn;
+    *zdo_tsn = zdo_tsn.wrapping_add(1);
+
     if dst_short >= 0xFFF8 {
-        let aps_cnt = payload.first().copied().unwrap_or(0);
-        let aps = ApsHeader::zdo(ApsDeliveryMode::Broadcast, cluster_id, aps_cnt, false);
+        let aps = ApsHeader::zdo(ApsDeliveryMode::Broadcast, cluster_id, tsn, false);
         let mut aps_buf = [0u8; MAX_PSDU_LEN];
         let hdr_len = aps.encode_into(&mut aps_buf);
-        let total = hdr_len + payload.len();
+        let total = hdr_len + 1 + body.len();
         if total <= MAX_PSDU_LEN {
-            aps_buf[hdr_len..total].copy_from_slice(payload);
+            aps_buf[hdr_len] = tsn;
+            aps_buf[hdr_len + 1..total].copy_from_slice(body);
             let _ = host.enqueue_aps_broadcast(dst_short, 30, aps_buf[..total].to_vec());
         }
     } else {
-        let _ = host.enqueue_unicast(dst_short, 0, 0, cluster_id, PROFILE_ZDO, payload.to_vec());
+        let mut ota_zdo = Vec::with_capacity(1 + body.len());
+        ota_zdo.push(tsn);
+        ota_zdo.extend_from_slice(body);
+        let _ = host.enqueue_unicast(dst_short, 0, 0, cluster_id, PROFILE_ZDO, ota_zdo);
     }
     flush_host_spinel_into(Some(host), spinel_tx, use_ot_stream_raw_meta, now_us);
 }

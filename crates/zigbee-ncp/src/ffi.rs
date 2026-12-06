@@ -131,7 +131,12 @@ pub struct FfiNvStore {
 }
 
 impl FfiNvStore {
-    fn new(vtable: ZigbeeNcpNvVtable) -> Self {
+    /// Construct a new [`FfiNvStore`] backed by a C vtable.
+    ///
+    /// # Safety
+    /// Any non-null function pointers and `vtable.ctx` must remain valid for
+    /// the lifetime of this [`FfiNvStore`], and `get` must respect `buf_cap`.
+    pub unsafe fn new(vtable: ZigbeeNcpNvVtable) -> Self {
         #[cfg(feature = "ffi-nv-fallback")]
         let fallback = if vtable.get.is_none() && vtable.set.is_none() {
             Some(InMemoryNvStore::new())
@@ -217,7 +222,7 @@ impl NvStore for FfiNvStore {
             Some(CacheEntry::Present(v)) => {
                 let n = v.len().min(out.len());
                 out[..n].copy_from_slice(&v[..n]);
-                return Some(n);
+                return Some(v.len());
             }
             Some(CacheEntry::Missing) => return None,
             None => {}
@@ -350,6 +355,7 @@ impl NvStore for FfiNvStore {
                 )
             };
             if n == NV_NOT_FOUND {
+                buf.zeroize();
                 self.cache.borrow_mut().insert(key, CacheEntry::Missing);
                 None
             } else if n >= 0 {
@@ -360,9 +366,12 @@ impl NvStore for FfiNvStore {
                     self.cache
                         .borrow_mut()
                         .insert(key, CacheEntry::Present(buf));
+                } else {
+                    buf.zeroize();
                 }
                 Some(written)
             } else {
+                buf.zeroize();
                 None
             }
         }
@@ -426,7 +435,9 @@ pub unsafe extern "C" fn zigbee_ncp_create(
         Some(arr)
     };
 
-    let store = FfiNvStore::new(nv);
+    // SAFETY: Caller guarantees `nv` vtable pointers and context remain valid
+    // until `zigbee_ncp_destroy` is called.
+    let store = unsafe { FfiNvStore::new(nv) };
     let ncp = ZigbeeNcp::new(store, coordinator_ieee, seed);
     let handle = Box::new(ZigbeeNcpHandle {
         ncp,

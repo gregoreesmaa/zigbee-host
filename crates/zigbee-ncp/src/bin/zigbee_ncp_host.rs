@@ -39,6 +39,7 @@ const HDLC_RX_BUF_CAP: usize = 2048;
 const SPINEL_RX_READ_BUF_LEN: usize = 2048;
 const ZNP_RX_READ_BUF_LEN: usize = 1024;
 const EVENT_CHANNEL_CAP: usize = 256;
+const MAX_EVENTS_PER_ITER: usize = 64;
 const ZNP_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const RX_ERR_WINDOW: Duration = Duration::from_secs(60);
 const RX_ERR_BURST_LIMIT: u32 = 5;
@@ -527,6 +528,7 @@ fn open_spinel_transport(
         if let Some(addr) = target.strip_prefix("tcp://") {
             let stream = TcpStream::connect(addr)?;
             stream.set_nodelay(true)?;
+            stream.set_write_timeout(Some(ZNP_WRITE_TIMEOUT))?;
             let reader_stream = stream.try_clone()?;
             (Box::new(reader_stream), Box::new(stream))
         } else {
@@ -870,8 +872,15 @@ fn main() {
 
         if let Some(ev) = first_event {
             handle_event(ev);
-            while let Ok(ev) = event_rx.try_recv() {
-                handle_event(ev);
+            let mut drained = 1usize;
+            while drained < MAX_EVENTS_PER_ITER {
+                match event_rx.try_recv() {
+                    Ok(ev) => {
+                        handle_event(ev);
+                        drained += 1;
+                    }
+                    Err(_) => break,
+                }
             }
         }
 

@@ -474,6 +474,10 @@ const SHORT_ADDR_UNKNOWN: u16 = 0xFFFF;
 const DEV_FLAG_HAS_NWK_FC: u8 = 1 << 0;
 /// [`DeviceRecord::flags`] bit indicating `incoming_aps_fc` has been initialized.
 const DEV_FLAG_HAS_APS_FC: u8 = 1 << 1;
+/// [`DeviceRecord::flags`] bit indicating `0x0000` has transmitted at least one frame carrying its
+/// EUI-64 (`extended_nonce = true` unicast, `AssociationResponse`, `RejoinResponse`, direct
+/// `Transport-Key`) to this peer (or its `Link Status` reported `0x0000` with `outgoing_cost > 0`).
+const DEV_FLAG_SENT_EXT_NONCE: u8 = 1 << 2;
 /// Maximum number of expanded per-device custom TCLK AES-128 ciphers cached in SRAM.
 const TCLK_CIPHER_CACHE_CAP: usize = 4;
 
@@ -520,6 +524,11 @@ impl DeviceRecord {
     #[inline]
     fn has_aps_fc(&self) -> bool {
         (self.flags & DEV_FLAG_HAS_APS_FC) != 0
+    }
+
+    #[inline]
+    fn sent_ext_nonce(&self) -> bool {
+        (self.flags & DEV_FLAG_SENT_EXT_NONCE) != 0
     }
 
     #[inline]
@@ -1063,16 +1072,25 @@ impl ZigbeeHost {
         self.nwk_frame_counter = self.nwk_frame_counter.max(safe_nwk_fc);
         self.aps_frame_counter = self.aps_frame_counter.max(safe_aps_fc);
         for dev in &snap.devices {
-            if dev.short_addr != COORDINATOR_SHORT_ADDR && dev.short_addr < 0xFFF8 {
+            let has_valid_short =
+                dev.short_addr != COORDINATOR_SHORT_ADDR && dev.short_addr < 0xFFF8;
+            if has_valid_short {
                 self.bind_short_to_ieee(dev.short_addr, dev.ieee_addr);
             }
-            if dev.incoming_nwk_fc > 0 || dev.incoming_aps_fc > 0 || dev.link_key.is_some() {
+            if dev.incoming_nwk_fc > 0
+                || dev.incoming_aps_fc > 0
+                || dev.link_key.is_some()
+                || has_valid_short
+            {
                 let rec = self.devices.entry(dev.ieee_addr).or_default();
                 if dev.incoming_nwk_fc > 0
                     && (!rec.has_nwk_fc() || dev.incoming_nwk_fc > rec.incoming_nwk_fc)
                 {
                     rec.incoming_nwk_fc = dev.incoming_nwk_fc;
                     rec.flags |= DEV_FLAG_HAS_NWK_FC;
+                }
+                if dev.incoming_nwk_fc > 0 || has_valid_short {
+                    rec.flags |= DEV_FLAG_SENT_EXT_NONCE;
                 }
                 if dev.incoming_aps_fc > 0
                     && (!rec.has_aps_fc() || dev.incoming_aps_fc > rec.incoming_aps_fc)
@@ -1392,14 +1410,31 @@ impl ZigbeeHost {
         core::mem::replace(&mut self.addr_table_dirty, false)
     }
 
-    /// Return `true` iff `mac_dst` has a known IEEE binding AND we have already received at
-    /// least one NWK-secured frame from it (`DEV_FLAG_HAS_NWK_FC`), proving bidirectional
-    /// link establishment so compact NWK nonces (`extended_nonce = false`) are safe to emit.
+    /// Return `true` iff `mac_dst` has a known IEEE binding, we have received at least one
+    /// NWK-secured frame from it (`DEV_FLAG_HAS_NWK_FC`), AND `0x0000` has already proven that
+    /// `mac_dst` knows the coordinator's EUI-64 (`DEV_FLAG_SENT_EXT_NONCE`), so compact NWK
+    /// nonces (`extended_nonce = false`) are safe to emit.
     pub fn is_established_next_hop(&self, mac_dst: u16) -> bool {
         self.short_to_ieee
             .get(&mac_dst)
             .and_then(|ieee| self.devices.get(ieee))
-            .is_some_and(DeviceRecord::has_nwk_fc)
+            .is_some_and(|rec| rec.has_nwk_fc() && rec.sent_ext_nonce())
+    }
+
+    #[inline]
+    fn mark_sent_ext_nonce_short(&mut self, short_addr: u16) {
+        if let Some(&ieee) = self.short_to_ieee.get(&short_addr) {
+            if let Some(rec) = self.devices.get_mut(&ieee) {
+                rec.flags |= DEV_FLAG_SENT_EXT_NONCE;
+            }
+        }
+    }
+
+    #[inline]
+    fn mark_sent_ext_nonce_ieee(&mut self, device_ieee: u64) {
+        if let Some(rec) = self.devices.get_mut(&device_ieee) {
+            rec.flags |= DEV_FLAG_SENT_EXT_NONCE;
+        }
     }
 
     fn bind_short_to_ieee(&mut self, short_addr: u16, device_ieee: u64) {
@@ -1678,7 +1713,10 @@ impl ZigbeeHost {
         nwk_hdr.try_encode_into(&mut nwk_buf[..hdr_len])?;
         nwk_buf[hdr_len..total_nwk].copy_from_slice(aps_bytes);
 
-        self.wrap_mac_data_spinel(dst_short, true, &nwk_buf[..total_nwk])
+        let frame = self.wrap_mac_data_spinel(dst_short, true, &nwk_buf[..total_nwk])?;
+        self.mark_sent_ext_nonce_ieee(dst_ieee);
+        self.mark_sent_ext_nonce_short(dst_short);
+        Ok(frame)
     }
 
     /// Build a full Spinel `IID 1` `StreamRaw` frame carrying an APS-encrypted `Transport-Key`
@@ -1701,9 +1739,10 @@ impl ZigbeeHost {
         self.wrap_transport_key_spinel(dst_short, dst_ieee, &aps_bytes)
     }
 
-    /// Advance the host state machine to `now_us` and return all Spinel `IID 1` frames
-    /// ready to transmit to the RCP / bridge.
-    pub fn tick(&mut self, now_us: u64) -> Vec<Vec<u8>> {
+    /// Advance the host state machine to `now_us` and emit all ready Spinel `IID 1` frames
+    /// to `emit`, using a stack `[u8; 3 + MAX_PSDU_LEN]` buffer to avoid per-frame heap
+    /// allocations on scheduled TX paths.
+    pub fn tick_with(&mut self, now_us: u64, mut emit: impl FnMut(&[u8])) {
         self.last_tick_us = self.last_tick_us.max(now_us);
         if self.periodic_link_status_enabled {
             self.tick_link_status(now_us);
@@ -1712,19 +1751,22 @@ impl ZigbeeHost {
         scheduled.clear();
         self.shaper.tick_host_into(now_us, &mut scheduled);
         let expired_src_match = self.expire_indirect_tx(now_us);
-        let mut frames =
-            Vec::with_capacity(self.immediate_tx.len() + expired_src_match.len() + scheduled.len());
 
         while let Some(imm) = self.immediate_tx.pop_front() {
-            frames.push(imm);
+            emit(&imm);
         }
-        frames.extend(expired_src_match);
+        for frame in expired_src_match {
+            emit(&frame);
+        }
 
+        let mut spinel_buf = [0u8; 3 + MAX_PSDU_LEN];
         for item in scheduled.drain(..) {
             match item {
                 HostScheduledTx::GroupcastOnOff { group_id, on } => {
-                    if let Ok(frame) = self.build_groupcast_on_off_spinel(group_id, on) {
-                        frames.push(frame);
+                    if let Ok(len) =
+                        self.build_groupcast_on_off_spinel_into(group_id, on, &mut spinel_buf)
+                    {
+                        emit(&spinel_buf[..len]);
                     }
                 }
                 HostScheduledTx::GroupcastZcl {
@@ -1732,8 +1774,13 @@ impl ZigbeeHost {
                     src_ep,
                     cmd,
                 } => {
-                    if let Ok(frame) = self.build_groupcast_zcl_spinel(group_id, src_ep, &cmd) {
-                        frames.push(frame);
+                    if let Ok(len) = self.build_groupcast_zcl_spinel_into(
+                        group_id,
+                        src_ep,
+                        &cmd,
+                        &mut spinel_buf,
+                    ) {
+                        emit(&spinel_buf[..len]);
                     }
                 }
                 HostScheduledTx::RouteFailover(dst_addr) => {
@@ -1753,35 +1800,47 @@ impl ZigbeeHost {
                             continue;
                         }
                     }
-                    if let Ok(frame) = self.build_in_flight_unicast_spinel(dst_addr, aps_counter) {
+                    if let Ok(len) = self.build_in_flight_unicast_spinel_into(
+                        dst_addr,
+                        aps_counter,
+                        &mut spinel_buf,
+                    ) {
                         // Automatic indirect routing ONLY for direct neighbors with !rx_on_when_idle.
                         if let Some(dst_ieee) = sleepy_ieee {
-                            if frame.len() > 3 {
+                            if len > 3 {
                                 let was_empty = self.indirect_tx_len(dst_ieee) == 0;
                                 self.enqueue_indirect_tx_inner(
                                     dst_ieee,
-                                    frame[3..].to_vec(),
+                                    spinel_buf[3..len].to_vec(),
                                     now_us,
                                     Some(aps_counter),
                                 );
                                 if was_empty {
-                                    frames.extend(self.build_src_match_insert_frames(dst_ieee));
+                                    for frame in self.build_src_match_insert_frames(dst_ieee) {
+                                        emit(&frame);
+                                    }
                                 }
                                 continue;
                             }
                         }
-                        frames.push(frame);
+                        emit(&spinel_buf[..len]);
                     }
                 }
                 HostScheduledTx::Broadcast(bcast) => {
-                    if let Ok(frame) = self.build_broadcast_spinel(&bcast) {
-                        frames.push(frame);
+                    if let Ok(len) = self.build_broadcast_spinel_into(&bcast, &mut spinel_buf) {
+                        emit(&spinel_buf[..len]);
                     }
                 }
             }
         }
         self.scheduled_scratch = scheduled;
+    }
 
+    /// Advance the host state machine to `now_us` and return all Spinel `IID 1` frames
+    /// ready to transmit to the RCP / bridge.
+    pub fn tick(&mut self, now_us: u64) -> Vec<Vec<u8>> {
+        let mut frames = Vec::new();
+        self.tick_with(now_us, |frame| frames.push(frame.to_vec()));
         frames
     }
 
@@ -1922,6 +1981,9 @@ impl ZigbeeHost {
                             assigned_short,
                             status,
                         )?;
+                        if status == MAC_ASSOC_STATUS_SUCCESS {
+                            self.mark_sent_ext_nonce_ieee(device_ieee);
+                        }
                         self.immediate_tx.push_back(rsp_spinel);
                         return Ok((
                             HostEvent::AssociationResponded {
@@ -2003,6 +2065,15 @@ impl ZigbeeHost {
                 Ok((HostEvent::IgnoredMacFrame(FrameType::MacCommand), None))
             }
             FrameType::Data => {
+                // Fast pre-decrypt drop of echoed coordinator NWK broadcasts/frames:
+                // NWK FCF bit 9 = security enabled, bytes 4..6 = nwk_src_addr.
+                if mac.payload.len() >= 8 {
+                    let nwk_fcf = u16::from_le_bytes([mac.payload[0], mac.payload[1]]);
+                    let nwk_src = u16::from_le_bytes([mac.payload[4], mac.payload[5]]);
+                    if (nwk_fcf & (1 << 9)) != 0 && nwk_src == COORDINATOR_SHORT_ADDR {
+                        return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
+                    }
+                }
                 let fallback_ieee = match mac.prefix.src_addr {
                     Addr::Extended(e) => Some(e),
                     Addr::Short(s) => self.short_to_ieee.get(&s).copied(),
@@ -2066,6 +2137,9 @@ impl ZigbeeHost {
                                     // Unauthenticated Rejoin Request: do NOT wipe incoming_frame_counters,
                                     // source_routes, aps_dup_table, or overwrite neighbors!
                                     self.bind_short_to_ieee(short_addr, device_ieee);
+                                    if let Some(rec) = self.devices.get_mut(&device_ieee) {
+                                        rec.flags &= !DEV_FLAG_SENT_EXT_NONCE;
+                                    }
                                     let rx_on_when_idle = (req.capability & (1 << 3)) != 0;
                                     if is_ffd {
                                         self.remove_end_device_child(device_ieee);
@@ -2102,6 +2176,9 @@ impl ZigbeeHost {
                             device_ieee,
                             &rsp_bytes,
                         ) {
+                            if status == MAC_ASSOC_STATUS_SUCCESS {
+                                self.mark_sent_ext_nonce_short(mac_dst);
+                            }
                             self.immediate_tx.push_back(frame);
                         }
                         if status == MAC_ASSOC_STATUS_SUCCESS {
@@ -2298,6 +2375,9 @@ impl ZigbeeHost {
                                         src_addr,
                                         (entry.incoming_cost, entry.outgoing_cost),
                                     );
+                                    if entry.outgoing_cost > 0 {
+                                        self.mark_sent_ext_nonce_short(src_addr);
+                                    }
                                 }
                             }
                         }
@@ -2411,6 +2491,9 @@ impl ZigbeeHost {
                                 device_ieee,
                                 &rsp_bytes,
                             ) {
+                                if status == MAC_ASSOC_STATUS_SUCCESS {
+                                    self.mark_sent_ext_nonce_short(mac_dst);
+                                }
                                 self.immediate_tx.push_back(frame);
                             }
                             return Ok((
@@ -3538,6 +3621,9 @@ impl ZigbeeHost {
                             now_us,
                         );
                     }
+                    if let Some(rec) = self.devices.get_mut(&upd.device_ieee) {
+                        rec.flags &= !DEV_FLAG_SENT_EXT_NONCE;
+                    }
                     let aps_fc = self.alloc_aps_frame_counter()?;
                     let cmd = TransportKeyCommand {
                         network_key: self.config.network_key,
@@ -3581,11 +3667,12 @@ impl ZigbeeHost {
         }
     }
 
-    fn build_groupcast_on_off_spinel(
+    fn build_groupcast_on_off_spinel_into(
         &mut self,
         group_id: u16,
         on: bool,
-    ) -> Result<Vec<u8>, HostError> {
+        out: &mut [u8],
+    ) -> Result<usize, HostError> {
         let tsn = self.shaper.alloc_zcl_tsn();
         let cmd = if on { OnOffCmd::On } else { OnOffCmd::Off };
         let aps_cnt = self.shaper.alloc_aps_counter();
@@ -3598,19 +3685,21 @@ impl ZigbeeHost {
 
         // Zigbee PRO APS Groupcast uses NWK broadcast to 0xFFFD (all RxOnWhenIdle devices)
         // and MAC broadcast 0xFFFF (no MAC ACK).
-        self.build_encrypted_nwk_data_spinel(
+        self.build_encrypted_nwk_data_spinel_into(
             NWK_BROADCAST_RX_ON_IDLE,
             false,
             &aps_buf[..aps_len + zcl_len],
+            out,
         )
     }
 
-    fn build_groupcast_zcl_spinel(
+    fn build_groupcast_zcl_spinel_into(
         &mut self,
         group_id: u16,
         src_ep: u8,
         cmd: &CoalescedZclCmd,
-    ) -> Result<Vec<u8>, HostError> {
+        out: &mut [u8],
+    ) -> Result<usize, HostError> {
         let tsn = self.shaper.alloc_zcl_tsn();
         let aps_cnt = self.shaper.alloc_aps_counter();
 
@@ -3627,14 +3716,20 @@ impl ZigbeeHost {
         }
         aps_buf[aps_len + zcl_len..total].copy_from_slice(body);
 
-        self.build_encrypted_nwk_data_spinel(NWK_BROADCAST_RX_ON_IDLE, false, &aps_buf[..total])
+        self.build_encrypted_nwk_data_spinel_into(
+            NWK_BROADCAST_RX_ON_IDLE,
+            false,
+            &aps_buf[..total],
+            out,
+        )
     }
 
-    fn build_in_flight_unicast_spinel(
+    fn build_in_flight_unicast_spinel_into(
         &mut self,
         dst_addr: u16,
         aps_counter: u8,
-    ) -> Result<Vec<u8>, HostError> {
+        out: &mut [u8],
+    ) -> Result<usize, HostError> {
         let Some(tx) = self.shaper.get_in_flight(dst_addr, aps_counter) else {
             return Err(HostError::Frame(FrameError::TooShort));
         };
@@ -3701,10 +3796,18 @@ impl ZigbeeHost {
             &self.nwk_cipher,
             &mut nwk_buf,
         )?;
-        self.wrap_mac_data_spinel(mac_dst, true, &nwk_buf[..nwk_len])
+        let total_len = self.wrap_mac_data_spinel_into(mac_dst, true, &nwk_buf[..nwk_len], out)?;
+        if !use_compact {
+            self.mark_sent_ext_nonce_short(mac_dst);
+        }
+        Ok(total_len)
     }
 
-    fn build_broadcast_spinel(&mut self, bcast: &BroadcastTx) -> Result<Vec<u8>, HostError> {
+    fn build_broadcast_spinel_into(
+        &mut self,
+        bcast: &BroadcastTx,
+        out: &mut [u8],
+    ) -> Result<usize, HostError> {
         let nwk_fcf = if bcast.is_nwk_command {
             NwkFrameControl::command_secured()
         } else {
@@ -3734,15 +3837,16 @@ impl ZigbeeHost {
             &self.nwk_cipher,
             &mut nwk_buf,
         )?;
-        self.wrap_mac_data_spinel(MAC_BROADCAST_ADDR, false, &nwk_buf[..nwk_len])
+        self.wrap_mac_data_spinel_into(MAC_BROADCAST_ADDR, false, &nwk_buf[..nwk_len], out)
     }
 
-    fn build_encrypted_nwk_data_spinel(
+    fn build_encrypted_nwk_data_spinel_into(
         &mut self,
         nwk_dst: u16,
         is_unicast: bool,
         aps_payload: &[u8],
-    ) -> Result<Vec<u8>, HostError> {
+        out: &mut [u8],
+    ) -> Result<usize, HostError> {
         let nwk_seq = self.alloc_nwk_seq();
         let nwk_fc = self.alloc_nwk_frame_counter()?;
 
@@ -3801,7 +3905,24 @@ impl ZigbeeHost {
             &self.nwk_cipher,
             &mut nwk_buf,
         )?;
-        self.wrap_mac_data_spinel(mac_dst, is_unicast, &nwk_buf[..nwk_len])
+        let total_len =
+            self.wrap_mac_data_spinel_into(mac_dst, is_unicast, &nwk_buf[..nwk_len], out)?;
+        if is_unicast && !use_compact {
+            self.mark_sent_ext_nonce_short(mac_dst);
+        }
+        Ok(total_len)
+    }
+
+    fn build_encrypted_nwk_data_spinel(
+        &mut self,
+        nwk_dst: u16,
+        is_unicast: bool,
+        aps_payload: &[u8],
+    ) -> Result<Vec<u8>, HostError> {
+        let mut buf = [0u8; 3 + MAX_PSDU_LEN];
+        let len =
+            self.build_encrypted_nwk_data_spinel_into(nwk_dst, is_unicast, aps_payload, &mut buf)?;
+        Ok(buf[..len].to_vec())
     }
 
     #[inline(never)]
@@ -4020,16 +4141,17 @@ impl ZigbeeHost {
     }
 
     /// Encode an IEEE 802.15.4 Data frame directly into a Spinel `IID 1` `PropValueSet(StreamRaw)`
-    /// `Vec<u8>`, avoiding an intermediate `psdu` stack buffer and copy.
-    fn wrap_mac_data_spinel(
+    /// slice `out`, returning the total Spinel frame length written without heap allocation.
+    fn wrap_mac_data_spinel_into(
         &mut self,
         mac_dst: u16,
         ack_request: bool,
         nwk_frame: &[u8],
-    ) -> Result<Vec<u8>, HostError> {
+        out: &mut [u8],
+    ) -> Result<usize, HostError> {
         // MAC header (FCF 2 + seq 1 + dst_pan 2 + dst_short 2 + src_short 2 = 9) + FCS (2) = 11.
         let psdu_cap = nwk_frame.len() + 11;
-        if psdu_cap > MAX_PSDU_LEN {
+        if psdu_cap > MAX_PSDU_LEN || out.len() < 3 + psdu_cap {
             return Err(HostError::Frame(FrameError::BufferTooSmall));
         }
         let tid = self.alloc_spinel_tid();
@@ -4061,12 +4183,28 @@ impl ZigbeeHost {
             payload: nwk_frame,
         };
         // Spinel header (1B) + PropValueSet (1B: 3) + StreamRaw (1B: 113) = 3B prefix.
-        let mut out = vec![0u8; 3 + psdu_cap];
         out[0] = SpinelHeader::new(Iid::Zigbee, tid).to_byte();
         out[1] = SpinelCmd::PropValueSet as u8;
         out[2] = SpinelProp::StreamRaw.to_u32() as u8;
         let psdu_len = build_frame(&builder, &mut out[3..])?;
-        out.truncate(3 + psdu_len);
+        Ok(3 + psdu_len)
+    }
+
+    /// Encode an IEEE 802.15.4 Data frame directly into a Spinel `IID 1` `PropValueSet(StreamRaw)`
+    /// `Vec<u8>`, avoiding an intermediate `psdu` stack buffer and copy.
+    fn wrap_mac_data_spinel(
+        &mut self,
+        mac_dst: u16,
+        ack_request: bool,
+        nwk_frame: &[u8],
+    ) -> Result<Vec<u8>, HostError> {
+        let psdu_cap = nwk_frame.len() + 11;
+        if psdu_cap > MAX_PSDU_LEN {
+            return Err(HostError::Frame(FrameError::BufferTooSmall));
+        }
+        let mut out = vec![0u8; 3 + psdu_cap];
+        let len = self.wrap_mac_data_spinel_into(mac_dst, ack_request, nwk_frame, &mut out)?;
+        out.truncate(len);
         Ok(out)
     }
 

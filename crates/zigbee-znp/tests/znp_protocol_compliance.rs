@@ -654,7 +654,7 @@ fn sys_extended_nv_create_length_read_write_update_delete_roundtrip() {
     let key = SysNvKeyReq {
         sys_id: NV_SYS_ID_ZSTACK,
         item_id: EX_TCLK_TABLE,
-        sub_id: 0x0007,
+        sub_id: 0x0020,
     };
 
     // Create 20-byte entry -> Success; duplicate create -> Failure
@@ -1886,5 +1886,213 @@ fn zdo_ext_groups_sys_stack_tune_zdo_reqs_and_install_code_key_flag() {
                 payload,
             }]
         );
+    }
+}
+
+#[test]
+fn review1_nv_oom_bounds_wire_opcode_and_relays_clamp() {
+    let mut server = new_server();
+
+    // Task 2: OSAL_NV_ITEM_INIT rejects item_len > 4096 with NvBadItemLen.
+    let out = wire_dispatch(
+        &mut server,
+        SysOsalNvItemInitReq {
+            id: 0x0450,
+            item_len: 4097,
+            init_data: vec![0xAA],
+        }
+        .to_frame(),
+    );
+    assert_eq!(
+        out.responses[0].payload,
+        vec![ZnpStatus::NvBadItemLen.as_u8()]
+    );
+    assert_eq!(server.nv().len_osal(0x0450), None);
+
+    // Task 2: OSAL_NV_WRITE_EXT and NV_WRITE reject offset + len > 4096 with NvBadItemLen.
+    let out = wire_dispatch(
+        &mut server,
+        SysOsalNvWriteExtReq {
+            id: 0x0451,
+            offset: 4096,
+            value: vec![0x01],
+        }
+        .to_frame(),
+    );
+    assert_eq!(
+        out.responses[0].payload,
+        vec![ZnpStatus::NvBadItemLen.as_u8()]
+    );
+
+    let out = wire_dispatch(
+        &mut server,
+        SysNvWriteReq {
+            sys_id: NV_SYS_ID_ZSTACK,
+            item_id: EX_TCLK_IC_TABLE,
+            sub_id: 0,
+            offset: 4095,
+            value: vec![0x01, 0x02],
+        }
+        .to_frame(),
+    );
+    assert_eq!(
+        out.responses[0].payload,
+        vec![ZnpStatus::NvBadItemLen.as_u8()]
+    );
+
+    // Task 3: ZDO_EXT_REMOVE_GROUP wire opcode is 0x47 (not 0x4C).
+    assert_eq!(zdo_cmd::EXT_REMOVE_GROUP, 0x47);
+    let rm_frame = ZdoExtRemoveGroupReq {
+        endpoint: 1,
+        group_id: 0x1234,
+    }
+    .to_frame();
+    assert_eq!(rm_frame.cmd1, 0x47);
+
+    // Task 3: AfDataRequestSrcRtgRef::relays() clamps relay_count > MAX_RELAYS without panicking.
+    let crafted = zigbee_znp::AfDataRequestSrcRtgRef {
+        dst_addr: 0x1234,
+        dst_endpoint: 1,
+        src_endpoint: 1,
+        cluster_id: 0x0006,
+        trans_id: 1,
+        options: 0,
+        radius: 30,
+        relay_list: [0x1111; zigbee_znp::AfDataRequestSrcRtgRef::MAX_RELAYS],
+        relay_count: 255,
+        data: &[],
+    };
+    assert_eq!(
+        crafted.relays().len(),
+        zigbee_znp::AfDataRequestSrcRtgRef::MAX_RELAYS
+    );
+}
+
+#[test]
+fn review1_virtual_backup_restore_nv_table_defaults_and_key_fallback() {
+    let mut server = new_server();
+    let initial_entries = server.nv().entry_count();
+
+    // NV_APS_LINK_KEY_TABLE (0x004C): 82 B = [16, 0] + 16 x [0xFE, 0xFF, 0, 0, 0].
+    let out = wire_dispatch(
+        &mut server,
+        SysOsalNvLengthReq {
+            id: zigbee_znp::nv::NV_APS_LINK_KEY_TABLE,
+        }
+        .to_frame(),
+    );
+    assert_eq!(out.responses[0].payload, 82u16.to_le_bytes());
+
+    let out = wire_dispatch(
+        &mut server,
+        SysOsalNvReadReq {
+            id: zigbee_znp::nv::NV_APS_LINK_KEY_TABLE,
+            offset: 0,
+        }
+        .to_frame(),
+    );
+    let rd = SysNvReadRsp::decode(&out.responses[0].payload).unwrap();
+    assert_eq!(rd.status, ZnpStatus::Success.as_u8());
+    assert_eq!(rd.value.len(), 82);
+    assert_eq!(&rd.value[0..2], &[16, 0]);
+    for entry in rd.value[2..].as_chunks::<5>().0 {
+        assert_eq!(entry, &[0xFE, 0xFF, 0x00, 0x00, 0x00]);
+    }
+
+    // Offset > 0 read shifts in-place cleanly.
+    let out = wire_dispatch(
+        &mut server,
+        SysOsalNvReadReq {
+            id: zigbee_znp::nv::NV_APS_LINK_KEY_TABLE,
+            offset: 2,
+        }
+        .to_frame(),
+    );
+    let rd_off = SysNvReadRsp::decode(&out.responses[0].payload).unwrap();
+    assert_eq!(rd_off.status, ZnpStatus::Success.as_u8());
+    assert_eq!(rd_off.value.len(), 80);
+    assert_eq!(&rd_off.value[0..5], &[0xFE, 0xFF, 0x00, 0x00, 0x00]);
+
+    // Extended Z-Stack 3.x.0 backup-restore tables: virtual defaults in-range, 0 out-of-range.
+    let tables: &[(u16, u16, u32)] = &[
+        (EX_ADDRMGR, 16, 11),
+        (EX_TCLK_TABLE, 16, 19),
+        (EX_APS_KEY_DATA_TABLE, 16, 24),
+        (EX_NWK_SEC_MATERIAL_TABLE, 2, 12),
+    ];
+    for &(item_id, cap, expected_len) in tables {
+        for sub_id in [0, cap - 1] {
+            let key = SysNvKeyReq {
+                sys_id: NV_SYS_ID_ZSTACK,
+                item_id,
+                sub_id,
+            };
+            let out = wire_dispatch(&mut server, key.to_frame(sys_cmd::NV_LENGTH));
+            assert_eq!(out.responses[0].payload, expected_len.to_le_bytes());
+
+            let out = wire_dispatch(
+                &mut server,
+                SysNvReadReq {
+                    sys_id: NV_SYS_ID_ZSTACK,
+                    item_id,
+                    sub_id,
+                    offset: 0,
+                    len: expected_len as u8,
+                }
+                .to_frame(),
+            );
+            let rd = SysNvReadRsp::decode(&out.responses[0].payload).unwrap();
+            assert_eq!(rd.status, ZnpStatus::Success.as_u8());
+            assert_eq!(rd.value, vec![0u8; expected_len as usize]);
+        }
+
+        // sub_id == cap must terminate readTable loop cleanly (length = 0, read = NvOperFailed).
+        let oob_key = SysNvKeyReq {
+            sys_id: NV_SYS_ID_ZSTACK,
+            item_id,
+            sub_id: cap,
+        };
+        let out = wire_dispatch(&mut server, oob_key.to_frame(sys_cmd::NV_LENGTH));
+        assert_eq!(out.responses[0].payload, 0u32.to_le_bytes());
+
+        let out = wire_dispatch(
+            &mut server,
+            SysNvReadReq {
+                sys_id: NV_SYS_ID_ZSTACK,
+                item_id,
+                sub_id: cap,
+                offset: 0,
+                len: expected_len as u8,
+            }
+            .to_frame(),
+        );
+        let rd = SysNvReadRsp::decode(&out.responses[0].payload).unwrap();
+        assert_eq!(rd.status, ZnpStatus::NvOperFailed.as_u8());
+    }
+
+    // Virtual default reads must NOT write anything to the backing NV store.
+    assert_eq!(server.nv().entry_count(), initial_entries);
+
+    // Task 5: build_form_network_action_ref falls back to NV_NWK_ACTIVE_KEY_INFO when NV_PRECFGKEY is absent.
+    let restored_key = [
+        0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE,
+        0xAF,
+    ];
+    let mut active_info = vec![0x01u8]; // keySeqNum = 1
+    active_info.extend_from_slice(&restored_key);
+    server
+        .nv_mut()
+        .set_osal(NV_NWK_ACTIVE_KEY_INFO, &active_info);
+    assert_eq!(server.nv().get_osal(NV_PRECFGKEY), None);
+
+    let out = wire_dispatch(
+        &mut server,
+        ZdoStartupFromAppReq { start_delay: 0 }.to_frame(),
+    );
+    match &out.actions[0] {
+        ZnpAction::FormNetwork { network_key, .. } => {
+            assert_eq!(*network_key, Some(restored_key));
+        }
+        other => panic!("unexpected action: {other:?}"),
     }
 }

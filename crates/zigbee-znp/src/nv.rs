@@ -45,6 +45,8 @@ pub const NV_NWK_ALTERN_KEY_INFO: u16 = 0x003B;
 pub const NV_APS_USE_EXT_PANID: u16 = 0x0047;
 /// APS allow insecure join flag (1 byte).
 pub const NV_APS_USE_INSECURE_JOIN: u16 = 0x0048;
+/// Legacy APS link key table (2-byte LE count header + 16 entries × 5 B = 82 bytes).
+pub const NV_APS_LINK_KEY_TABLE: u16 = 0x004C;
 /// BDB node-is-on-a-network flag (1 byte).
 pub const NV_BDBNODEISONANETWORK: u16 = 0x0055;
 /// Host-managed Z-Stack 3.x configuration sentinel (`ZCD_NV_ZNP_HAS_CONFIGURED_ZSTACK3`).

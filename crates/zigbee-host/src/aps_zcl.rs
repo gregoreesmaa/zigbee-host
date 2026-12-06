@@ -3701,17 +3701,86 @@ pub fn parse_zcl_report_attributes(
 
 #[inline]
 fn skip_zcl_value(data_type: u8, cur: &[u8]) -> Option<&[u8]> {
-    if let Some(width) = zcl_type_width(data_type) {
-        return cur.get(width..);
+    skip_zcl_value_depth(data_type, cur, 0)
+}
+
+/// Skip a ZCL attribute value of `data_type` per ZCL r8 Table 2-10, bounding nested
+/// container recursion (`Array`/`Set`/`Bag`/`Struct`) to `MAX_DEPTH = 4`.
+fn skip_zcl_value_depth(data_type: u8, cur: &[u8], depth: u8) -> Option<&[u8]> {
+    const MAX_DEPTH: u8 = 4;
+    if depth > MAX_DEPTH {
+        return None;
     }
-    if matches!(data_type, ZCL_TYPE_OCTET_STRING | ZCL_TYPE_CHAR_STRING) {
-        let (&len_byte, rest) = cur.split_first()?;
-        if len_byte == 0xFF {
-            return Some(rest);
+    match data_type {
+        // NoData / Unknown (0 bytes)
+        0x00 | 0xFF => Some(cur),
+        // General Data (data8..data64: 1..=8 bytes)
+        0x08..=0x0F => cur.get(usize::from(data_type - 0x08) + 1..),
+        // Boolean (0x10), Enum8 (0x30) (1 byte)
+        0x10 | 0x30 => cur.get(1..),
+        // Bitmap (map8..map64: 1..=8 bytes)
+        0x18..=0x1F => cur.get(usize::from(data_type - 0x18) + 1..),
+        // Unsigned integer (uint8..uint64: 1..=8 bytes)
+        0x20..=0x27 => cur.get(usize::from(data_type - 0x20) + 1..),
+        // Signed integer (int8..int64: 1..=8 bytes)
+        0x28..=0x2F => cur.get(usize::from(data_type - 0x28) + 1..),
+        // Enum16 (0x31), Semi-float (0x38), ClusterId (0xE8), AttrId (0xE9) (2 bytes)
+        0x31 | 0x38 | 0xE8 | 0xE9 => cur.get(2..),
+        // Single-float (0x39), ToD (0xE0), Date (0xE1), UTCTime (0xE2), BACnet OID (0xEA) (4 bytes)
+        0x39 | 0xE0..=0xE2 | 0xEA => cur.get(4..),
+        // Double-float (0x3A), IEEE address (0xF0) (8 bytes)
+        0x3A | 0xF0 => cur.get(8..),
+        // 128-bit security key (0xF1) (16 bytes)
+        0xF1 => cur.get(16..),
+        // OctetString (0x41) / CharString (0x42): 1-byte length (0xFF => invalid/0 bytes)
+        0x41 | 0x42 => {
+            let (&len_byte, rest) = cur.split_first()?;
+            if len_byte == 0xFF {
+                Some(rest)
+            } else {
+                rest.get(usize::from(len_byte)..)
+            }
         }
-        return rest.get(usize::from(len_byte)..);
+        // LongOctetString (0x43) / LongCharString (0x44): 2-byte LE length (0xFFFF => invalid/0 bytes)
+        0x43 | 0x44 => {
+            let (&[lo, hi], rest) = cur.split_first_chunk::<2>()?;
+            let len = u16::from_le_bytes([lo, hi]);
+            if len == 0xFFFF {
+                Some(rest)
+            } else {
+                rest.get(usize::from(len)..)
+            }
+        }
+        // Array (0x48) / Set (0x50) / Bag (0x51): 1-byte elem_type + 2-byte LE count (0xFFFF => 0 elems)
+        0x48 | 0x50 | 0x51 => {
+            let (&[elem_type, cnt_lo, cnt_hi], mut rest) = cur.split_first_chunk::<3>()?;
+            let count = u16::from_le_bytes([cnt_lo, cnt_hi]);
+            if count == 0xFFFF {
+                return Some(rest);
+            }
+            if matches!(elem_type, 0x00 | 0xFF) {
+                return if depth < MAX_DEPTH { Some(rest) } else { None };
+            }
+            for _ in 0..count {
+                rest = skip_zcl_value_depth(elem_type, rest, depth + 1)?;
+            }
+            Some(rest)
+        }
+        // Struct (0x4C): 2-byte LE count (0xFFFF => 0 elems), each element is elem_type + value
+        0x4C => {
+            let (&[cnt_lo, cnt_hi], mut rest) = cur.split_first_chunk::<2>()?;
+            let count = u16::from_le_bytes([cnt_lo, cnt_hi]);
+            if count == 0xFFFF {
+                return Some(rest);
+            }
+            for _ in 0..count {
+                let (&elem_type, after_type) = rest.split_first()?;
+                rest = skip_zcl_value_depth(elem_type, after_type, depth + 1)?;
+            }
+            Some(rest)
+        }
+        _ => None,
     }
-    None
 }
 
 /// Zero-allocation scanner for ZCL `ReportAttributes` (`0x0A`) frames that invokes
@@ -3733,7 +3802,11 @@ pub fn scan_zcl_report_on_off(bytes: &[u8], mut on_bool: impl FnMut(bool)) {
             let Some((&val, next)) = rest.split_first() else {
                 break;
             };
-            on_bool(val != 0);
+            match val {
+                0x00 => on_bool(false),
+                0x01 => on_bool(true),
+                _ => {}
+            }
             cur = next;
         } else {
             let Some(next) = skip_zcl_value(data_type, rest) else {
@@ -3771,7 +3844,11 @@ pub fn scan_zcl_read_attr_rsp_on_off(bytes: &[u8], mut on_bool: impl FnMut(bool)
             let Some((&val, next)) = after_type.split_first() else {
                 break;
             };
-            on_bool(val != 0);
+            match val {
+                0x00 => on_bool(false),
+                0x01 => on_bool(true),
+                _ => {}
+            }
             cur = next;
         } else {
             let Some(next) = skip_zcl_value(data_type, after_type) else {

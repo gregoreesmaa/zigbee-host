@@ -19,6 +19,8 @@ pub const DEFAULT_PAN_ID: u16 = 0x1A62;
 pub const DEFAULT_TX_POWER_DBM: i8 = 5;
 /// Default security level (5 = ENC-MIC-32).
 pub const DEFAULT_SECURITY_LEVEL: u8 = 0x05;
+/// Maximum permitted NV item length in bytes (prevents OOM from malformed host requests).
+const MAX_NV_ITEM_LEN: usize = 4096;
 
 /// Registered Application Framework (AF) endpoint descriptor.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -752,12 +754,16 @@ impl<N: NvStore> ZnpServer<N> {
                         ZnpStatus::Success.as_u8()
                     } else {
                         let target_len = usize::from(req.item_len).max(req.init_data.len());
-                        let mut buf = vec![0u8; target_len];
-                        let copy_len = req.init_data.len().min(target_len);
-                        buf[..copy_len].copy_from_slice(&req.init_data[..copy_len]);
-                        self.nv.set_osal(req.id, &buf);
-                        self.sync_from_osal_nv(req.id, &buf);
-                        ZnpStatus::NvItemUninit.as_u8()
+                        if target_len > MAX_NV_ITEM_LEN {
+                            ZnpStatus::NvBadItemLen.as_u8()
+                        } else {
+                            let mut buf = vec![0u8; target_len];
+                            let copy_len = req.init_data.len().min(target_len);
+                            buf[..copy_len].copy_from_slice(&req.init_data[..copy_len]);
+                            self.nv.set_osal(req.id, &buf);
+                            self.sync_from_osal_nv(req.id, &buf);
+                            ZnpStatus::NvItemUninit.as_u8()
+                        }
                     };
                     emit_status_srsp(MtSubsys::Sys, sys_cmd::OSAL_NV_ITEM_INIT, status, on_response);
                 }
@@ -838,7 +844,10 @@ impl<N: NvStore> ZnpServer<N> {
             },
             sys_cmd::OSAL_NV_LENGTH => match SysOsalNvLengthReq::decode(frame.payload) {
                 Ok(req) => {
-                    let len = self.nv.len_osal(req.id).unwrap_or(0).min(u16::MAX as usize) as u16;
+                    let len = self
+                        .nv_effective_len(NV_SYS_ID_OSAL, req.id, NV_OSAL_SUB_ID)
+                        .unwrap_or(0)
+                        .min(u16::MAX as usize) as u16;
                     let bytes = len.to_le_bytes();
                     on_response(MtFrameRef::srsp(
                         MtSubsys::Sys,
@@ -946,7 +955,7 @@ impl<N: NvStore> ZnpServer<N> {
                     let status = if self.nv.exists(req.sys_id, req.item_id, req.sub_id) {
                         ZnpStatus::Failure.as_u8()
                     } else {
-                        let len = (req.length as usize).min(4096);
+                        let len = (req.length as usize).min(MAX_NV_ITEM_LEN);
                         let zeros = vec![0u8; len];
                         self.nv.set(req.sys_id, req.item_id, req.sub_id, &zeros);
                         ZnpStatus::Success.as_u8()
@@ -983,8 +992,7 @@ impl<N: NvStore> ZnpServer<N> {
             sys_cmd::NV_LENGTH => match SysNvKeyReq::decode(frame.payload) {
                 Ok(req) => {
                     let len = self
-                        .nv
-                        .len(req.sys_id, req.item_id, req.sub_id)
+                        .nv_effective_len(req.sys_id, req.item_id, req.sub_id)
                         .unwrap_or(0) as u32;
                     let bytes = len.to_le_bytes();
                     on_response(MtFrameRef::srsp(MtSubsys::Sys, sys_cmd::NV_LENGTH, &bytes));
@@ -2070,7 +2078,15 @@ impl<N: NvStore> ZnpServer<N> {
     // Internal NV helpers
     // -----------------------------------------------------------------------
 
+    #[inline]
+    fn nv_effective_len(&self, sys_id: u8, item_id: u16, sub_id: u16) -> Option<usize> {
+        self.nv
+            .len(sys_id, item_id, sub_id)
+            .or_else(|| nv_default_len(sys_id, item_id, sub_id))
+    }
+
     #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
     fn emit_nv_read_rsp<FR>(
         &self,
         cmd1: u8,
@@ -2083,45 +2099,68 @@ impl<N: NvStore> ZnpServer<N> {
     ) where
         FR: FnMut(MtFrameRef<'_>),
     {
-        let mut nv_buf = [0u8; 256];
-        match self.nv.get_into(sys_id, item_id, sub_id, &mut nv_buf) {
-            Some(full_len) if full_len <= nv_buf.len() => {
+        let mut buf = [0u8; 2 + 256];
+        let total = self.read_nv_slice_into(sys_id, item_id, sub_id, offset, max_len, &mut buf);
+        on_response(MtFrameRef::srsp(MtSubsys::Sys, cmd1, &buf[..total]));
+    }
+
+    /// Read an NV item slice into `buf[2..]` and write the `[status, len]` header
+    /// into `buf[0..2]`, returning the total response payload length (`2 + take`).
+    #[inline(never)]
+    fn read_nv_slice_into(
+        &self,
+        sys_id: u8,
+        item_id: u16,
+        sub_id: u16,
+        offset: usize,
+        max_len: Option<usize>,
+        buf: &mut [u8; 2 + 256],
+    ) -> usize {
+        let fetched = self
+            .nv
+            .get_into(sys_id, item_id, sub_id, &mut buf[2..])
+            .or_else(|| fill_nv_default(sys_id, item_id, sub_id, &mut buf[2..]));
+
+        match fetched {
+            Some(full_len) if full_len <= 256 => {
                 if offset > full_len {
-                    let buf = [ZnpStatus::InvalidParam.as_u8(), 0];
-                    on_response(MtFrameRef::srsp(MtSubsys::Sys, cmd1, &buf));
-                    return;
+                    buf[0] = ZnpStatus::InvalidParam.as_u8();
+                    buf[1] = 0;
+                    return 2;
                 }
-                let avail = &nv_buf[offset..full_len];
-                let take = max_len.map_or(avail.len(), |m| m.min(avail.len())).min(248);
-                let mut out = [0u8; MAX_PAYLOAD_LEN];
-                out[0] = ZnpStatus::Success.as_u8();
-                out[1] = take as u8;
-                out[2..2 + take].copy_from_slice(&avail[..take]);
-                on_response(MtFrameRef::srsp(MtSubsys::Sys, cmd1, &out[..2 + take]));
+                let avail_len = full_len - offset;
+                let take = max_len.map_or(avail_len, |m| m.min(avail_len)).min(248);
+                if offset > 0 && take > 0 {
+                    buf.copy_within(2 + offset..2 + offset + take, 2);
+                }
+                buf[0] = ZnpStatus::Success.as_u8();
+                buf[1] = take as u8;
+                2 + take
             }
             Some(_) => match self.nv.get(sys_id, item_id, sub_id) {
                 Some(data) => {
                     if offset > data.len() {
-                        let buf = [ZnpStatus::InvalidParam.as_u8(), 0];
-                        on_response(MtFrameRef::srsp(MtSubsys::Sys, cmd1, &buf));
-                        return;
+                        buf[0] = ZnpStatus::InvalidParam.as_u8();
+                        buf[1] = 0;
+                        return 2;
                     }
                     let avail = &data[offset..];
                     let take = max_len.map_or(avail.len(), |m| m.min(avail.len())).min(248);
-                    let mut out = [0u8; MAX_PAYLOAD_LEN];
-                    out[0] = ZnpStatus::Success.as_u8();
-                    out[1] = take as u8;
-                    out[2..2 + take].copy_from_slice(&avail[..take]);
-                    on_response(MtFrameRef::srsp(MtSubsys::Sys, cmd1, &out[..2 + take]));
+                    buf[0] = ZnpStatus::Success.as_u8();
+                    buf[1] = take as u8;
+                    buf[2..2 + take].copy_from_slice(&avail[..take]);
+                    2 + take
                 }
                 None => {
-                    let buf = [ZnpStatus::NvOperFailed.as_u8(), 0];
-                    on_response(MtFrameRef::srsp(MtSubsys::Sys, cmd1, &buf));
+                    buf[0] = ZnpStatus::NvOperFailed.as_u8();
+                    buf[1] = 0;
+                    2
                 }
             },
             None => {
-                let buf = [ZnpStatus::NvOperFailed.as_u8(), 0];
-                on_response(MtFrameRef::srsp(MtSubsys::Sys, cmd1, &buf));
+                buf[0] = ZnpStatus::NvOperFailed.as_u8();
+                buf[1] = 0;
+                2
             }
         }
     }
@@ -2159,6 +2198,9 @@ impl<N: NvStore> ZnpServer<N> {
             Some(e) => e,
             None => return ZnpStatus::InvalidParam.as_u8(),
         };
+        if end > MAX_NV_ITEM_LEN {
+            return ZnpStatus::NvBadItemLen.as_u8();
+        }
         let existing = self.nv.get(sys_id, item_id, sub_id);
         let mut data = match existing {
             Some(d) => {
@@ -2167,7 +2209,14 @@ impl<N: NvStore> ZnpServer<N> {
                 }
                 d
             }
-            None => Vec::new(),
+            None => match nv_default_len(sys_id, item_id, sub_id) {
+                Some(def_len) => {
+                    let mut d = vec![0u8; def_len];
+                    let _ = fill_nv_default(sys_id, item_id, sub_id, &mut d);
+                    d
+                }
+                None => Vec::new(),
+            },
         };
         if end > data.len() {
             data.resize(end, 0);
@@ -2211,7 +2260,21 @@ impl<N: NvStore> ZnpServer<N> {
             &mut key_buf,
         ) {
             Some(16) => Some(key_buf),
-            _ => None,
+            _ => {
+                let mut active_buf = [0u8; 17];
+                match self.nv.get_into(
+                    NV_SYS_ID_OSAL,
+                    NV_NWK_ACTIVE_KEY_INFO,
+                    NV_OSAL_SUB_ID,
+                    &mut active_buf,
+                ) {
+                    Some(len) if len >= 17 => {
+                        key_buf.copy_from_slice(&active_buf[1..17]);
+                        Some(key_buf)
+                    }
+                    _ => None,
+                }
+            }
         };
         ZnpActionRef::FormNetwork {
             channel_mask: self.primary_channel_mask,
@@ -2220,6 +2283,46 @@ impl<N: NvStore> ZnpServer<N> {
             network_key,
         }
     }
+}
+
+/// Zero-flash virtual empty-table lengths for Z-Stack 3.x.0 backup-restore tables.
+///
+/// Returning `None` for `sub_id >= table_cap` ensures `zigbee-herdsman`'s
+/// `readTable` loop terminates cleanly on blank NVS.
+#[inline]
+const fn nv_default_len(sys_id: u8, item_id: u16, sub_id: u16) -> Option<usize> {
+    match (sys_id, item_id, sub_id) {
+        (NV_SYS_ID_OSAL, NV_APS_LINK_KEY_TABLE, NV_OSAL_SUB_ID) => Some(82),
+        (NV_SYS_ID_ZSTACK, EX_ADDRMGR, 0..16) => Some(11),
+        (NV_SYS_ID_ZSTACK, EX_TCLK_TABLE, 0..16) => Some(19),
+        (NV_SYS_ID_ZSTACK, EX_APS_KEY_DATA_TABLE, 0..16) => Some(24),
+        (NV_SYS_ID_ZSTACK, EX_NWK_SEC_MATERIAL_TABLE, 0..2) => Some(12),
+        _ => None,
+    }
+}
+
+/// Populate `out` with the virtual empty-table default for `(sys_id, item_id, sub_id)`,
+/// returning the full default byte length if a virtual default exists.
+fn fill_nv_default(sys_id: u8, item_id: u16, sub_id: u16, out: &mut [u8]) -> Option<usize> {
+    let len = nv_default_len(sys_id, item_id, sub_id)?;
+    let n = len.min(out.len());
+    if sys_id == NV_SYS_ID_OSAL && item_id == NV_APS_LINK_KEY_TABLE && sub_id == NV_OSAL_SUB_ID {
+        const EMPTY_APS_LINK_KEY_ENTRY: [u8; 5] = [0xFE, 0xFF, 0x00, 0x00, 0x00];
+        if n >= 1 {
+            out[0] = 16; // 16 entries (u16 LE low byte)
+        }
+        if n >= 2 {
+            out[1] = 0; // u16 LE high byte
+        }
+        if n > 2 {
+            for (i, slot) in out[2..n].iter_mut().enumerate() {
+                *slot = EMPTY_APS_LINK_KEY_ENTRY[i % 5];
+            }
+        }
+    } else {
+        out[..n].fill(0);
+    }
+    Some(len)
 }
 
 #[inline]

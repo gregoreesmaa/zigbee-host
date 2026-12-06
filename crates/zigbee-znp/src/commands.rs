@@ -138,7 +138,7 @@ pub mod zdo_cmd {
     pub const EXT_ROUTE_CHECK: u8 = 0x46;
     pub const EXT_FIND_GROUP: u8 = 0x4A;
     pub const EXT_ADD_GROUP: u8 = 0x4B;
-    pub const EXT_REMOVE_GROUP: u8 = 0x4C;
+    pub const EXT_REMOVE_GROUP: u8 = 0x47;
     pub const EXT_NWK_INFO: u8 = 0x50;
     pub const NODE_DESC_RSP: u8 = 0x82;
     pub const SIMPLE_DESC_RSP: u8 = 0x84;
@@ -1237,7 +1237,7 @@ impl<'a> AfDataRequestSrcRtgRef<'a> {
     /// Borrow the active source-route relay slice.
     #[inline]
     pub fn relays(&self) -> &[u16] {
-        &self.relay_list[..usize::from(self.relay_count)]
+        &self.relay_list[..usize::from(self.relay_count).min(Self::MAX_RELAYS)]
     }
 
     pub fn to_owned(&self) -> AfDataRequestSrcRtg {
@@ -1787,7 +1787,7 @@ impl ZdoExtAddGroupReq {
     }
 }
 
-/// `ZDO_EXT_REMOVE_GROUP` request (`SREQ 0x25 0x4C`).
+/// `ZDO_EXT_REMOVE_GROUP` request (`SREQ 0x25 0x47`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ZdoExtRemoveGroupReq {
     pub endpoint: u8,
