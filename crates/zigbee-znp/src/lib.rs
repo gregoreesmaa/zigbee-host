@@ -16,8 +16,9 @@ pub mod server;
 
 pub use commands::{
     af_cmd, app_cnf_cmd, bdb_mode, mt_cap, rpc_err, sapi_cmd, sys_cmd, util_cmd, zdo_cmd,
-    AfDataConfirm, AfDataRequest, AfDataRequestExt, AfDataRequestSrcRtg, AfDeleteReq,
-    AfIncomingMsg, AfIncomingMsgExt, AfRegisterReq, AppCnfBdbAddInstallCodeReq,
+    AfDataConfirm, AfDataRequest, AfDataRequestExt, AfDataRequestExtRef, AfDataRequestRef,
+    AfDataRequestSrcRtg, AfDataRequestSrcRtgRef, AfDeleteReq, AfIncomingMsg, AfIncomingMsgExt,
+    AfIncomingMsgRef, AfRegisterReq, AppCnfBdbAddInstallCodeReq,
     AppCnfBdbCommissioningNotification, AppCnfBdbSetChannelReq,
     AppCnfBdbSetJoinUsesInstallCodeKeyReq, AppCnfBdbSetTcRequireKeyExchangeReq,
     AppCnfBdbStartCommissioningReq, CodecError, SapiReadConfigurationReq, SapiReadConfigurationRsp,
@@ -29,24 +30,27 @@ pub use commands::{
     UtilAssocFindDeviceRsp, UtilGetDeviceInfoRsp, UtilGetNvInfoRsp, UtilLedControlReq,
     ZdoDeviceState, ZdoEndDeviceAnnceInd, ZdoExtAddGroupReq, ZdoExtFindGroupReq,
     ZdoExtFindGroupRsp, ZdoExtNwkInfoRsp, ZdoExtRemoveGroupReq, ZdoLeaveInd, ZdoMgmtPermitJoinReq,
-    ZdoMgmtPermitJoinRsp, ZdoMsgCbIncoming, ZdoMsgCbRegisterReq, ZdoPermitJoinInd, ZdoSrcRtgInd,
-    ZdoStartupFromAppReq, ZdoStateChangeInd, ZdoTcDevInd, ZnpStatus,
+    ZdoMgmtPermitJoinRsp, ZdoMsgCbIncoming, ZdoMsgCbIncomingRef, ZdoMsgCbRegisterReq,
+    ZdoPermitJoinInd, ZdoSrcRtgInd, ZdoStartupFromAppReq, ZdoStateChangeInd, ZdoTcDevInd,
+    ZnpStatus,
 };
 pub use frame::{
-    compute_fcs, FrameError, MtCmdType, MtFrame, MtFrameDecoder, MtSubsys, MAX_FRAME_LEN,
-    MAX_PAYLOAD_LEN, MIN_FRAME_LEN, SOF,
+    compute_fcs, FrameError, MtCmdType, MtFrame, MtFrameDecoder, MtFrameRef, MtSubsys,
+    MAX_FRAME_LEN, MAX_PAYLOAD_LEN, MIN_FRAME_LEN, SOF,
 };
 pub use nv::{
-    InMemoryNvStore, NvStore, EX_ADDRMGR, EX_APS_KEY_DATA_TABLE, EX_BINDING_TABLE, EX_DEVICE_LIST,
-    EX_LEGACY_ZNP, EX_NWK_SEC_MATERIAL_TABLE, EX_TCLK_IC_TABLE, EX_TCLK_TABLE, NV_ADDRMGR,
-    NV_APS_USE_EXT_PANID, NV_APS_USE_INSECURE_JOIN, NV_BDBNODEISONANETWORK, NV_BOOTCOUNTER,
-    NV_CHANLIST, NV_DEVICE_LIST, NV_EXTADDR, NV_EXTENDED_PAN_ID, NV_LOGICAL_TYPE, NV_NIB,
-    NV_NWKKEY, NV_NWK_ACTIVE_KEY_INFO, NV_NWK_ALTERN_KEY_INFO, NV_OSAL_SUB_ID, NV_PANID, NV_POLLRATE, NV_PRECFGKEY,
-    NV_PRECFGKEYS_ENABLE, NV_SECURITY_LEVEL, NV_STARTUP_OPTION, NV_SYS_ID_OSAL, NV_SYS_ID_ZSTACK,
-    NV_USE_DEFAULT_TCLK, NV_ZDO_DIRECT_CB, NV_ZNP_HAS_CONFIGURED_ZSTACK1,
-    NV_ZNP_HAS_CONFIGURED_ZSTACK3,
+    pack_key, InMemoryNvStore, NvStore, EX_ADDRMGR, EX_APS_KEY_DATA_TABLE, EX_BINDING_TABLE,
+    EX_DEVICE_LIST, EX_LEGACY_ZNP, EX_NWK_SEC_MATERIAL_TABLE, EX_TCLK_IC_TABLE, EX_TCLK_TABLE,
+    NV_ADDRMGR, NV_APS_USE_EXT_PANID, NV_APS_USE_INSECURE_JOIN, NV_BDBNODEISONANETWORK,
+    NV_BOOTCOUNTER, NV_CHANLIST, NV_DEVICE_LIST, NV_EXTADDR, NV_EXTENDED_PAN_ID, NV_LOGICAL_TYPE,
+    NV_NIB, NV_NWKKEY, NV_NWK_ACTIVE_KEY_INFO, NV_NWK_ALTERN_KEY_INFO, NV_OSAL_SUB_ID, NV_PANID,
+    NV_POLLRATE, NV_PRECFGKEY, NV_PRECFGKEYS_ENABLE, NV_SECURITY_LEVEL, NV_STARTUP_OPTION,
+    NV_SYS_ID_OSAL, NV_SYS_ID_ZSTACK, NV_USE_DEFAULT_TCLK, NV_ZDO_DIRECT_CB,
+    NV_ZNP_HAS_CONFIGURED_ZSTACK1, NV_ZNP_HAS_CONFIGURED_ZSTACK3,
 };
-pub use server::{AfEndpoint, AfSendRequest, ZnpAction, ZnpOutput, ZnpServer};
+pub use server::{
+    AfEndpoint, AfSendRequest, AfSendRequestRef, ZnpAction, ZnpActionRef, ZnpOutput, ZnpServer,
+};
 
 #[cfg(test)]
 mod tests {
@@ -461,5 +465,148 @@ mod tests {
         let reset_ind = SysResetInd::decode(&out.responses[0].payload).unwrap();
         assert_eq!(reset_ind.product, 1);
         assert_eq!(server.device_state(), ZdoDeviceState::Hold);
+    }
+
+    #[test]
+    fn zero_alloc_ref_pipeline_and_external_addr_lookup() {
+        // pack_key is pub const fn
+        const PACKED: u64 = pack_key(NV_SYS_ID_ZSTACK, EX_TCLK_TABLE, 0x0007);
+        assert_eq!(PACKED, ((NV_SYS_ID_ZSTACK as u64) << 32) | ((EX_TCLK_TABLE as u64) << 16) | 7);
+
+        let coord_ieee = [0xAA, 0xBB, 0xCC, 0xDD, 0x01, 0x02, 0x03, 0x04];
+        let dev_ieee = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80];
+        let dev_ieee_u64 = u64::from_le_bytes(dev_ieee);
+
+        let mut server = ZnpServer::new(InMemoryNvStore::new(), coord_ieee);
+        server.set_use_external_addr_mgr(true);
+        server.register_device_addr(dev_ieee, 0x4567);
+
+        // Without external lookup callback, addr_mgr was not populated so lookup returns 0xFFFE.
+        let lookup_frame = UtilAddrMgrExtAddrLookupReq { ext_addr: dev_ieee }.to_frame();
+        let mut rsp_short = 0u16;
+        server.handle_frame_ref_with(
+            lookup_frame.as_ref(),
+            |rsp| {
+                rsp_short = u16::from_le_bytes([rsp.payload[0], rsp.payload[1]]);
+            },
+            |_| panic!("unexpected action"),
+        );
+        assert_eq!(rsp_short, 0xFFFE);
+
+        // With external lookup callback, both UTIL_ADDRMGR_EXT_ADDR_LOOKUP and
+        // UTIL_ASSOC_GET_WITH_ADDRESS resolve via the callback.
+        let ext_lookup = |ieee: u64| if ieee == dev_ieee_u64 { Some(0x4567) } else { None };
+        server.handle_frame_ref_with_addr_lookup(
+            lookup_frame.as_ref(),
+            |rsp| {
+                rsp_short = u16::from_le_bytes([rsp.payload[0], rsp.payload[1]]);
+            },
+            |_| panic!("unexpected action"),
+            ext_lookup,
+        );
+        assert_eq!(rsp_short, 0x4567);
+
+        let mut assoc_req_payload = [0u8; 10];
+        assoc_req_payload[0..8].copy_from_slice(&dev_ieee);
+        assoc_req_payload[8..10].copy_from_slice(&0xFFFEu16.to_le_bytes());
+        let assoc_req = MtFrameRef::sreq(
+            MtSubsys::Util,
+            util_cmd::ASSOC_GET_WITH_ADDRESS,
+            &assoc_req_payload,
+        );
+        let mut assoc_rsp = None;
+        server.handle_frame_ref_with_addr_lookup(
+            assoc_req,
+            |rsp| {
+                assert_eq!(rsp.cmd1, util_cmd::ASSOC_GET_WITH_ADDRESS);
+                assoc_rsp = Some(UtilAssocFindDeviceRsp::decode(rsp.payload).unwrap());
+            },
+            |_| panic!("unexpected action"),
+            ext_lookup,
+        );
+        let assoc_rsp = assoc_rsp.expect("assoc response");
+        assert_eq!(assoc_rsp.short_addr, 0x4567);
+        assert_eq!(assoc_rsp.addr_idx, 0);
+
+        // has_zdo_callback exact and wildcard
+        assert!(!server.has_zdo_callback(0x8005));
+        let reg_cb = ZdoMsgCbRegisterReq { cluster_id: 0x8005 }.to_frame();
+        server.handle_frame_ref_with(reg_cb.as_ref(), |_| {}, |_| {});
+        assert!(server.has_zdo_callback(0x8005));
+        assert!(!server.has_zdo_callback(0x8004));
+        let reg_wild = ZdoMsgCbRegisterReq { cluster_id: 0xFFFF }.to_frame();
+        server.handle_frame_ref_with(reg_wild.as_ref(), |_| {}, |_| {});
+        assert!(server.has_zdo_callback(0x8004));
+
+        // AF_DATA_REQUEST_SRC_RTG borrowed dispatch + AfSendRequestRef
+        let src_rtg = AfDataRequestSrcRtg {
+            dst_addr: 0x2222,
+            dst_endpoint: 1,
+            src_endpoint: 1,
+            cluster_id: 0x0006,
+            trans_id: 9,
+            options: 0x30,
+            radius: 15,
+            relay_list: vec![0x1111, 0x1112],
+            data: vec![0x01, 0x02, 0x03],
+        }
+        .to_frame();
+        let mut got_action = None;
+        server.handle_frame_ref_with(
+            src_rtg.as_ref(),
+            |rsp| assert_eq!(rsp.payload, &[ZnpStatus::Success.as_u8()]),
+            |act| {
+                if let ZnpActionRef::SendAfData(req) = act {
+                    assert_eq!(req.dst_short_addr(), 0x2222);
+                    assert_eq!(req.relay_list, &[0x1111, 0x1112]);
+                    assert_eq!(req.data, &[0x01, 0x02, 0x03]);
+                }
+                got_action = Some(act.to_owned());
+            },
+        );
+        assert!(matches!(got_action, Some(ZnpAction::SendAfData(_))));
+
+        // Borrowed encode views match owned to_frame() byte-for-byte
+        let af_in = AfIncomingMsg {
+            group_id: 0,
+            cluster_id: 0x0006,
+            src_addr: 0x1234,
+            src_endpoint: 1,
+            dst_endpoint: 1,
+            was_broadcast: 0,
+            link_quality: 200,
+            security_use: 1,
+            timestamp: 0x1122_3344,
+            trans_seq_num: 5,
+            data: vec![0x18, 0x05, 0x0A],
+            mac_src_addr: Some(0x1234),
+            msg_result_radius: Some(30),
+        };
+        let mut stack_buf = [0u8; MAX_PAYLOAD_LEN];
+        let n = af_in.as_ref().encode_payload_into(&mut stack_buf).unwrap();
+        assert_eq!(&stack_buf[..n], af_in.to_frame().payload.as_slice());
+
+        let zdo_in = ZdoMsgCbIncoming {
+            src_addr: 0x2222,
+            was_broadcast: 0,
+            cluster_id: 0x8005,
+            security_use: 0,
+            seq_num: 7,
+            mac_dst_addr: 0x0000,
+            data: vec![0x00, 0x22, 0x22, 0x01, 0x01],
+        };
+        let n = zdo_in.as_ref().encode_payload_into(&mut stack_buf).unwrap();
+        assert_eq!(&stack_buf[..n], zdo_in.to_frame().payload.as_slice());
+
+        // Error paths on encode_payload_into
+        let mut tiny = [0u8; 4];
+        assert!(matches!(
+            af_in.as_ref().encode_payload_into(&mut tiny),
+            Err(FrameError::BufferTooSmall { .. })
+        ));
+        assert!(matches!(
+            zdo_in.as_ref().encode_payload_into(&mut tiny),
+            Err(FrameError::BufferTooSmall { .. })
+        ));
     }
 }

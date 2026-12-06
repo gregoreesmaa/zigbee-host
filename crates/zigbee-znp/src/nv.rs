@@ -140,8 +140,9 @@ pub trait NvStore {
     }
 }
 
+/// Pack `(sys_id, item_id, sub_id)` into a single 64-bit NV key.
 #[inline]
-const fn pack_key(sys_id: u8, item_id: u16, sub_id: u16) -> u64 {
+pub const fn pack_key(sys_id: u8, item_id: u16, sub_id: u16) -> u64 {
     ((sys_id as u64) << 32) | ((item_id as u64) << 16) | (sub_id as u64)
 }
 

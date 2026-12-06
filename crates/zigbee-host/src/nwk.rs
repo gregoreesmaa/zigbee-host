@@ -384,65 +384,49 @@ impl NwkHeader {
 
     /// Parse a Zigbee PRO NWK header from `bytes`, returning `(header, bytes_consumed)`.
     pub fn parse(bytes: &[u8]) -> Result<(Self, usize), NwkError> {
-        if bytes.len() < 8 {
-            return Err(NwkError::TooShort);
-        }
-        let frame_ctrl = NwkFrameControl::from_u16(u16::from_le_bytes([bytes[0], bytes[1]]))?;
-        let dst_addr = u16::from_le_bytes([bytes[2], bytes[3]]);
-        let src_addr = u16::from_le_bytes([bytes[4], bytes[5]]);
-        let radius = bytes[6];
-        let seq_num = bytes[7];
-        let mut pos = 8;
+        let (hdr, mut cur) = bytes.split_first_chunk::<8>().ok_or(NwkError::TooShort)?;
+        let frame_ctrl = NwkFrameControl::from_u16(u16::from_le_bytes([hdr[0], hdr[1]]))?;
+        let dst_addr = u16::from_le_bytes([hdr[2], hdr[3]]);
+        let src_addr = u16::from_le_bytes([hdr[4], hdr[5]]);
+        let radius = hdr[6];
+        let seq_num = hdr[7];
 
         let dst_ieee = if frame_ctrl.dst_ieee {
-            if bytes.len() < pos + 8 {
-                return Err(NwkError::TooShort);
-            }
-            let mut raw = [0u8; 8];
-            raw.copy_from_slice(&bytes[pos..pos + 8]);
-            pos += 8;
-            Some(u64::from_le_bytes(raw))
+            let (raw, rest) = cur.split_first_chunk::<8>().ok_or(NwkError::TooShort)?;
+            cur = rest;
+            Some(u64::from_le_bytes(*raw))
         } else {
             None
         };
 
         let src_ieee = if frame_ctrl.src_ieee {
-            if bytes.len() < pos + 8 {
-                return Err(NwkError::TooShort);
-            }
-            let mut raw = [0u8; 8];
-            raw.copy_from_slice(&bytes[pos..pos + 8]);
-            pos += 8;
-            Some(u64::from_le_bytes(raw))
+            let (raw, rest) = cur.split_first_chunk::<8>().ok_or(NwkError::TooShort)?;
+            cur = rest;
+            Some(u64::from_le_bytes(*raw))
         } else {
             None
         };
 
         let multicast_ctrl = if frame_ctrl.multicast {
-            if bytes.len() < pos + 1 {
-                return Err(NwkError::TooShort);
-            }
-            let mc = bytes[pos];
-            pos += 1;
+            let (&mc, rest) = cur.split_first().ok_or(NwkError::TooShort)?;
+            cur = rest;
             Some(mc)
         } else {
             None
         };
 
         let source_route = if frame_ctrl.source_route {
-            if bytes.len() < pos + 2 {
-                return Err(NwkError::TooShort);
-            }
-            let relay_count = bytes[pos] as usize;
-            let relay_index = bytes[pos + 1];
-            pos += 2;
-            if bytes.len() < pos + relay_count * 2 {
-                return Err(NwkError::TooShort);
-            }
+            let (&[rc, relay_index], rest) =
+                cur.split_first_chunk::<2>().ok_or(NwkError::TooShort)?;
+            let relay_count = usize::from(rc);
+            let (relay_bytes, rest) = rest
+                .split_at_checked(relay_count * 2)
+                .ok_or(NwkError::TooShort)?;
+            cur = rest;
+            let (pairs, _) = relay_bytes.as_chunks::<2>();
             let mut relays = Vec::with_capacity(relay_count);
-            for _ in 0..relay_count {
-                relays.push(u16::from_le_bytes([bytes[pos], bytes[pos + 1]]));
-                pos += 2;
+            for &pair in pairs {
+                relays.push(u16::from_le_bytes(pair));
             }
             Some(SourceRouteSubframe {
                 relay_index,
@@ -452,6 +436,7 @@ impl NwkHeader {
             None
         };
 
+        let consumed = bytes.len() - cur.len();
         Ok((
             Self {
                 frame_ctrl,
@@ -464,7 +449,7 @@ impl NwkHeader {
                 multicast_ctrl,
                 source_route,
             },
-            pos,
+            consumed,
         ))
     }
 }
@@ -611,39 +596,30 @@ impl NwkAuxSecHeader {
 
     /// Parse an Auxiliary Security Header from `bytes`, returning `(header, bytes_consumed)`.
     pub fn parse(bytes: &[u8]) -> Result<(Self, usize), NwkError> {
-        if bytes.len() < 5 {
-            return Err(NwkError::TooShort);
-        }
-        let sc = bytes[0];
+        let (hdr, mut cur) = bytes.split_first_chunk::<5>().ok_or(NwkError::TooShort)?;
+        let sc = hdr[0];
         let key_type = ZigbeeKeyType::from_u8((sc >> 3) & 0x03)?;
         let extended_nonce = (sc & (1 << 5)) != 0;
         let sec_ctrl_upper = sc & 0xC0;
-        let frame_counter = u32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
-        let mut pos = 5;
+        let frame_counter = u32::from_le_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
 
         let source_ieee = if extended_nonce {
-            if bytes.len() < pos + 8 {
-                return Err(NwkError::TooShort);
-            }
-            let mut raw = [0u8; 8];
-            raw.copy_from_slice(&bytes[pos..pos + 8]);
-            pos += 8;
-            Some(u64::from_le_bytes(raw))
+            let (raw, rest) = cur.split_first_chunk::<8>().ok_or(NwkError::TooShort)?;
+            cur = rest;
+            Some(u64::from_le_bytes(*raw))
         } else {
             None
         };
 
         let key_seq_num = if key_type == ZigbeeKeyType::NetworkKey {
-            if bytes.len() < pos + 1 {
-                return Err(NwkError::TooShort);
-            }
-            let ksn = bytes[pos];
-            pos += 1;
+            let (&ksn, rest) = cur.split_first().ok_or(NwkError::TooShort)?;
+            cur = rest;
             Some(ksn)
         } else {
             None
         };
 
+        let consumed = bytes.len() - cur.len();
         Ok((
             Self {
                 key_type,
@@ -653,7 +629,7 @@ impl NwkAuxSecHeader {
                 source_ieee,
                 key_seq_num,
             },
-            pos,
+            consumed,
         ))
     }
 }
@@ -1195,7 +1171,7 @@ impl NeighborTable {
                 true
             }
         });
-        evicted.sort_unstable();
+        crate::fxhash::insertion_sort_by_key(&mut evicted, |&a| a);
         evicted
     }
 
@@ -1207,7 +1183,7 @@ impl NeighborTable {
             .copied()
             .filter(|e| e.device_type == DeviceType::Router)
             .collect();
-        routers.sort_by_key(|e| e.short_addr);
+        crate::fxhash::insertion_sort_by_key(&mut routers, |e| e.short_addr);
         routers
     }
 
@@ -1226,25 +1202,17 @@ impl NeighborTable {
             .filter(|e| e.device_type == DeviceType::Router)
             .collect();
         if routers.len() > max_entries {
-            routers.sort_by(|a, b| {
-                let cost_a = if a.incoming_cost == 0 {
+            crate::fxhash::insertion_sort_by_key(&mut routers, |e| {
+                let cost = if e.incoming_cost == 0 {
                     8
                 } else {
-                    a.incoming_cost
+                    e.incoming_cost
                 };
-                let cost_b = if b.incoming_cost == 0 {
-                    8
-                } else {
-                    b.incoming_cost
-                };
-                cost_a
-                    .cmp(&cost_b)
-                    .then_with(|| b.lqi.cmp(&a.lqi))
-                    .then_with(|| a.short_addr.cmp(&b.short_addr))
+                (cost, core::cmp::Reverse(e.lqi), e.short_addr)
             });
             routers.truncate(max_entries);
         }
-        routers.sort_by_key(|e| e.short_addr);
+        crate::fxhash::insertion_sort_by_key(&mut routers, |e| e.short_addr);
         routers
     }
 
@@ -1299,7 +1267,7 @@ impl NeighborTable {
             }
         }
 
-        selected[..count].sort_unstable_by_key(|e| e.short_addr);
+        crate::fxhash::insertion_sort_by_key(&mut selected[..count], |e| e.short_addr);
         for (dst, src) in out[..count].iter_mut().zip(selected[..count].iter()) {
             *dst = LinkStatusEntry {
                 neighbor_addr: src.short_addr,
@@ -1416,9 +1384,17 @@ impl SourceRouteCache {
             return;
         }
         let inline = InlineRelays::from_slice(relays);
-        let list = self.routes.entry(dst_addr).or_default();
+        let list = self
+            .routes
+            .entry(dst_addr)
+            .or_insert_with(|| Vec::with_capacity(1));
         if let Some(pos) = list.iter().position(|e| e.relays.as_slice() == relays) {
             list.remove(pos);
+        } else if list.len() >= MAX_SOURCE_ROUTES_PER_DEST {
+            list.truncate(MAX_SOURCE_ROUTES_PER_DEST - 1);
+        }
+        if list.len() == list.capacity() {
+            list.reserve_exact(1);
         }
         list.insert(
             0,
@@ -1428,9 +1404,6 @@ impl SourceRouteCache {
                 updated_us: now_us,
             },
         );
-        if list.len() > MAX_SOURCE_ROUTES_PER_DEST {
-            list.truncate(MAX_SOURCE_ROUTES_PER_DEST);
-        }
     }
 
     /// Insert or refresh a source route for `dst_addr`, promoting it to the primary slot (index 0)

@@ -511,8 +511,9 @@ fn short_address_boundaries_unicast_and_broadcast() {
         (0xFFFF, true),
     ];
 
+    let mut now = 100_000u64;
     for (idx, &(dst_addr, expect_mac_bcast)) in addrs.iter().enumerate() {
-        let now = 100_000u64 + (idx as u64) * 50_000;
+        now += if expect_mac_bcast { 2_500_000 } else { 50_000 };
         let trans_id = (idx + 1) as u8;
         ncp.feed_znp_bytes(
             &AfDataRequest {
@@ -546,31 +547,31 @@ fn short_address_boundaries_unicast_and_broadcast() {
         // Advance tick slightly so paced unicast frames also flush out.
         ncp.tick(now + 20_000);
         let spinel = ncp.drain_spinel_tx();
-        let data_mac_dst = spinel
+        let data_mac_dsts: Vec<Addr> = spinel
             .iter()
             .filter_map(|raw| decode_spinel_frame(raw).ok())
             .filter(|sp| sp.prop == Some(SpinelProp::StreamRaw))
             .filter_map(|sp| parse_frame(sp.payload).ok())
-            .find(|f| f.prefix.fcf.frame_type == FrameType::Data)
-            .map(|f| f.prefix.dst_addr);
+            .filter(|f| f.prefix.fcf.frame_type == FrameType::Data)
+            .map(|f| f.prefix.dst_addr)
+            .collect();
 
         if expect_mac_bcast {
-            assert_eq!(
-                data_mac_dst,
-                Some(Addr::Short(0xFFFF)),
-                "broadcast short addr 0x{dst_addr:04X} must use MAC broadcast 0xFFFF"
+            assert!(
+                data_mac_dsts.contains(&Addr::Short(0xFFFF)),
+                "broadcast short addr 0x{dst_addr:04X} must use MAC broadcast 0xFFFF, got {data_mac_dsts:?}"
             );
         } else {
-            assert_eq!(
-                data_mac_dst,
-                Some(Addr::Short(dst_addr)),
-                "unicast short addr 0x{dst_addr:04X} must preserve MAC dst"
+            assert!(
+                data_mac_dsts.contains(&Addr::Short(dst_addr)),
+                "unicast short addr 0x{dst_addr:04X} must preserve MAC dst, got {data_mac_dsts:?}"
             );
         }
     }
 
     // Also verify AF_DATA_REQUEST_EXT with broadcast addr_mode 0x0F for 0xFFFC/0xFFFD/0xFFFF.
     for (idx, &dst_addr) in [0xFFFCu16, 0xFFFD, 0xFFFF].iter().enumerate() {
+        now += 2_500_000;
         let mut dst_ext = [0u8; 8];
         dst_ext[..2].copy_from_slice(&dst_addr.to_le_bytes());
         ncp.feed_znp_bytes(
@@ -588,7 +589,7 @@ fn short_address_boundaries_unicast_and_broadcast() {
             }
             .to_frame()
             .encode(),
-            1_000_000 + (idx as u64) * 50_000,
+            now,
         );
         let znp = decode_znp_frames(&ncp.drain_znp_tx());
         let cnf = znp

@@ -5,7 +5,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::frame::{MtFrame, MtSubsys};
+use crate::frame::{FrameError, MtFrame, MtSubsys, MAX_PAYLOAD_LEN};
 
 /// Command payload decode error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -346,19 +346,21 @@ impl SysResetInd {
         })
     }
 
+    /// Encode payload into a fixed 6-byte stack buffer.
+    #[inline]
+    pub const fn to_payload(&self) -> [u8; 6] {
+        [
+            self.reason,
+            self.transportrev,
+            self.product,
+            self.majorrel,
+            self.minorrel,
+            self.hwrev,
+        ]
+    }
+
     pub fn to_frame(&self) -> MtFrame {
-        MtFrame::areq(
-            MtSubsys::Sys,
-            sys_cmd::RESET_IND,
-            vec![
-                self.reason,
-                self.transportrev,
-                self.product,
-                self.majorrel,
-                self.minorrel,
-                self.hwrev,
-            ],
-        )
+        MtFrame::areq(MtSubsys::Sys, sys_cmd::RESET_IND, self.to_payload().to_vec())
     }
 }
 
@@ -432,17 +434,26 @@ impl SysVersionRsp {
         })
     }
 
-    pub fn to_frame(&self) -> MtFrame {
-        let mut out = Vec::with_capacity(9);
-        out.push(self.transportrev);
-        out.push(self.product);
-        out.push(self.majorrel);
-        out.push(self.minorrel);
-        out.push(self.maintrel);
+    /// Encode payload into a 9-byte stack buffer, returning the number of bytes written (5 or 9).
+    #[inline]
+    pub fn encode_payload_into(&self, out: &mut [u8; 9]) -> usize {
+        out[0] = self.transportrev;
+        out[1] = self.product;
+        out[2] = self.majorrel;
+        out[3] = self.minorrel;
+        out[4] = self.maintrel;
         if let Some(rev) = self.revision {
-            out.extend_from_slice(&rev.to_le_bytes());
+            out[5..9].copy_from_slice(&rev.to_le_bytes());
+            9
+        } else {
+            5
         }
-        MtFrame::srsp(MtSubsys::Sys, sys_cmd::VERSION, out)
+    }
+
+    pub fn to_frame(&self) -> MtFrame {
+        let mut buf = [0u8; 9];
+        let len = self.encode_payload_into(&mut buf);
+        MtFrame::srsp(MtSubsys::Sys, sys_cmd::VERSION, buf[..len].to_vec())
     }
 }
 
@@ -991,6 +1002,57 @@ impl AfDeleteReq {
     }
 }
 
+/// Borrowed decode view of `AF_DATA_REQUEST` (`SREQ 0x24 0x01`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AfDataRequestRef<'a> {
+    pub dst_addr: u16,
+    pub dst_endpoint: u8,
+    pub src_endpoint: u8,
+    pub cluster_id: u16,
+    pub trans_id: u8,
+    pub options: u8,
+    pub radius: u8,
+    pub data: &'a [u8],
+}
+
+impl<'a> AfDataRequestRef<'a> {
+    pub fn decode(payload: &'a [u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(payload);
+        let dst_addr = r.read_u16()?;
+        let dst_endpoint = r.read_u8()?;
+        let src_endpoint = r.read_u8()?;
+        let cluster_id = r.read_u16()?;
+        let trans_id = r.read_u8()?;
+        let options = r.read_u8()?;
+        let radius = r.read_u8()?;
+        let len = usize::from(r.read_u8()?);
+        let data = r.read_bytes(len)?;
+        Ok(Self {
+            dst_addr,
+            dst_endpoint,
+            src_endpoint,
+            cluster_id,
+            trans_id,
+            options,
+            radius,
+            data,
+        })
+    }
+
+    pub fn to_owned(&self) -> AfDataRequest {
+        AfDataRequest {
+            dst_addr: self.dst_addr,
+            dst_endpoint: self.dst_endpoint,
+            src_endpoint: self.src_endpoint,
+            cluster_id: self.cluster_id,
+            trans_id: self.trans_id,
+            options: self.options,
+            radius: self.radius,
+            data: self.data.to_vec(),
+        }
+    }
+}
+
 /// `AF_DATA_REQUEST` (`SREQ 0x24 0x01`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AfDataRequest {
@@ -1006,26 +1068,7 @@ pub struct AfDataRequest {
 
 impl AfDataRequest {
     pub fn decode(payload: &[u8]) -> Result<Self, CodecError> {
-        let mut r = Reader::new(payload);
-        let dst_addr = r.read_u16()?;
-        let dst_endpoint = r.read_u8()?;
-        let src_endpoint = r.read_u8()?;
-        let cluster_id = r.read_u16()?;
-        let trans_id = r.read_u8()?;
-        let options = r.read_u8()?;
-        let radius = r.read_u8()?;
-        let len = usize::from(r.read_u8()?);
-        let data = r.read_bytes(len)?.to_vec();
-        Ok(Self {
-            dst_addr,
-            dst_endpoint,
-            src_endpoint,
-            cluster_id,
-            trans_id,
-            options,
-            radius,
-            data,
-        })
+        AfDataRequestRef::decode(payload).map(|r| r.to_owned())
     }
 
     pub fn to_frame(&self) -> MtFrame {
@@ -1040,6 +1083,65 @@ impl AfDataRequest {
         out.push(self.data.len().min(255) as u8);
         out.extend_from_slice(&self.data);
         MtFrame::sreq(MtSubsys::Af, af_cmd::DATA_REQUEST, out)
+    }
+}
+
+/// Borrowed decode view of `AF_DATA_REQUEST_EXT` (`SREQ 0x24 0x02`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AfDataRequestExtRef<'a> {
+    pub dst_addr_mode: u8,
+    pub dst_addr: [u8; 8],
+    pub dst_endpoint: u8,
+    pub dst_pan_id: u16,
+    pub src_endpoint: u8,
+    pub cluster_id: u16,
+    pub trans_id: u8,
+    pub options: u8,
+    pub radius: u8,
+    pub data: &'a [u8],
+}
+
+impl<'a> AfDataRequestExtRef<'a> {
+    pub fn decode(payload: &'a [u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(payload);
+        let dst_addr_mode = r.read_u8()?;
+        let dst_addr = r.read_array::<8>()?;
+        let dst_endpoint = r.read_u8()?;
+        let dst_pan_id = r.read_u16()?;
+        let src_endpoint = r.read_u8()?;
+        let cluster_id = r.read_u16()?;
+        let trans_id = r.read_u8()?;
+        let options = r.read_u8()?;
+        let radius = r.read_u8()?;
+        let len = usize::from(r.read_u16()?);
+        let data = r.read_bytes(len)?;
+        Ok(Self {
+            dst_addr_mode,
+            dst_addr,
+            dst_endpoint,
+            dst_pan_id,
+            src_endpoint,
+            cluster_id,
+            trans_id,
+            options,
+            radius,
+            data,
+        })
+    }
+
+    pub fn to_owned(&self) -> AfDataRequestExt {
+        AfDataRequestExt {
+            dst_addr_mode: self.dst_addr_mode,
+            dst_addr: self.dst_addr,
+            dst_endpoint: self.dst_endpoint,
+            dst_pan_id: self.dst_pan_id,
+            src_endpoint: self.src_endpoint,
+            cluster_id: self.cluster_id,
+            trans_id: self.trans_id,
+            options: self.options,
+            radius: self.radius,
+            data: self.data.to_vec(),
+        }
     }
 }
 
@@ -1060,30 +1162,7 @@ pub struct AfDataRequestExt {
 
 impl AfDataRequestExt {
     pub fn decode(payload: &[u8]) -> Result<Self, CodecError> {
-        let mut r = Reader::new(payload);
-        let dst_addr_mode = r.read_u8()?;
-        let dst_addr = r.read_array::<8>()?;
-        let dst_endpoint = r.read_u8()?;
-        let dst_pan_id = r.read_u16()?;
-        let src_endpoint = r.read_u8()?;
-        let cluster_id = r.read_u16()?;
-        let trans_id = r.read_u8()?;
-        let options = r.read_u8()?;
-        let radius = r.read_u8()?;
-        let len = usize::from(r.read_u16()?);
-        let data = r.read_bytes(len)?.to_vec();
-        Ok(Self {
-            dst_addr_mode,
-            dst_addr,
-            dst_endpoint,
-            dst_pan_id,
-            src_endpoint,
-            cluster_id,
-            trans_id,
-            options,
-            radius,
-            data,
-        })
+        AfDataRequestExtRef::decode(payload).map(|r| r.to_owned())
     }
 
     pub fn to_frame(&self) -> MtFrame {
@@ -1100,6 +1179,79 @@ impl AfDataRequestExt {
         out.extend_from_slice(&(self.data.len() as u16).to_le_bytes());
         out.extend_from_slice(&self.data);
         MtFrame::sreq(MtSubsys::Af, af_cmd::DATA_REQUEST_EXT, out)
+    }
+}
+
+/// Borrowed decode view of `AF_DATA_REQUEST_SRC_RTG` (`SREQ 0x24 0x03`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AfDataRequestSrcRtgRef<'a> {
+    pub dst_addr: u16,
+    pub dst_endpoint: u8,
+    pub src_endpoint: u8,
+    pub cluster_id: u16,
+    pub trans_id: u8,
+    pub options: u8,
+    pub radius: u8,
+    pub relay_list: [u16; 32],
+    pub relay_count: u8,
+    pub data: &'a [u8],
+}
+
+impl<'a> AfDataRequestSrcRtgRef<'a> {
+    /// Maximum number of source-route relays supported without allocation.
+    pub const MAX_RELAYS: usize = 32;
+
+    pub fn decode(payload: &'a [u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(payload);
+        let dst_addr = r.read_u16()?;
+        let dst_endpoint = r.read_u8()?;
+        let src_endpoint = r.read_u8()?;
+        let cluster_id = r.read_u16()?;
+        let trans_id = r.read_u8()?;
+        let options = r.read_u8()?;
+        let radius = r.read_u8()?;
+        let relay_count = r.read_u8()?;
+        if usize::from(relay_count) > Self::MAX_RELAYS {
+            return Err(CodecError::InvalidLength);
+        }
+        let mut relay_list = [0u16; Self::MAX_RELAYS];
+        for slot in relay_list.iter_mut().take(usize::from(relay_count)) {
+            *slot = r.read_u16()?;
+        }
+        let len = usize::from(r.read_u8()?);
+        let data = r.read_bytes(len)?;
+        Ok(Self {
+            dst_addr,
+            dst_endpoint,
+            src_endpoint,
+            cluster_id,
+            trans_id,
+            options,
+            radius,
+            relay_list,
+            relay_count,
+            data,
+        })
+    }
+
+    /// Borrow the active source-route relay slice.
+    #[inline]
+    pub fn relays(&self) -> &[u16] {
+        &self.relay_list[..usize::from(self.relay_count)]
+    }
+
+    pub fn to_owned(&self) -> AfDataRequestSrcRtg {
+        AfDataRequestSrcRtg {
+            dst_addr: self.dst_addr,
+            dst_endpoint: self.dst_endpoint,
+            src_endpoint: self.src_endpoint,
+            cluster_id: self.cluster_id,
+            trans_id: self.trans_id,
+            options: self.options,
+            radius: self.radius,
+            relay_list: self.relays().to_vec(),
+            data: self.data.to_vec(),
+        }
     }
 }
 
@@ -1193,9 +1345,9 @@ impl AfDataConfirm {
     }
 }
 
-/// `AF_INCOMING_MSG` indication (`AREQ 0x44 0x81`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AfIncomingMsg {
+/// Borrowed encode/decode view of `AF_INCOMING_MSG` indication (`AREQ 0x44 0x81`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AfIncomingMsgRef<'a> {
     pub group_id: u16,
     pub cluster_id: u16,
     pub src_addr: u16,
@@ -1206,13 +1358,24 @@ pub struct AfIncomingMsg {
     pub security_use: u8,
     pub timestamp: u32,
     pub trans_seq_num: u8,
-    pub data: Vec<u8>,
+    pub data: &'a [u8],
     pub mac_src_addr: Option<u16>,
     pub msg_result_radius: Option<u8>,
 }
 
-impl AfIncomingMsg {
-    pub fn decode(payload: &[u8]) -> Result<Self, CodecError> {
+impl<'a> AfIncomingMsgRef<'a> {
+    /// Wire payload length in bytes.
+    #[inline]
+    pub const fn payload_len(&self) -> usize {
+        let trailer = if self.mac_src_addr.is_some() && self.msg_result_radius.is_some() {
+            3
+        } else {
+            0
+        };
+        17 + self.data.len() + trailer
+    }
+
+    pub fn decode(payload: &'a [u8]) -> Result<Self, CodecError> {
         let mut r = Reader::new(payload);
         let group_id = r.read_u16()?;
         let cluster_id = r.read_u16()?;
@@ -1225,7 +1388,7 @@ impl AfIncomingMsg {
         let timestamp = r.read_u32()?;
         let trans_seq_num = r.read_u8()?;
         let len = usize::from(r.read_u8()?);
-        let data = r.read_bytes(len)?.to_vec();
+        let data = r.read_bytes(len)?;
         let (mac_src_addr, msg_result_radius) = if r.remaining() >= 3 {
             (Some(r.read_u16()?), Some(r.read_u8()?))
         } else {
@@ -1248,8 +1411,111 @@ impl AfIncomingMsg {
         })
     }
 
+    /// Encode the `AF_INCOMING_MSG` payload directly into `out`, returning bytes written.
+    pub fn encode_payload_into(&self, out: &mut [u8]) -> Result<usize, FrameError> {
+        let total = self.payload_len();
+        if total > MAX_PAYLOAD_LEN {
+            return Err(FrameError::PayloadTooLong(total));
+        }
+        if out.len() < total {
+            return Err(FrameError::BufferTooSmall {
+                required: total,
+                available: out.len(),
+            });
+        }
+        out[0..2].copy_from_slice(&self.group_id.to_le_bytes());
+        out[2..4].copy_from_slice(&self.cluster_id.to_le_bytes());
+        out[4..6].copy_from_slice(&self.src_addr.to_le_bytes());
+        out[6] = self.src_endpoint;
+        out[7] = self.dst_endpoint;
+        out[8] = self.was_broadcast;
+        out[9] = self.link_quality;
+        out[10] = self.security_use;
+        out[11..15].copy_from_slice(&self.timestamp.to_le_bytes());
+        out[15] = self.trans_seq_num;
+        out[16] = self.data.len() as u8;
+        let data_end = 17 + self.data.len();
+        out[17..data_end].copy_from_slice(self.data);
+        if let (Some(mac_src), Some(radius)) = (self.mac_src_addr, self.msg_result_radius) {
+            out[data_end..data_end + 2].copy_from_slice(&mac_src.to_le_bytes());
+            out[data_end + 2] = radius;
+        }
+        Ok(total)
+    }
+
+    pub fn to_owned(&self) -> AfIncomingMsg {
+        AfIncomingMsg {
+            group_id: self.group_id,
+            cluster_id: self.cluster_id,
+            src_addr: self.src_addr,
+            src_endpoint: self.src_endpoint,
+            dst_endpoint: self.dst_endpoint,
+            was_broadcast: self.was_broadcast,
+            link_quality: self.link_quality,
+            security_use: self.security_use,
+            timestamp: self.timestamp,
+            trans_seq_num: self.trans_seq_num,
+            data: self.data.to_vec(),
+            mac_src_addr: self.mac_src_addr,
+            msg_result_radius: self.msg_result_radius,
+        }
+    }
+}
+
+/// `AF_INCOMING_MSG` indication (`AREQ 0x44 0x81`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AfIncomingMsg {
+    pub group_id: u16,
+    pub cluster_id: u16,
+    pub src_addr: u16,
+    pub src_endpoint: u8,
+    pub dst_endpoint: u8,
+    pub was_broadcast: u8,
+    pub link_quality: u8,
+    pub security_use: u8,
+    pub timestamp: u32,
+    pub trans_seq_num: u8,
+    pub data: Vec<u8>,
+    pub mac_src_addr: Option<u16>,
+    pub msg_result_radius: Option<u8>,
+}
+
+impl AfIncomingMsg {
+    /// Borrow this message as an [`AfIncomingMsgRef`].
+    #[inline]
+    pub fn as_ref(&self) -> AfIncomingMsgRef<'_> {
+        AfIncomingMsgRef {
+            group_id: self.group_id,
+            cluster_id: self.cluster_id,
+            src_addr: self.src_addr,
+            src_endpoint: self.src_endpoint,
+            dst_endpoint: self.dst_endpoint,
+            was_broadcast: self.was_broadcast,
+            link_quality: self.link_quality,
+            security_use: self.security_use,
+            timestamp: self.timestamp,
+            trans_seq_num: self.trans_seq_num,
+            data: &self.data,
+            mac_src_addr: self.mac_src_addr,
+            msg_result_radius: self.msg_result_radius,
+        }
+    }
+
+    pub fn decode(payload: &[u8]) -> Result<Self, CodecError> {
+        AfIncomingMsgRef::decode(payload).map(|r| r.to_owned())
+    }
+
     pub fn to_frame(&self) -> MtFrame {
-        let mut out = Vec::with_capacity(20 + self.data.len());
+        let view = self.as_ref();
+        let total = view.payload_len();
+        if total <= MAX_PAYLOAD_LEN {
+            let mut out = vec![0u8; total];
+            if let Ok(n) = view.encode_payload_into(&mut out) {
+                out.truncate(n);
+                return MtFrame::areq(MtSubsys::Af, af_cmd::INCOMING_MSG, out);
+            }
+        }
+        let mut out = Vec::with_capacity(total);
         out.extend_from_slice(&self.group_id.to_le_bytes());
         out.extend_from_slice(&self.cluster_id.to_le_bytes());
         out.extend_from_slice(&self.src_addr.to_le_bytes());
@@ -1414,16 +1680,22 @@ impl ZdoExtNwkInfoRsp {
         })
     }
 
+    /// Encode payload into a fixed 24-byte stack buffer.
+    #[inline]
+    pub fn to_payload(&self) -> [u8; 24] {
+        let mut out = [0u8; 24];
+        out[0..2].copy_from_slice(&self.short_addr.to_le_bytes());
+        out[2] = self.dev_state;
+        out[3..5].copy_from_slice(&self.pan_id.to_le_bytes());
+        out[5..7].copy_from_slice(&self.parent_addr.to_le_bytes());
+        out[7..15].copy_from_slice(&self.extended_pan_id);
+        out[15..23].copy_from_slice(&self.extended_parent_addr);
+        out[23] = self.channel;
+        out
+    }
+
     pub fn to_frame(&self) -> MtFrame {
-        let mut out = Vec::with_capacity(24);
-        out.extend_from_slice(&self.short_addr.to_le_bytes());
-        out.push(self.dev_state);
-        out.extend_from_slice(&self.pan_id.to_le_bytes());
-        out.extend_from_slice(&self.parent_addr.to_le_bytes());
-        out.extend_from_slice(&self.extended_pan_id);
-        out.extend_from_slice(&self.extended_parent_addr);
-        out.push(self.channel);
-        MtFrame::srsp(MtSubsys::Zdo, zdo_cmd::EXT_NWK_INFO, out)
+        MtFrame::srsp(MtSubsys::Zdo, zdo_cmd::EXT_NWK_INFO, self.to_payload().to_vec())
     }
 }
 
@@ -1562,6 +1834,73 @@ impl ZdoMsgCbRegisterReq {
     }
 }
 
+/// Borrowed encode/decode view of `ZDO_MSG_CB_INCOMING` (`AREQ 0x45 0xFF`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZdoMsgCbIncomingRef<'a> {
+    pub src_addr: u16,
+    pub was_broadcast: u8,
+    pub cluster_id: u16,
+    pub security_use: u8,
+    pub seq_num: u8,
+    pub mac_dst_addr: u16,
+    pub data: &'a [u8],
+}
+
+impl<'a> ZdoMsgCbIncomingRef<'a> {
+    /// Wire payload length in bytes.
+    #[inline]
+    pub const fn payload_len(&self) -> usize {
+        9 + self.data.len()
+    }
+
+    pub fn decode(payload: &'a [u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(payload);
+        Ok(Self {
+            src_addr: r.read_u16()?,
+            was_broadcast: r.read_u8()?,
+            cluster_id: r.read_u16()?,
+            security_use: r.read_u8()?,
+            seq_num: r.read_u8()?,
+            mac_dst_addr: r.read_u16()?,
+            data: r.read_rest(),
+        })
+    }
+
+    /// Encode the `ZDO_MSG_CB_INCOMING` payload directly into `out`, returning bytes written.
+    pub fn encode_payload_into(&self, out: &mut [u8]) -> Result<usize, FrameError> {
+        let total = self.payload_len();
+        if total > MAX_PAYLOAD_LEN {
+            return Err(FrameError::PayloadTooLong(total));
+        }
+        if out.len() < total {
+            return Err(FrameError::BufferTooSmall {
+                required: total,
+                available: out.len(),
+            });
+        }
+        out[0..2].copy_from_slice(&self.src_addr.to_le_bytes());
+        out[2] = self.was_broadcast;
+        out[3..5].copy_from_slice(&self.cluster_id.to_le_bytes());
+        out[5] = self.security_use;
+        out[6] = self.seq_num;
+        out[7..9].copy_from_slice(&self.mac_dst_addr.to_le_bytes());
+        out[9..total].copy_from_slice(self.data);
+        Ok(total)
+    }
+
+    pub fn to_owned(&self) -> ZdoMsgCbIncoming {
+        ZdoMsgCbIncoming {
+            src_addr: self.src_addr,
+            was_broadcast: self.was_broadcast,
+            cluster_id: self.cluster_id,
+            security_use: self.security_use,
+            seq_num: self.seq_num,
+            mac_dst_addr: self.mac_dst_addr,
+            data: self.data.to_vec(),
+        }
+    }
+}
+
 /// `ZDO_MSG_CB_INCOMING` (`AREQ 0x45 0xFF`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ZdoMsgCbIncoming {
@@ -1575,21 +1914,35 @@ pub struct ZdoMsgCbIncoming {
 }
 
 impl ZdoMsgCbIncoming {
+    /// Borrow this message as a [`ZdoMsgCbIncomingRef`].
+    #[inline]
+    pub fn as_ref(&self) -> ZdoMsgCbIncomingRef<'_> {
+        ZdoMsgCbIncomingRef {
+            src_addr: self.src_addr,
+            was_broadcast: self.was_broadcast,
+            cluster_id: self.cluster_id,
+            security_use: self.security_use,
+            seq_num: self.seq_num,
+            mac_dst_addr: self.mac_dst_addr,
+            data: &self.data,
+        }
+    }
+
     pub fn decode(payload: &[u8]) -> Result<Self, CodecError> {
-        let mut r = Reader::new(payload);
-        Ok(Self {
-            src_addr: r.read_u16()?,
-            was_broadcast: r.read_u8()?,
-            cluster_id: r.read_u16()?,
-            security_use: r.read_u8()?,
-            seq_num: r.read_u8()?,
-            mac_dst_addr: r.read_u16()?,
-            data: r.read_rest().to_vec(),
-        })
+        ZdoMsgCbIncomingRef::decode(payload).map(|r| r.to_owned())
     }
 
     pub fn to_frame(&self) -> MtFrame {
-        let mut out = Vec::with_capacity(9 + self.data.len());
+        let view = self.as_ref();
+        let total = view.payload_len();
+        if total <= MAX_PAYLOAD_LEN {
+            let mut out = vec![0u8; total];
+            if let Ok(n) = view.encode_payload_into(&mut out) {
+                out.truncate(n);
+                return MtFrame::areq(MtSubsys::Zdo, zdo_cmd::MSG_CB_INCOMING, out);
+            }
+        }
+        let mut out = Vec::with_capacity(total);
         out.extend_from_slice(&self.src_addr.to_le_bytes());
         out.push(self.was_broadcast);
         out.extend_from_slice(&self.cluster_id.to_le_bytes());
@@ -1874,15 +2227,21 @@ impl UtilGetNvInfoRsp {
         })
     }
 
+    /// Encode payload into a fixed 32-byte stack buffer.
+    #[inline]
+    pub fn to_payload(&self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        out[0] = self.status;
+        out[1..9].copy_from_slice(&self.ieee_addr);
+        out[9..13].copy_from_slice(&self.scan_channels.to_le_bytes());
+        out[13..15].copy_from_slice(&self.pan_id.to_le_bytes());
+        out[15] = self.security_level;
+        out[16..32].copy_from_slice(&self.preconfig_key);
+        out
+    }
+
     pub fn to_frame(&self) -> MtFrame {
-        let mut out = Vec::with_capacity(32);
-        out.push(self.status);
-        out.extend_from_slice(&self.ieee_addr);
-        out.extend_from_slice(&self.scan_channels.to_le_bytes());
-        out.extend_from_slice(&self.pan_id.to_le_bytes());
-        out.push(self.security_level);
-        out.extend_from_slice(&self.preconfig_key);
-        MtFrame::srsp(MtSubsys::Util, util_cmd::GET_NV_INFO, out)
+        MtFrame::srsp(MtSubsys::Util, util_cmd::GET_NV_INFO, self.to_payload().to_vec())
     }
 }
 
@@ -2026,25 +2385,35 @@ impl UtilAssocFindDeviceRsp {
         })
     }
 
+    /// Encode payload into a fixed 28-byte stack buffer.
+    #[inline]
+    pub fn to_payload(&self) -> [u8; Self::WIRE_LEN] {
+        let mut out = [0u8; Self::WIRE_LEN];
+        out[0..2].copy_from_slice(&self.short_addr.to_le_bytes());
+        out[2..4].copy_from_slice(&self.addr_idx.to_le_bytes());
+        out[4] = self.node_relation;
+        out[5] = self.dev_status;
+        out[6] = self.assoc_cnt;
+        out[7] = self.age;
+        out[8] = self.tx_counter;
+        out[9] = self.tx_cost;
+        out[10] = self.rx_lqi;
+        out[11] = self.in_key_seq_num;
+        out[12..16].copy_from_slice(&self.in_frm_cntr.to_le_bytes());
+        out[16..18].copy_from_slice(&self.tx_failure.to_le_bytes());
+        out[18] = self.end_dev_cfg;
+        out[19..23].copy_from_slice(&self.device_timeout.to_le_bytes());
+        out[23..27].copy_from_slice(&self.timeout_counter.to_le_bytes());
+        out[27] = self.keepalive_rcv;
+        out
+    }
+
     pub fn to_frame(&self) -> MtFrame {
-        let mut out = Vec::with_capacity(Self::WIRE_LEN);
-        out.extend_from_slice(&self.short_addr.to_le_bytes());
-        out.extend_from_slice(&self.addr_idx.to_le_bytes());
-        out.push(self.node_relation);
-        out.push(self.dev_status);
-        out.push(self.assoc_cnt);
-        out.push(self.age);
-        out.push(self.tx_counter);
-        out.push(self.tx_cost);
-        out.push(self.rx_lqi);
-        out.push(self.in_key_seq_num);
-        out.extend_from_slice(&self.in_frm_cntr.to_le_bytes());
-        out.extend_from_slice(&self.tx_failure.to_le_bytes());
-        out.push(self.end_dev_cfg);
-        out.extend_from_slice(&self.device_timeout.to_le_bytes());
-        out.extend_from_slice(&self.timeout_counter.to_le_bytes());
-        out.push(self.keepalive_rcv);
-        MtFrame::srsp(MtSubsys::Util, util_cmd::ASSOC_FIND_DEVICE, out)
+        MtFrame::srsp(
+            MtSubsys::Util,
+            util_cmd::ASSOC_FIND_DEVICE,
+            self.to_payload().to_vec(),
+        )
     }
 }
 

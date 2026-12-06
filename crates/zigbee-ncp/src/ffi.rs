@@ -4,11 +4,15 @@
 //! `zigbee-ncp` that uses `unsafe`.
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 use core::ffi::c_void;
 use core::slice;
 
+use zeroize::Zeroize;
+use zigbee_znp::nv::pack_key;
 #[cfg(feature = "ffi-nv-fallback")]
 use zigbee_znp::InMemoryNvStore;
 use zigbee_znp::NvStore;
@@ -17,6 +21,17 @@ use crate::ncp::ZigbeeNcp;
 
 /// Maximum buffer size when reading an NV item whose `len` callback is not supplied.
 const DEFAULT_NV_READ_CAP: usize = 512;
+
+/// Maximum NV item byte length cached in RAM by [`FfiNvStore`].
+const MAX_CACHED_ITEM_BYTES: usize = 256;
+
+/// Maximum number of NV keys cached in RAM by [`FfiNvStore`].
+const MAX_CACHE_ENTRIES: usize = 128;
+
+/// Sentinel return code from C `get`/`len` callbacks indicating `NOT_FOUND`
+/// (eligible for negative caching; codes `< -1` represent transient I/O errors
+/// and are never negative-cached).
+const NV_NOT_FOUND: i32 = -1;
 
 /// Outbound frame transmission callback (`zigbee_ncp_tx_fn`).
 pub type ZigbeeNcpTxFn =
@@ -55,11 +70,62 @@ pub struct ZigbeeNcpNvVtable {
     >,
 }
 
-/// [`NvStore`] adapter backed by a C vtable, with optional fallback to
-/// [`InMemoryNvStore`] (when feature `ffi-nv-fallback` is enabled) if both
-/// `get` and `set` function pointers are `NULL`.
+enum CacheEntry {
+    Present(Vec<u8>),
+    Missing,
+}
+
+impl Drop for CacheEntry {
+    fn drop(&mut self) {
+        if let Self::Present(ref mut v) = self {
+            v.zeroize();
+        }
+    }
+}
+
+struct FfiNvCache {
+    entries: BTreeMap<u64, CacheEntry>,
+}
+
+impl FfiNvCache {
+    const fn new() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+        }
+    }
+
+    fn insert(&mut self, key: u64, entry: CacheEntry) {
+        if !self.entries.contains_key(&key) && self.entries.len() >= MAX_CACHE_ENTRIES {
+            let evict_key = self
+                .entries
+                .iter()
+                .find_map(|(&k, v)| matches!(v, CacheEntry::Missing).then_some(k))
+                .or_else(|| self.entries.keys().next().copied());
+            if let Some(k) = evict_key {
+                self.entries.remove(&k);
+            }
+        }
+        self.entries.insert(key, entry);
+    }
+}
+
+impl Drop for FfiNvCache {
+    fn drop(&mut self) {
+        for entry in self.entries.values_mut() {
+            if let CacheEntry::Present(ref mut v) = entry {
+                v.zeroize();
+            }
+        }
+    }
+}
+
+/// [`NvStore`] adapter backed by a C vtable, with a compact RAM read-through /
+/// write-through / negative cache and optional fallback to [`InMemoryNvStore`]
+/// (when feature `ffi-nv-fallback` is enabled) if both `get` and `set` function
+/// pointers are `NULL`.
 pub struct FfiNvStore {
     vtable: ZigbeeNcpNvVtable,
+    cache: RefCell<FfiNvCache>,
     #[cfg(feature = "ffi-nv-fallback")]
     fallback: Option<InMemoryNvStore>,
 }
@@ -74,6 +140,7 @@ impl FfiNvStore {
         };
         Self {
             vtable,
+            cache: RefCell::new(FfiNvCache::new()),
             #[cfg(feature = "ffi-nv-fallback")]
             fallback,
         }
@@ -86,10 +153,22 @@ impl NvStore for FfiNvStore {
         if let Some(ref mem) = self.fallback {
             return mem.get(sys_id, item_id, sub_id);
         }
+        let key = pack_key(sys_id, item_id, sub_id);
+        match self.cache.borrow().entries.get(&key) {
+            Some(CacheEntry::Present(v)) => return Some(v.clone()),
+            Some(CacheEntry::Missing) => return None,
+            None => {}
+        }
+
         let get_fn = self.vtable.get?;
+        let has_len_fn = self.vtable.len.is_some();
         let cap = if let Some(len_fn) = self.vtable.len {
             // SAFETY: Caller guarantees `vtable.len` and `vtable.ctx` are valid.
             let n = unsafe { len_fn(self.vtable.ctx, sys_id, item_id, sub_id) };
+            if n == NV_NOT_FOUND {
+                self.cache.borrow_mut().insert(key, CacheEntry::Missing);
+                return None;
+            }
             if n < 0 {
                 return None;
             }
@@ -110,11 +189,21 @@ impl NvStore for FfiNvStore {
                 buf.len(),
             )
         };
+        if n == NV_NOT_FOUND {
+            self.cache.borrow_mut().insert(key, CacheEntry::Missing);
+            return None;
+        }
         if n < 0 {
             return None;
         }
         let written = (n as usize).min(buf.len());
+        let complete = has_len_fn || (n as usize) < buf.len();
         buf.truncate(written);
+        if complete && written <= MAX_CACHED_ITEM_BYTES {
+            self.cache
+                .borrow_mut()
+                .insert(key, CacheEntry::Present(buf.clone()));
+        }
         Some(buf)
     }
 
@@ -123,6 +212,17 @@ impl NvStore for FfiNvStore {
         if let Some(ref mem) = self.fallback {
             return mem.get_into(sys_id, item_id, sub_id, out);
         }
+        let key = pack_key(sys_id, item_id, sub_id);
+        match self.cache.borrow().entries.get(&key) {
+            Some(CacheEntry::Present(v)) => {
+                let n = v.len().min(out.len());
+                out[..n].copy_from_slice(&v[..n]);
+                return Some(n);
+            }
+            Some(CacheEntry::Missing) => return None,
+            None => {}
+        }
+
         let get_fn = self.vtable.get?;
         // SAFETY: `out` is valid for `out.len()` writable bytes; caller guarantees
         // `vtable.get` respects `buf_cap` and `vtable.ctx` outlives the handle.
@@ -136,10 +236,20 @@ impl NvStore for FfiNvStore {
                 out.len(),
             )
         };
+        if n == NV_NOT_FOUND {
+            self.cache.borrow_mut().insert(key, CacheEntry::Missing);
+            return None;
+        }
         if n < 0 {
             return None;
         }
-        Some(n as usize)
+        let n_usize = n as usize;
+        if n_usize < out.len() && n_usize <= MAX_CACHED_ITEM_BYTES {
+            self.cache
+                .borrow_mut()
+                .insert(key, CacheEntry::Present(out[..n_usize].to_vec()));
+        }
+        Some(n_usize)
     }
 
     fn set(&mut self, sys_id: u8, item_id: u16, sub_id: u16, value: &[u8]) {
@@ -148,9 +258,15 @@ impl NvStore for FfiNvStore {
             mem.set(sys_id, item_id, sub_id, value);
             return;
         }
+        let key = pack_key(sys_id, item_id, sub_id);
+        if let Some(CacheEntry::Present(cached)) = self.cache.borrow().entries.get(&key) {
+            if cached.as_slice() == value {
+                return;
+            }
+        }
         if let Some(set_fn) = self.vtable.set {
             // SAFETY: `value` is valid for `value.len()` readable bytes.
-            let _ = unsafe {
+            let rc = unsafe {
                 set_fn(
                     self.vtable.ctx,
                     sys_id,
@@ -160,6 +276,13 @@ impl NvStore for FfiNvStore {
                     value.len(),
                 )
             };
+            if rc == 0 && value.len() <= MAX_CACHED_ITEM_BYTES {
+                self.cache
+                    .borrow_mut()
+                    .insert(key, CacheEntry::Present(value.to_vec()));
+            } else {
+                self.cache.borrow_mut().entries.remove(&key);
+            }
         }
     }
 
@@ -168,9 +291,21 @@ impl NvStore for FfiNvStore {
         if let Some(ref mut mem) = self.fallback {
             return mem.delete(sys_id, item_id, sub_id);
         }
+        let key = pack_key(sys_id, item_id, sub_id);
+        if matches!(
+            self.cache.borrow().entries.get(&key),
+            Some(CacheEntry::Missing)
+        ) {
+            return false;
+        }
         if let Some(del_fn) = self.vtable.del {
             // SAFETY: Caller guarantees `vtable.del` and `vtable.ctx` are valid.
             let rc = unsafe { del_fn(self.vtable.ctx, sys_id, item_id, sub_id) };
+            if rc >= 0 {
+                self.cache.borrow_mut().insert(key, CacheEntry::Missing);
+            } else {
+                self.cache.borrow_mut().entries.remove(&key);
+            }
             rc > 0
         } else {
             false
@@ -182,10 +317,20 @@ impl NvStore for FfiNvStore {
         if let Some(ref mem) = self.fallback {
             return mem.len(sys_id, item_id, sub_id);
         }
+        let key = pack_key(sys_id, item_id, sub_id);
+        match self.cache.borrow().entries.get(&key) {
+            Some(CacheEntry::Present(v)) => return Some(v.len()),
+            Some(CacheEntry::Missing) => return None,
+            None => {}
+        }
+
         if let Some(len_fn) = self.vtable.len {
             // SAFETY: Caller guarantees `vtable.len` and `vtable.ctx` are valid.
             let n = unsafe { len_fn(self.vtable.ctx, sys_id, item_id, sub_id) };
-            if n >= 0 {
+            if n == NV_NOT_FOUND {
+                self.cache.borrow_mut().insert(key, CacheEntry::Missing);
+                None
+            } else if n >= 0 {
                 Some(n as usize)
             } else {
                 None
@@ -204,8 +349,19 @@ impl NvStore for FfiNvStore {
                     buf.len(),
                 )
             };
-            if n >= 0 {
-                Some((n as usize).min(buf.len()))
+            if n == NV_NOT_FOUND {
+                self.cache.borrow_mut().insert(key, CacheEntry::Missing);
+                None
+            } else if n >= 0 {
+                let n_usize = n as usize;
+                let written = n_usize.min(buf.len());
+                if n_usize < buf.len() && written <= MAX_CACHED_ITEM_BYTES {
+                    buf.truncate(written);
+                    self.cache
+                        .borrow_mut()
+                        .insert(key, CacheEntry::Present(buf));
+                }
+                Some(written)
             } else {
                 None
             }

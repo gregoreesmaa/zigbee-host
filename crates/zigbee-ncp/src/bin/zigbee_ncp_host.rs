@@ -11,16 +11,17 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process;
 #[cfg(unix)]
 use std::process::Command;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use ieee802154_core::spinel::{decode_spinel_frame, encode_hdlc, HdlcDecoder, Iid};
+use ieee802154_core::spinel::{decode_spinel_frame, encode_hdlc, HdlcDecoder, Iid, SpinelError};
+use zigbee_host::HostError;
 use zigbee_ncp::ZigbeeNcp;
 use zigbee_znp::NvStore;
 
@@ -35,6 +36,98 @@ const DEFAULT_NV_FILE: &str = "/config/zigbee2mqtt/zigbee_ncp_nv.bin";
 const DEFAULT_BAUD: u32 = 460_800;
 const TICK_INTERVAL: Duration = Duration::from_millis(20);
 const HDLC_RX_BUF_CAP: usize = 2048;
+const SPINEL_RX_READ_BUF_LEN: usize = 2048;
+const ZNP_RX_READ_BUF_LEN: usize = 1024;
+const EVENT_CHANNEL_CAP: usize = 256;
+const ZNP_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const RX_ERR_WINDOW: Duration = Duration::from_secs(60);
+const RX_ERR_BURST_LIMIT: u32 = 5;
+
+enum DaemonEvent {
+    SpinelFrame(Vec<u8>),
+    SpinelClosed,
+    ClientConnected(TcpStream, SocketAddr),
+    ZnpBytes { conn_id: u64, bytes: Vec<u8> },
+    ZnpDisconnected { conn_id: u64, error: Option<String> },
+}
+
+struct RxErrorBucket {
+    window_start: Instant,
+    logged: u32,
+    suppressed: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RateLimitDecision {
+    Log { prior_suppressed: u64 },
+    Suppress,
+}
+
+struct RxErrorRateLimiter {
+    window: Duration,
+    burst_limit: u32,
+    buckets: BTreeMap<&'static str, RxErrorBucket>,
+}
+
+impl RxErrorRateLimiter {
+    fn new(window: Duration, burst_limit: u32) -> Self {
+        Self {
+            window,
+            burst_limit,
+            buckets: BTreeMap::new(),
+        }
+    }
+
+    fn check(&mut self, category: &'static str, now: Instant) -> RateLimitDecision {
+        let bucket = self.buckets.entry(category).or_insert(RxErrorBucket {
+            window_start: now,
+            logged: 0,
+            suppressed: 0,
+        });
+
+        if now.saturating_duration_since(bucket.window_start) >= self.window {
+            let prior_suppressed = bucket.suppressed;
+            bucket.window_start = now;
+            bucket.logged = 1;
+            bucket.suppressed = 0;
+            return RateLimitDecision::Log { prior_suppressed };
+        }
+
+        if bucket.logged < self.burst_limit {
+            bucket.logged += 1;
+            RateLimitDecision::Log {
+                prior_suppressed: 0,
+            }
+        } else {
+            bucket.suppressed = bucket.suppressed.saturating_add(1);
+            RateLimitDecision::Suppress
+        }
+    }
+
+    fn flush_expired(&mut self, now: Instant, mut on_summary: impl FnMut(&'static str, u64)) {
+        for (&category, bucket) in &mut self.buckets {
+            if now.saturating_duration_since(bucket.window_start) >= self.window {
+                if bucket.suppressed > 0 {
+                    on_summary(category, bucket.suppressed);
+                    bucket.suppressed = 0;
+                }
+                bucket.logged = 0;
+                bucket.window_start = now;
+            }
+        }
+    }
+}
+
+fn spinel_rx_error_category(err: &HostError) -> &'static str {
+    match err {
+        HostError::WrongIid(_) => "wrong_iid",
+        HostError::Spinel(_) => "spinel",
+        HostError::Frame(_) => "frame",
+        HostError::Nwk(_) => "nwk",
+        HostError::ApsZcl(_) => "aps_zcl",
+        HostError::MissingPendingTclk(_) => "missing_pending_tclk",
+    }
+}
 
 struct CliConfig {
     spinel: String,
@@ -233,6 +326,13 @@ impl NvStore for FileNvStore {
         self.entries.get(&(sys_id, item_id, sub_id)).cloned()
     }
 
+    fn get_into(&self, sys_id: u8, item_id: u16, sub_id: u16, out: &mut [u8]) -> Option<usize> {
+        let data = self.entries.get(&(sys_id, item_id, sub_id))?;
+        let n = data.len().min(out.len());
+        out[..n].copy_from_slice(&data[..n]);
+        Some(data.len())
+    }
+
     fn set(&mut self, sys_id: u8, item_id: u16, sub_id: u16, value: &[u8]) {
         let key = (sys_id, item_id, sub_id);
         if self.entries.get(&key).map(Vec::as_slice) == Some(value) {
@@ -382,7 +482,8 @@ fn configure_serial_port(path: &Path, baud: u32) {
             .arg(baud.to_string())
             .args([
                 "raw", "-echo", "-echoe", "-echok", "-echoctl", "-echoke", "-ixon", "-ixoff",
-                "-crtscts",
+                "-crtscts", "min", "1", "time", "0", "cs8", "-cstopb", "-parenb", "clocal",
+                "cread", "-hupcl",
             ])
             .status();
         let ok = matches!(status, Ok(ref s) if s.success());
@@ -392,7 +493,10 @@ fn configure_serial_port(path: &Path, baud: u32) {
                 .arg("-F")
                 .arg(path)
                 .arg(baud.to_string())
-                .args(["raw", "-echo", "-ixon", "-ixoff", "-crtscts"])
+                .args([
+                    "raw", "-echo", "-ixon", "-ixoff", "-crtscts", "min", "1", "time", "0", "cs8",
+                    "-cstopb", "-parenb", "clocal", "cread", "-hupcl",
+                ])
                 .status();
             match fallback {
                 Ok(s) if s.success() => {}
@@ -413,13 +517,12 @@ fn configure_serial_port(path: &Path, baud: u32) {
     }
 }
 
-type SpinelTransport = (Box<dyn Write + Send>, Receiver<Vec<u8>>);
-
 fn open_spinel_transport(
     target: &str,
     baud: u32,
     wire_iid: u8,
-) -> io::Result<SpinelTransport> {
+    event_tx: SyncSender<DaemonEvent>,
+) -> io::Result<Box<dyn Write + Send>> {
     let (mut reader, writer): (Box<dyn Read + Send>, Box<dyn Write + Send>) =
         if let Some(addr) = target.strip_prefix("tcp://") {
             let stream = TcpStream::connect(addr)?;
@@ -434,15 +537,15 @@ fn open_spinel_transport(
             (Box::new(reader_file), Box::new(file))
         };
 
-    let (tx, rx) = mpsc::channel::<Vec<u8>>();
     thread::spawn(move || {
         let mut decoder: HdlcDecoder<HDLC_RX_BUF_CAP> = HdlcDecoder::new();
-        let mut buf = [0u8; 512];
+        let mut buf = [0u8; SPINEL_RX_READ_BUF_LEN];
         let mut rx_count: u64 = 0;
         loop {
             match reader.read(&mut buf) {
                 Ok(0) => {
                     eprintln!("zigbee-ncp-host: Spinel transport closed (EOF)");
+                    let _ = event_tx.send(DaemonEvent::SpinelClosed);
                     break;
                 }
                 Ok(n) => {
@@ -463,7 +566,7 @@ fn open_spinel_transport(
                                             sp.cmd, sp.prop, sp.payload.len()
                                         );
                                     }
-                                    if tx.send(owned).is_err() {
+                                    if event_tx.send(DaemonEvent::SpinelFrame(owned)).is_err() {
                                         return;
                                     }
                                 }
@@ -474,25 +577,125 @@ fn open_spinel_transport(
                 Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                 Err(err) => {
                     eprintln!("zigbee-ncp-host: Spinel read error: {err}");
+                    let _ = event_tx.send(DaemonEvent::SpinelClosed);
                     break;
                 }
             }
         }
     });
 
-    Ok((writer, rx))
+    Ok(writer)
 }
 
-fn send_spinel_hdlc(writer: &mut dyn Write, frame: &[u8], wire_iid: u8) -> io::Result<()> {
-    let mut remapped = frame.to_vec();
-    if !remapped.is_empty() && wire_iid != (Iid::Zigbee as u8) {
-        remapped[0] = (remapped[0] & 0xCF) | ((wire_iid & 0x03) << 4);
+fn spawn_tcp_listener(listener: TcpListener, event_tx: SyncSender<DaemonEvent>) {
+    thread::spawn(move || loop {
+        match listener.accept() {
+            Ok((stream, peer)) => {
+                if event_tx
+                    .send(DaemonEvent::ClientConnected(stream, peer))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => {
+                eprintln!("zigbee-ncp-host: TCP accept error: {err}");
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+    });
+}
+
+fn spawn_client_reader(conn_id: u64, mut reader: TcpStream, event_tx: SyncSender<DaemonEvent>) {
+    thread::spawn(move || {
+        let mut buf = [0u8; ZNP_RX_READ_BUF_LEN];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => {
+                    let _ = event_tx.send(DaemonEvent::ZnpDisconnected {
+                        conn_id,
+                        error: None,
+                    });
+                    return;
+                }
+                Ok(n) => {
+                    if event_tx
+                        .send(DaemonEvent::ZnpBytes {
+                            conn_id,
+                            bytes: buf[..n].to_vec(),
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    let _ = event_tx.send(DaemonEvent::ZnpDisconnected {
+                        conn_id,
+                        error: Some(err.to_string()),
+                    });
+                    return;
+                }
+            }
+        }
+    });
+}
+
+fn append_spinel_hdlc(
+    frame: &[u8],
+    wire_iid: u8,
+    remap_buf: &mut Vec<u8>,
+    hdlc_batch: &mut Vec<u8>,
+) -> Result<(), SpinelError> {
+    let payload: &[u8] = if !frame.is_empty() && wire_iid != (Iid::Zigbee as u8) {
+        remap_buf.clear();
+        remap_buf.extend_from_slice(frame);
+        remap_buf[0] = (remap_buf[0] & 0xCF) | ((wire_iid & 0x03) << 4);
+        remap_buf.as_slice()
+    } else {
+        frame
+    };
+
+    let start = hdlc_batch.len();
+    let max_encoded = payload.len() * 2 + 16;
+    hdlc_batch.resize(start + max_encoded, 0);
+    match encode_hdlc(payload, &mut hdlc_batch[start..]) {
+        Ok(written) => {
+            hdlc_batch.truncate(start + written);
+            Ok(())
+        }
+        Err(err) => {
+            hdlc_batch.truncate(start);
+            Err(err)
+        }
     }
-    let mut hdlc_buf = vec![0u8; remapped.len() * 2 + 16];
-    let len = encode_hdlc(&remapped, &mut hdlc_buf)
-        .map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("HDLC encode error: {e}")))?;
-    writer.write_all(&hdlc_buf[..len])?;
-    writer.flush()
+}
+
+fn log_znp_tx_frame(frame: &[u8], verbose: bool) {
+    if frame.len() >= 5 && frame[0] == 0xFE {
+        let cmd0 = frame[2];
+        let cmd1 = frame[3];
+        if cmd0 == 0x60 && cmd1 == 0x00 && frame.len() >= 8 {
+            eprintln!(
+                "zigbee-ncp-host: UNHANDLED ZNP RPC_ERROR err={:#04x} req_cmd0={:#04x} req_cmd1={:#04x}",
+                frame[4], frame[5], frame[6]
+            );
+        } else if cmd0 == 0x41 && cmd1 == 0x80 {
+            eprintln!("zigbee-ncp-host: ZNP -> SYS_RESET_IND");
+        } else if cmd0 == 0x45 && cmd1 == 0xC0 && frame.len() >= 6 {
+            eprintln!(
+                "zigbee-ncp-host: ZNP -> ZDO_STATE_CHANGE_IND state={:#04x}",
+                frame[4]
+            );
+        } else if verbose {
+            eprintln!(
+                "zigbee-ncp-host: ZNP TX cmd0={:#04x} cmd1={:#04x} len={}",
+                cmd0, cmd1, frame[1]
+            );
+        }
+    }
 }
 
 fn main() {
@@ -518,9 +721,15 @@ fn main() {
     let tclk_seed = load_or_create_tclk_seed(&mut nv);
     nv.flush_if_dirty();
 
-    let (mut spinel_writer, spinel_rx) =
-        match open_spinel_transport(&cfg.spinel, cfg.baud, cfg.spinel_wire_iid) {
-        Ok(pair) => pair,
+    let (event_tx, event_rx) = mpsc::sync_channel::<DaemonEvent>(EVENT_CHANNEL_CAP);
+
+    let mut spinel_writer = match open_spinel_transport(
+        &cfg.spinel,
+        cfg.baud,
+        cfg.spinel_wire_iid,
+        event_tx.clone(),
+    ) {
+        Ok(writer) => writer,
         Err(err) => {
             eprintln!(
                 "zigbee-ncp-host: failed to open Spinel transport {}: {err}",
@@ -540,10 +749,7 @@ fn main() {
             process::exit(1);
         }
     };
-    if let Err(err) = listener.set_nonblocking(true) {
-        eprintln!("zigbee-ncp-host: failed to set listener non-blocking: {err}");
-        process::exit(1);
-    }
+    spawn_tcp_listener(listener, event_tx.clone());
 
     let mut ncp = ZigbeeNcp::new(nv, cfg.coordinator_ieee, Some(tclk_seed));
     ncp.set_ot_stream_raw_meta(true);
@@ -561,123 +767,299 @@ fn main() {
     );
 
     let boot = Instant::now();
-    let mut active_client: Option<TcpStream> = None;
-    let mut znp_rx_buf = [0u8; 1024];
+    let mut next_tick = boot + TICK_INTERVAL;
+    let mut next_conn_id: u64 = 0;
+    let mut active_client: Option<(u64, TcpStream)> = None;
+    let mut znp_tx_batch: Vec<u8> = Vec::with_capacity(512);
+    let mut spinel_remap_buf: Vec<u8> = Vec::with_capacity(256);
+    let mut spinel_hdlc_batch: Vec<u8> = Vec::with_capacity(1024);
+    let mut rx_err_limiter = RxErrorRateLimiter::new(RX_ERR_WINDOW, RX_ERR_BURST_LIMIT);
 
     loop {
-        let now_us = boot.elapsed().as_micros() as u64;
+        let wait = next_tick
+            .saturating_duration_since(Instant::now())
+            .min(TICK_INTERVAL);
 
-        // 1. Accept any incoming ZNP TCP client (replacing stale connection if needed).
-        match listener.accept() {
-            Ok((stream, peer)) => {
-                let _ = stream.set_nodelay(true);
-                let _ = stream.set_nonblocking(true);
-                if active_client.is_some() {
-                    ncp.on_host_disconnect();
-                }
-                eprintln!("zigbee-ncp-host: ZNP client connected from {peer}");
-                active_client = Some(stream);
+        let first_event = match event_rx.recv_timeout(wait) {
+            Ok(ev) => Some(ev),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => {
+                ncp.server_mut().nv_mut().flush_if_dirty();
+                eprintln!("zigbee-ncp-host: event channel closed; flushed NV state, exiting");
+                process::exit(1);
             }
-            Err(err) if err.kind() == ErrorKind::WouldBlock => {}
-            Err(err) => {
-                eprintln!("zigbee-ncp-host: TCP accept error: {err}");
-            }
-        }
+        };
 
-        // 2. Drain incoming ZNP serial bytes from active TCP client.
-        if let Some(ref mut client) = active_client {
-            let mut disconnected = false;
-            loop {
-                match client.read(&mut znp_rx_buf) {
-                    Ok(0) => {
-                        eprintln!("zigbee-ncp-host: ZNP client disconnected");
-                        disconnected = true;
-                        break;
-                    }
-                    Ok(n) => {
-                        if cfg.verbose {
-                            eprintln!("zigbee-ncp-host: ZNP RX ({n} B): {:02x?}", &znp_rx_buf[..n]);
+        let mut handle_event = |event: DaemonEvent| {
+            let now = Instant::now();
+            let now_us = now.saturating_duration_since(boot).as_micros() as u64;
+            match event {
+                DaemonEvent::ClientConnected(stream, peer) => {
+                    let _ = stream.set_nodelay(true);
+                    let _ = stream.set_write_timeout(Some(ZNP_WRITE_TIMEOUT));
+                    let reader = match stream.try_clone() {
+                        Ok(r) => r,
+                        Err(err) => {
+                            eprintln!(
+                                "zigbee-ncp-host: failed to clone ZNP client socket from {peer}: {err}"
+                            );
+                            return;
                         }
-                        ncp.feed_znp_bytes(&znp_rx_buf[..n], now_us);
+                    };
+                    if let Some((_, old_stream)) = active_client.take() {
+                        let _ = old_stream.shutdown(Shutdown::Both);
+                        ncp.on_host_disconnect();
                     }
-                    Err(err) if err.kind() == ErrorKind::WouldBlock => break,
-                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-                    Err(err) => {
-                        eprintln!("zigbee-ncp-host: ZNP client read error: {err}");
-                        disconnected = true;
-                        break;
+                    next_conn_id = next_conn_id.wrapping_add(1);
+                    let conn_id = next_conn_id;
+                    eprintln!("zigbee-ncp-host: ZNP client connected from {peer}");
+                    active_client = Some((conn_id, stream));
+                    spawn_client_reader(conn_id, reader, event_tx.clone());
+                }
+                DaemonEvent::ZnpBytes { conn_id, bytes } => {
+                    if active_client.as_ref().is_some_and(|(id, _)| *id == conn_id) {
+                        if cfg.verbose {
+                            eprintln!(
+                                "zigbee-ncp-host: ZNP RX ({} B): {:02x?}",
+                                bytes.len(),
+                                bytes.as_slice()
+                            );
+                        }
+                        ncp.feed_znp_bytes(&bytes, now_us);
                     }
                 }
+                DaemonEvent::ZnpDisconnected { conn_id, error } => {
+                    if active_client.as_ref().is_some_and(|(id, _)| *id == conn_id) {
+                        match error {
+                            Some(err) => eprintln!("zigbee-ncp-host: ZNP client read error: {err}"),
+                            None => eprintln!("zigbee-ncp-host: ZNP client disconnected"),
+                        }
+                        active_client = None;
+                        ncp.on_host_disconnect();
+                    }
+                }
+                DaemonEvent::SpinelFrame(frame) => {
+                    if let Err(err) = ncp.feed_spinel_frame(&frame, now_us) {
+                        if cfg.verbose {
+                            eprintln!("zigbee-ncp-host: Spinel RX error: {err}");
+                        } else {
+                            let category = spinel_rx_error_category(&err);
+                            if let RateLimitDecision::Log { prior_suppressed } =
+                                rx_err_limiter.check(category, now)
+                            {
+                                if prior_suppressed > 0 {
+                                    eprintln!(
+                                        "zigbee-ncp-host: Spinel RX error [{category}]: suppressed {prior_suppressed} repeated errors in last {}s",
+                                        RX_ERR_WINDOW.as_secs()
+                                    );
+                                }
+                                eprintln!("zigbee-ncp-host: Spinel RX error: {err}");
+                            }
+                        }
+                    }
+                }
+                DaemonEvent::SpinelClosed => {
+                    ncp.server_mut().nv_mut().flush_if_dirty();
+                    eprintln!(
+                        "zigbee-ncp-host: Spinel transport closed; flushed NV state, exiting"
+                    );
+                    process::exit(1);
+                }
             }
-            if disconnected {
-                active_client = None;
-                ncp.on_host_disconnect();
+        };
+
+        if let Some(ev) = first_event {
+            handle_event(ev);
+            while let Ok(ev) = event_rx.try_recv() {
+                handle_event(ev);
             }
         }
 
-        // 3. Drain incoming Spinel IID 1 frames from the RCP reader thread.
-        while let Ok(frame) = spinel_rx.try_recv() {
-            if let Err(err) = ncp.feed_spinel_frame(&frame, now_us) {
-                eprintln!("zigbee-ncp-host: Spinel RX error: {err}");
+        // Advance periodic NCP timers when due (20 ms cadence).
+        let now = Instant::now();
+        if now >= next_tick {
+            let now_us = now.saturating_duration_since(boot).as_micros() as u64;
+            ncp.tick(now_us);
+            if !cfg.verbose {
+                rx_err_limiter.flush_expired(now, |category, suppressed| {
+                    eprintln!(
+                        "zigbee-ncp-host: Spinel RX error [{category}]: suppressed {suppressed} repeated errors in last {}s",
+                        RX_ERR_WINDOW.as_secs()
+                    );
+                });
             }
+            next_tick = now + TICK_INTERVAL;
         }
 
-        // 4. Advance periodic NCP timers (Link Status, StormShaper, NV snapshot flush).
-        ncp.tick(now_us);
-
-        // 4b. Coalesced atomic NV persistence once per main-loop iteration before TX flush.
+        // Coalesced atomic NV persistence once per loop iteration before TX flush.
         ncp.server_mut().nv_mut().flush_if_dirty();
 
-        // 5. Flush outbound ZNP frames to the active TCP client.
-        let znp_out = ncp.drain_znp_tx();
-        if !znp_out.is_empty() {
-            if let Some(ref mut client) = active_client {
-                let mut write_failed = false;
-                for frame in znp_out {
-                    if frame.len() >= 5 && frame[0] == 0xFE {
-                        let cmd0 = frame[2];
-                        let cmd1 = frame[3];
-                        if cmd0 == 0x60 && cmd1 == 0x00 && frame.len() >= 8 {
-                            eprintln!(
-                                "zigbee-ncp-host: UNHANDLED ZNP RPC_ERROR err={:#04x} req_cmd0={:#04x} req_cmd1={:#04x}",
-                                frame[4], frame[5], frame[6]
-                            );
-                        } else if cmd0 == 0x41 && cmd1 == 0x80 {
-                            eprintln!("zigbee-ncp-host: ZNP -> SYS_RESET_IND");
-                        } else if cmd0 == 0x45 && cmd1 == 0xC0 && frame.len() >= 6 {
-                            eprintln!(
-                                "zigbee-ncp-host: ZNP -> ZDO_STATE_CHANGE_IND state={:#04x}",
-                                frame[4]
-                            );
-                        } else if cfg.verbose {
-                            eprintln!(
-                                "zigbee-ncp-host: ZNP TX cmd0={:#04x} cmd1={:#04x} len={}",
-                                cmd0, cmd1, frame[1]
-                            );
-                        }
-                    }
-                    if let Err(err) = client.write_all(&frame) {
-                        eprintln!("zigbee-ncp-host: ZNP client write error: {err}");
-                        write_failed = true;
-                        break;
-                    }
-                }
-                if !write_failed {
-                    let _ = client.flush();
-                } else {
+        // Flush outbound ZNP frames to the active TCP client in a single batched write.
+        znp_tx_batch.clear();
+        let has_client = active_client.is_some();
+        ncp.drain_znp_tx_with(|frame| {
+            if has_client {
+                log_znp_tx_frame(frame, cfg.verbose);
+                znp_tx_batch.extend_from_slice(frame);
+            }
+        });
+        if !znp_tx_batch.is_empty() {
+            if let Some((_, ref mut client)) = active_client {
+                if let Err(err) = client.write_all(&znp_tx_batch) {
+                    eprintln!("zigbee-ncp-host: ZNP client write error: {err}");
+                    let _ = client.shutdown(Shutdown::Both);
                     active_client = None;
                     ncp.on_host_disconnect();
                 }
             }
         }
 
-        // 6. Flush outbound Spinel frames to the RCP with HDLC-Lite framing.
-        for frame in ncp.drain_spinel_tx() {
-            if let Err(err) = send_spinel_hdlc(&mut *spinel_writer, &frame, cfg.spinel_wire_iid) {
+        // Flush outbound Spinel frames to the RCP in a single zero-alloc HDLC batch.
+        spinel_hdlc_batch.clear();
+        ncp.drain_spinel_tx_with(|frame| {
+            if let Err(err) = append_spinel_hdlc(
+                frame,
+                cfg.spinel_wire_iid,
+                &mut spinel_remap_buf,
+                &mut spinel_hdlc_batch,
+            ) {
+                eprintln!("zigbee-ncp-host: HDLC encode error: {err}");
+            }
+        });
+        if !spinel_hdlc_batch.is_empty() {
+            if let Err(err) = spinel_writer
+                .write_all(&spinel_hdlc_batch)
+                .and_then(|()| spinel_writer.flush())
+            {
                 eprintln!("zigbee-ncp-host: Spinel TX write error: {err}");
             }
         }
+    }
+}
 
-        thread::sleep(TICK_INTERVAL);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_nv_store_get_into_zero_copy_and_truncation() {
+        let mut store = FileNvStore {
+            path: PathBuf::from("unused_test_nv.bin"),
+            entries: BTreeMap::new(),
+            dirty: false,
+        };
+        store.set(0x01, 0x0007, 0x0000, &[0x11, 0x22, 0x33, 0x44, 0x55]);
+
+        let mut exact = [0u8; 5];
+        assert_eq!(store.get_into(0x01, 0x0007, 0x0000, &mut exact), Some(5));
+        assert_eq!(exact, [0x11, 0x22, 0x33, 0x44, 0x55]);
+
+        let mut small = [0u8; 3];
+        assert_eq!(store.get_into(0x01, 0x0007, 0x0000, &mut small), Some(5));
+        assert_eq!(small, [0x11, 0x22, 0x33]);
+
+        let mut large = [0xAAu8; 8];
+        assert_eq!(store.get_into(0x01, 0x0007, 0x0000, &mut large), Some(5));
+        assert_eq!(&large[..5], &[0x11, 0x22, 0x33, 0x44, 0x55]);
+        assert_eq!(&large[5..], &[0xAA, 0xAA, 0xAA]);
+
+        assert_eq!(store.get_into(0x01, 0x9999, 0x0000, &mut exact), None);
+    }
+
+    #[test]
+    fn append_spinel_hdlc_skips_remap_for_zigbee_iid_and_batches_frames() {
+        let f1 = [0x91u8, 0x02, 0x01, 0xAA]; // IID=1 (Zigbee), TID=1
+        let f2 = [0x92u8, 0x03, 0x7E, 0x7D]; // includes HDLC special bytes
+
+        let mut remap_buf = Vec::new();
+        let mut batch = Vec::new();
+
+        append_spinel_hdlc(&f1, Iid::Zigbee as u8, &mut remap_buf, &mut batch).unwrap();
+        append_spinel_hdlc(&f2, Iid::Zigbee as u8, &mut remap_buf, &mut batch).unwrap();
+        assert!(
+            remap_buf.is_empty(),
+            "remap_buf should not be touched when wire_iid == Iid::Zigbee"
+        );
+
+        let mut dec: HdlcDecoder<256> = HdlcDecoder::new();
+        let mut decoded = Vec::new();
+        for &b in &batch {
+            if let Some(Ok(frame)) = dec.push_byte(b) {
+                decoded.push(frame.to_vec());
+            }
+        }
+        assert_eq!(decoded, vec![f1.to_vec(), f2.to_vec()]);
+    }
+
+    #[test]
+    fn append_spinel_hdlc_remaps_non_zigbee_wire_iid() {
+        let f1 = [0x95u8, 0x02, 0x01]; // IID=1, TID=5
+        let mut remap_buf = Vec::new();
+        let mut batch = Vec::new();
+
+        append_spinel_hdlc(&f1, 0, &mut remap_buf, &mut batch).unwrap();
+
+        let mut dec: HdlcDecoder<256> = HdlcDecoder::new();
+        let mut decoded = Vec::new();
+        for &b in &batch {
+            if let Some(Ok(frame)) = dec.push_byte(b) {
+                decoded.push(frame.to_vec());
+            }
+        }
+        assert_eq!(decoded, vec![vec![0x85u8, 0x02, 0x01]]);
+    }
+
+    #[test]
+    fn rx_error_rate_limiter_enforces_burst_and_window_summary() {
+        let window = Duration::from_secs(60);
+        let mut limiter = RxErrorRateLimiter::new(window, 5);
+        let t0 = Instant::now();
+
+        for _ in 0..5 {
+            assert_eq!(
+                limiter.check("nwk", t0),
+                RateLimitDecision::Log {
+                    prior_suppressed: 0
+                }
+            );
+        }
+        for _ in 0..3 {
+            assert_eq!(limiter.check("nwk", t0 + Duration::from_secs(10)), RateLimitDecision::Suppress);
+        }
+
+        // Independent category still gets its own burst allowance.
+        assert_eq!(
+            limiter.check("frame", t0 + Duration::from_secs(10)),
+            RateLimitDecision::Log {
+                prior_suppressed: 0
+            }
+        );
+
+        // After window expires, next event reports prior_suppressed and resets burst.
+        assert_eq!(
+            limiter.check("nwk", t0 + Duration::from_secs(61)),
+            RateLimitDecision::Log {
+                prior_suppressed: 3
+            }
+        );
+
+        // Test periodic flush_expired summary emission.
+        let t1 = t0 + Duration::from_secs(61);
+        for _ in 0..4 {
+            assert_eq!(
+                limiter.check("nwk", t1),
+                RateLimitDecision::Log {
+                    prior_suppressed: 0
+                }
+            );
+        }
+        assert_eq!(limiter.check("nwk", t1), RateLimitDecision::Suppress);
+        assert_eq!(limiter.check("nwk", t1), RateLimitDecision::Suppress);
+
+        let mut summaries = Vec::new();
+        limiter.flush_expired(t1 + Duration::from_secs(60), |cat, count| {
+            summaries.push((cat, count));
+        });
+        assert_eq!(summaries, vec![("nwk", 2)]);
     }
 }

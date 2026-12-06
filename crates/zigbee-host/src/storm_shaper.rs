@@ -9,10 +9,12 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 use crate::aps_zcl::{
-    build_zcl_on_off, build_zcl_read_attributes, OnOffCmd, CLUSTER_ON_OFF, PROFILE_HA,
-    ZCL_ATTR_ON_OFF,
+    build_zcl_on_off, build_zcl_read_attributes, OnOffCmd, ZclHeader, CLUSTER_LEVEL_CONTROL,
+    CLUSTER_ON_OFF, PROFILE_HA, PROFILE_ZDO, ZCL_ATTR_ON_OFF,
+    ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF,
 };
-use crate::fxhash::FxHashMap;
+use crate::fxhash::{insertion_sort_by_key, FxHashMap};
+use crate::nwk::{NWK_CMD_LINK_STATUS, NWK_CMD_ROUTE_REQUEST};
 
 /// Default TTL for cached light On/Off states used in command deduplication (`30_000_000` us = 30 s).
 pub const DEFAULT_STATE_TTL_US: u64 = 30_000_000;
@@ -166,11 +168,36 @@ pub struct BroadcastTx {
     pub payload: Vec<u8>,
 }
 
+/// Compact cluster-specific ZCL command payload for full-group Level (`0x0008`) &
+/// Color (`0x0300`) coalescing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CoalescedZclCmd {
+    pub cluster_id: u16,
+    pub cmd_id: u8,
+    pub payload: [u8; 8],
+    pub payload_len: u8,
+}
+
+impl CoalescedZclCmd {
+    /// Return the valid prefix of `self.payload` clamped to `self.payload.len()`.
+    #[inline]
+    pub fn payload_slice(&self) -> &[u8] {
+        let len = usize::from(self.payload_len).min(self.payload.len());
+        &self.payload[..len]
+    }
+}
+
 /// Output transmission scheduled by [`StormShaper::tick`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScheduledTx {
     /// Collapsed multi-bulb APS Groupcast `OnOff` frame.
     GroupcastOnOff { group_id: u16, on: bool },
+    /// Collapsed full-group APS Groupcast Level/Color ZCL frame (`disable_default_response = true`).
+    GroupcastZcl {
+        group_id: u16,
+        src_ep: u8,
+        cmd: CoalescedZclCmd,
+    },
     /// Paced APS Unicast frame (initial transmission or APS retry).
     Unicast(UnicastTx),
     /// Rate-limited NWK Broadcast frame.
@@ -184,6 +211,11 @@ pub enum ScheduledTx {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum HostScheduledTx {
     GroupcastOnOff { group_id: u16, on: bool },
+    GroupcastZcl {
+        group_id: u16,
+        src_ep: u8,
+        cmd: CoalescedZclCmd,
+    },
     InFlightUnicast { dst_addr: u16, aps_counter: u8 },
     Broadcast(BroadcastTx),
     /// Trigger source-route failover for `dst_addr` (on APS retry >= 2 or TX exhaustion).
@@ -192,6 +224,7 @@ pub(crate) enum HostScheduledTx {
 
 trait ScheduledSink {
     fn push_groupcast(&mut self, group_id: u16, on: bool);
+    fn push_groupcast_zcl(&mut self, group_id: u16, src_ep: u8, cmd: CoalescedZclCmd);
     fn push_broadcast(&mut self, tx: BroadcastTx);
     fn push_unicast_retry(&mut self, tx: &UnicastTx);
     fn on_route_failover(&mut self, dst_addr: u16);
@@ -206,6 +239,15 @@ impl ScheduledSink for Vec<ScheduledTx> {
     #[inline]
     fn push_groupcast(&mut self, group_id: u16, on: bool) {
         self.push(ScheduledTx::GroupcastOnOff { group_id, on });
+    }
+
+    #[inline]
+    fn push_groupcast_zcl(&mut self, group_id: u16, src_ep: u8, cmd: CoalescedZclCmd) {
+        self.push(ScheduledTx::GroupcastZcl {
+            group_id,
+            src_ep,
+            cmd,
+        });
     }
 
     #[inline]
@@ -236,6 +278,15 @@ impl ScheduledSink for Vec<HostScheduledTx> {
     #[inline]
     fn push_groupcast(&mut self, group_id: u16, on: bool) {
         self.push(HostScheduledTx::GroupcastOnOff { group_id, on });
+    }
+
+    #[inline]
+    fn push_groupcast_zcl(&mut self, group_id: u16, src_ep: u8, cmd: CoalescedZclCmd) {
+        self.push(HostScheduledTx::GroupcastZcl {
+            group_id,
+            src_ep,
+            cmd,
+        });
     }
 
     #[inline]
@@ -687,6 +738,8 @@ pub struct StormShaper {
     last_tick_us: u64,
     /// Pending `OnOff` commands collected in the current coalescing window.
     pending_on_off: PendingOnOffMap,
+    /// Pending Level/Color ZCL commands collected in the current coalescing window.
+    pending_zcl: Vec<(u16, u8, CoalescedZclCmd)>,
     coalesce_window_start_us: Option<u64>,
     /// Paced unicast queue awaiting initial TX.
     unicast_queue: VecDeque<UnicastTx>,
@@ -701,6 +754,8 @@ pub struct StormShaper {
     unsent_verifications: usize,
     /// Earliest `due_at_us` across unsent `pending_verifications` (`u64::MAX` when none).
     next_verification_due_us: u64,
+    /// Earliest expiry timestamp across ACKed `pending_verifications` (`u64::MAX` when none).
+    next_verification_expiry_us: u64,
     next_aps_counter: u8,
     next_zcl_tsn: u8,
     stats: StormShaperStats,
@@ -727,6 +782,7 @@ impl StormShaper {
             known_light_states: FxHashMap::default(),
             last_tick_us: 0,
             pending_on_off: PendingOnOffMap::default(),
+            pending_zcl: Vec::new(),
             coalesce_window_start_us: None,
             unicast_queue: VecDeque::new(),
             last_unicast_tx_us: None,
@@ -735,6 +791,7 @@ impl StormShaper {
             pending_verifications: Vec::new(),
             unsent_verifications: 0,
             next_verification_due_us: u64::MAX,
+            next_verification_expiry_us: u64::MAX,
             next_aps_counter: 1,
             next_zcl_tsn: 1,
             stats: StormShaperStats::default(),
@@ -783,7 +840,7 @@ impl StormShaper {
             }
         }
         let mut new_members: Vec<u16> = members.into_iter().collect();
-        new_members.sort_unstable();
+        insertion_sort_by_key(&mut new_members, |&x| x);
         new_members.dedup();
         for &m in &new_members {
             self.member_to_groups.entry(m).or_default().push(group_id);
@@ -826,22 +883,28 @@ impl StormShaper {
             self.pending_verifications.clear();
             self.unsent_verifications = 0;
             self.next_verification_due_us = u64::MAX;
+            self.next_verification_expiry_us = u64::MAX;
         }
     }
 
     fn refresh_verification_wakeup(&mut self) {
         let mut unsent = 0usize;
         let mut min_due = u64::MAX;
+        let mut min_expiry = u64::MAX;
         for v in &self.pending_verifications {
             if !v.probe_sent {
                 unsent += 1;
                 if v.due_at_us < min_due {
                     min_due = v.due_at_us;
                 }
+            } else if v.probe_aps_counter.is_none() {
+                min_expiry = min_expiry
+                    .min(v.probe_sent_at_us.saturating_add(DEFAULT_VERIFICATION_TIMEOUT_US));
             }
         }
         self.unsent_verifications = unsent;
         self.next_verification_due_us = min_due;
+        self.next_verification_expiry_us = min_expiry;
     }
 
     /// Return the number of unconfirmed post-Groupcast verification entries currently tracked.
@@ -874,13 +937,24 @@ impl StormShaper {
                     }
                 }
             }
-            if !pending.probe_sent {
+            if self.pending_verifications.is_empty() {
+                self.unsent_verifications = 0;
+                self.next_verification_due_us = u64::MAX;
+                self.next_verification_expiry_us = u64::MAX;
+            } else if !pending.probe_sent {
                 self.unsent_verifications = self.unsent_verifications.saturating_sub(1);
                 if self.unsent_verifications == 0 {
                     self.next_verification_due_us = u64::MAX;
                 } else if pending.due_at_us == self.next_verification_due_us {
                     self.refresh_verification_wakeup();
                 }
+            } else if pending.probe_aps_counter.is_none()
+                && pending
+                    .probe_sent_at_us
+                    .saturating_add(DEFAULT_VERIFICATION_TIMEOUT_US)
+                    == self.next_verification_expiry_us
+            {
+                self.refresh_verification_wakeup();
             }
             if actual_on != pending.expected_on {
                 let tsn = self.alloc_zcl_tsn();
@@ -890,7 +964,7 @@ impl StormShaper {
                     OnOffCmd::Off
                 };
                 let zcl = build_zcl_on_off(tsn, cmd);
-                self.enqueue_unicast(short_addr, 1, 1, CLUSTER_ON_OFF, PROFILE_HA, zcl);
+                let _ = self.enqueue_unicast(short_addr, 1, 1, CLUSTER_ON_OFF, PROFILE_HA, zcl);
                 self.stats.verification_retries_enqueued += 1;
             }
         }
@@ -944,7 +1018,7 @@ impl StormShaper {
         }
         if self.is_fresh_state_match(short_addr, on, now_us) {
             self.pending_on_off.remove(short_addr);
-            if self.pending_on_off.is_empty() {
+            if self.pending_on_off.is_empty() && self.pending_zcl.is_empty() {
                 self.coalesce_window_start_us = None;
             }
             self.stats.deduped_commands += 1;
@@ -966,8 +1040,7 @@ impl StormShaper {
             let tsn = self.alloc_zcl_tsn();
             let cmd = if on { OnOffCmd::On } else { OnOffCmd::Off };
             let zcl = build_zcl_on_off(tsn, cmd);
-            self.enqueue_unicast(short_addr, 1, 1, CLUSTER_ON_OFF, PROFILE_HA, zcl);
-            return true;
+            return self.enqueue_unicast(short_addr, 1, 1, CLUSTER_ON_OFF, PROFILE_HA, zcl);
         }
         if self.coalesce_window_start_us.is_none() {
             self.coalesce_window_start_us = Some(now_us);
@@ -978,7 +1051,97 @@ impl StormShaper {
         true
     }
 
+    /// Encode a cluster-specific ZCL command (`disable_default_response = true` per ZCL §2.5.12.2).
+    fn encode_coalesced_zcl(&mut self, cmd: &CoalescedZclCmd) -> Vec<u8> {
+        let tsn = self.alloc_zcl_tsn();
+        let body = cmd.payload_slice();
+        let mut hdr = [0u8; 5];
+        let hdr_len = ZclHeader::cluster_cmd(tsn, cmd.cmd_id).encode_into(&mut hdr);
+        let mut out = Vec::with_capacity(hdr_len + body.len());
+        out.extend_from_slice(&hdr[..hdr_len]);
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn invalidate_state_for_level_with_on_off(&mut self, short_addr: u16, cmd: &CoalescedZclCmd) {
+        if cmd.cluster_id == CLUSTER_LEVEL_CONTROL
+            && cmd.cmd_id == ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF
+            && cmd.payload_len >= 1
+        {
+            let implied_on = cmd.payload[0] > 0;
+            if matches!(
+                self.known_light_states.get(&short_addr),
+                Some(&(st, _)) if st != implied_on
+            ) {
+                self.known_light_states.remove(&short_addr);
+            }
+            if !self.pending_verifications.is_empty() {
+                let before = self.pending_verifications.len();
+                self.pending_verifications
+                    .retain(|v| !(v.dst_addr == short_addr && v.expected_on != implied_on));
+                if self.pending_verifications.len() != before {
+                    self.refresh_verification_wakeup();
+                }
+            }
+        }
+    }
+
+    /// Enqueue a light Level (`0x0008`) or Color (`0x0300`) cluster command into the
+    /// full-group coalescing window.
+    ///
+    /// Coalesces into an APS Groupcast (`disable_default_response = true`) ONLY when 100% of
+    /// a registered group's members (`matched == members.len()`, `matched >= 2`) receive the
+    /// exact same `(src_ep, cmd)` within the coalescing window. Ungrouped lights bypass the
+    /// window and enqueue directly to the paced unicast queue.
+    pub fn enqueue_light_zcl(
+        &mut self,
+        short_addr: u16,
+        src_ep: u8,
+        cmd: CoalescedZclCmd,
+        now_us: u64,
+    ) -> bool {
+        self.invalidate_state_for_level_with_on_off(short_addr, &cmd);
+        if !self.member_to_groups.contains_key(&short_addr) {
+            let zcl = self.encode_coalesced_zcl(&cmd);
+            return self.enqueue_unicast(short_addr, 1, src_ep, cmd.cluster_id, PROFILE_HA, zcl);
+        }
+        // Supersede any stale in-flight or queued unicast for the same (short_addr, ep=1, cluster).
+        remove_in_flight_for_addr(
+            &mut self.in_flight,
+            &mut self.next_in_flight_timeout_us,
+            short_addr,
+            |tx| tx.dst_ep == 1 && tx.cluster_id == cmd.cluster_id,
+        );
+        if !self.unicast_queue.is_empty() {
+            self.unicast_queue.retain(|tx| {
+                !(tx.dst_addr == short_addr && tx.dst_ep == 1 && tx.cluster_id == cmd.cluster_id)
+            });
+        }
+        if self.coalesce_window_start_us.is_none() {
+            self.coalesce_window_start_us = Some(now_us);
+        }
+        if let Some(existing) = self
+            .pending_zcl
+            .iter_mut()
+            .find(|(addr, _, c)| *addr == short_addr && c.cluster_id == cmd.cluster_id)
+        {
+            existing.1 = src_ep;
+            existing.2 = cmd;
+            self.stats.deduped_commands += 1;
+        } else {
+            self.pending_zcl.push((short_addr, src_ep, cmd));
+        }
+        true
+    }
+
     /// Enqueue an APS unicast frame with deduplication on `(dst_addr, dst_ep, cluster_id)`.
+    ///
+    /// ZDO requests (`profile_id == PROFILE_ZDO || dst_ep == 0`) are exempt from supersede/dedup
+    /// so pipelined ZDO transactions (e.g. `Simple_Desc_req(ep=1)` + `Simple_Desc_req(ep=2)` or
+    /// multiple `Bind_req`s to the same device) are never dropped.
+    ///
+    /// Returns `true` on dedup or push, and `false` (backpressure, without evicting older queued
+    /// frames) when `unicast_queue.len() >= max_unicast_queue`.
     pub fn enqueue_unicast(
         &mut self,
         dst_addr: u16,
@@ -987,37 +1150,41 @@ impl StormShaper {
         cluster_id: u16,
         profile_id: u16,
         payload: Vec<u8>,
-    ) {
-        // Supersede any un-ACKed in-flight transaction to the same endpoint & cluster so stale
-        // retries cannot rubber-band sliders or reverse newer commands.
-        remove_in_flight_for_addr(
-            &mut self.in_flight,
-            &mut self.next_in_flight_timeout_us,
-            dst_addr,
-            |tx| tx.dst_ep == dst_ep && tx.cluster_id == cluster_id,
-        );
-        if cluster_id == CLUSTER_ON_OFF && dst_ep == 1 && !self.pending_verifications.is_empty() {
-            let before = self.pending_verifications.len();
-            self.pending_verifications
-                .retain(|v| v.dst_addr != dst_addr);
-            if self.pending_verifications.len() != before {
-                self.refresh_verification_wakeup();
+    ) -> bool {
+        let is_zdo = profile_id == PROFILE_ZDO || dst_ep == 0;
+        if !is_zdo {
+            // Supersede any un-ACKed in-flight transaction to the same endpoint & cluster so stale
+            // retries cannot rubber-band sliders or reverse newer commands.
+            remove_in_flight_for_addr(
+                &mut self.in_flight,
+                &mut self.next_in_flight_timeout_us,
+                dst_addr,
+                |tx| tx.dst_ep == dst_ep && tx.cluster_id == cluster_id,
+            );
+            if cluster_id == CLUSTER_ON_OFF
+                && dst_ep == 1
+                && !self.pending_verifications.is_empty()
+            {
+                let before = self.pending_verifications.len();
+                self.pending_verifications
+                    .retain(|v| v.dst_addr != dst_addr);
+                if self.pending_verifications.len() != before {
+                    self.refresh_verification_wakeup();
+                }
+            }
+
+            // Deduplicate against queued (untransmitted) unicast to the same endpoint & cluster.
+            if let Some(existing) = self.unicast_queue.iter_mut().find(|u| {
+                u.dst_addr == dst_addr && u.dst_ep == dst_ep && u.cluster_id == cluster_id
+            }) {
+                existing.payload = payload;
+                self.stats.deduped_commands += 1;
+                return true;
             }
         }
 
-        // Deduplicate against queued (untransmitted) unicast to the same endpoint & cluster.
-        if let Some(existing) = self
-            .unicast_queue
-            .iter_mut()
-            .find(|u| u.dst_addr == dst_addr && u.dst_ep == dst_ep && u.cluster_id == cluster_id)
-        {
-            existing.payload = payload;
-            self.stats.deduped_commands += 1;
-            return;
-        }
-
         if self.unicast_queue.len() >= self.config.max_unicast_queue {
-            self.unicast_queue.pop_front();
+            return false;
         }
         let aps_counter = self.alloc_aps_counter();
         self.unicast_queue.push_back(UnicastTx {
@@ -1031,10 +1198,42 @@ impl StormShaper {
             retries: 0,
             last_tx_us: 0,
         });
+        true
+    }
+
+    #[inline]
+    fn coalesceable_nwk_bcast_kind(tx: &BroadcastTx) -> Option<u8> {
+        if !tx.is_nwk_command {
+            return None;
+        }
+        match tx.payload.first().copied() {
+            Some(NWK_CMD_LINK_STATUS) => Some(NWK_CMD_LINK_STATUS),
+            // Coalesce MTORR (`many_to_one != 0`), NOT targeted unicast Route Request (`many_to_one == 0`).
+            Some(NWK_CMD_ROUTE_REQUEST)
+                if tx.payload.get(1).is_some_and(|&opts| ((opts >> 3) & 0x03) != 0) =>
+            {
+                Some(NWK_CMD_ROUTE_REQUEST)
+            }
+            _ => None,
+        }
     }
 
     /// Enqueue a NWK broadcast frame subject to the token-bucket rate limiter.
+    ///
+    /// Duplicate queued `Link Status` (`0x08`) and `MTORR` (`0x01` with `many_to_one != 0`)
+    /// commands replace the stale queued entry in-place (preserving queue position) and return
+    /// `true` even when the queue is at `max_broadcast_queue`.
     pub fn enqueue_broadcast(&mut self, tx: BroadcastTx) -> bool {
+        if let Some(kind) = Self::coalesceable_nwk_bcast_kind(&tx) {
+            if let Some(existing) = self
+                .broadcast_queue
+                .iter_mut()
+                .find(|q| Self::coalesceable_nwk_bcast_kind(&q.tx) == Some(kind))
+            {
+                existing.tx = tx;
+                return true;
+            }
+        }
         if self.broadcast_queue.len() >= self.config.max_broadcast_queue {
             self.stats.broadcasts_throttled += 1;
             return false;
@@ -1050,10 +1249,15 @@ impl StormShaper {
     pub fn on_aps_ack(&mut self, src_addr: u16, aps_counter: u8) -> bool {
         if self.in_flight.remove(&(src_addr, aps_counter)).is_some() {
             if !self.pending_verifications.is_empty() {
+                let expiry = self
+                    .last_tick_us
+                    .saturating_add(DEFAULT_VERIFICATION_TIMEOUT_US);
                 for v in &mut self.pending_verifications {
                     if v.dst_addr == src_addr && v.probe_aps_counter == Some(aps_counter) {
                         v.probe_aps_counter = None;
                         v.probe_sent_at_us = self.last_tick_us;
+                        self.next_verification_expiry_us =
+                            self.next_verification_expiry_us.min(expiry);
                     }
                 }
             }
@@ -1088,13 +1292,21 @@ impl StormShaper {
 
         // 0. Expire stale post-Groupcast PendingVerification entries whose APS ACK arrived
         //    but whose ZCL ReadAttributesResponse was lost over the air (> 2 s), so they never
-        //    permanently block `group_safe_two_pointer`.
-        if !self.pending_verifications.is_empty() {
+        //    permanently block `group_safe_two_pointer`. Gated in O(1) on `next_verification_expiry_us`.
+        if now_us >= self.next_verification_expiry_us {
+            let mut next_expiry = u64::MAX;
             self.pending_verifications.retain(|v| {
-                !(v.probe_sent
-                    && v.probe_aps_counter.is_none()
-                    && now_us.saturating_sub(v.probe_sent_at_us) >= DEFAULT_VERIFICATION_TIMEOUT_US)
+                if v.probe_sent && v.probe_aps_counter.is_none() {
+                    if now_us.saturating_sub(v.probe_sent_at_us) >= DEFAULT_VERIFICATION_TIMEOUT_US
+                    {
+                        return false;
+                    }
+                    next_expiry = next_expiry
+                        .min(v.probe_sent_at_us.saturating_add(DEFAULT_VERIFICATION_TIMEOUT_US));
+                }
+                true
             });
+            self.next_verification_expiry_us = next_expiry;
         }
 
         // 1. Flush multi-bulb coalescing window if elapsed (before retry timeout checks so
@@ -1321,37 +1533,157 @@ impl StormShaper {
 
     fn flush_coalescer<S: ScheduledSink>(&mut self, now_us: u64, out: &mut S) {
         self.coalesce_window_start_us = None;
-        if self.pending_on_off.is_empty() {
-            return;
+
+        if !self.pending_on_off.is_empty() {
+            self.targets_off_scratch.clear();
+            self.targets_on_scratch.clear();
+            self.pending_on_off
+                .drain_split(&mut self.targets_off_scratch, &mut self.targets_on_scratch);
+
+            let mut targets_off = core::mem::take(&mut self.targets_off_scratch);
+            let mut targets_on = core::mem::take(&mut self.targets_on_scratch);
+            let mixed = !targets_off.is_empty() && !targets_on.is_empty();
+            if mixed {
+                insertion_sort_by_key(&mut targets_off, |&x| x);
+                insertion_sort_by_key(&mut targets_on, |&x| x);
+            }
+
+            if mixed {
+                let off_orig = targets_off.clone();
+                self.coalesce_polarity(false, now_us, &mut targets_off, &targets_on, true, out);
+                self.coalesce_polarity(true, now_us, &mut targets_on, &off_orig, true, out);
+            } else if !targets_off.is_empty() {
+                self.coalesce_polarity(false, now_us, &mut targets_off, &[], false, out);
+            } else if !targets_on.is_empty() {
+                self.coalesce_polarity(true, now_us, &mut targets_on, &[], false, out);
+            }
+
+            targets_off.clear();
+            targets_on.clear();
+            self.targets_off_scratch = targets_off;
+            self.targets_on_scratch = targets_on;
         }
 
-        self.targets_off_scratch.clear();
-        self.targets_on_scratch.clear();
-        self.pending_on_off
-            .drain_split(&mut self.targets_off_scratch, &mut self.targets_on_scratch);
-
-        let mut targets_off = core::mem::take(&mut self.targets_off_scratch);
-        let mut targets_on = core::mem::take(&mut self.targets_on_scratch);
-        let mixed = !targets_off.is_empty() && !targets_on.is_empty();
-        if mixed {
-            targets_off.sort_unstable();
-            targets_on.sort_unstable();
+        if !self.pending_zcl.is_empty() {
+            self.flush_pending_zcl(out);
         }
+    }
 
-        if mixed {
-            let off_orig = targets_off.clone();
-            self.coalesce_polarity(false, now_us, &mut targets_off, &targets_on, true, out);
-            self.coalesce_polarity(true, now_us, &mut targets_on, &off_orig, true, out);
-        } else if !targets_off.is_empty() {
-            self.coalesce_polarity(false, now_us, &mut targets_off, &[], false, out);
-        } else if !targets_on.is_empty() {
-            self.coalesce_polarity(true, now_us, &mut targets_on, &[], false, out);
+    fn flush_pending_zcl<S: ScheduledSink>(&mut self, out: &mut S) {
+        let mut pending = core::mem::take(&mut self.pending_zcl);
+        let mut bucket_targets = core::mem::take(&mut self.targets_off_scratch);
+        while let Some((first_addr, src_ep, cmd)) = pending.first().copied() {
+            bucket_targets.clear();
+            bucket_targets.push(first_addr);
+            let mut write = 0usize;
+            for read in 1..pending.len() {
+                let entry = pending[read];
+                if entry.1 == src_ep && entry.2 == cmd {
+                    bucket_targets.push(entry.0);
+                } else {
+                    pending[write] = entry;
+                    write += 1;
+                }
+            }
+            pending.truncate(write);
+
+            let mut targets_sorted = false;
+            loop {
+                self.cand_scratch.clear();
+                for &addr in bucket_targets.iter() {
+                    if let Some(gids) = self.member_to_groups.get(&addr) {
+                        for &gid in gids.as_slice() {
+                            if let Some(last) = self.cand_scratch.last_mut() {
+                                if last.0 == gid {
+                                    last.1 += 1;
+                                    continue;
+                                }
+                            } else {
+                                self.cand_scratch.push((gid, 1));
+                                continue;
+                            }
+                            match self.cand_scratch.binary_search_by_key(&gid, |&(g, _)| g) {
+                                Ok(pos) => self.cand_scratch[pos].1 += 1,
+                                Err(pos) => self.cand_scratch.insert(pos, (gid, 1)),
+                            }
+                        }
+                    }
+                }
+
+                // Strict 100% full-group exact (src_ep, cmd) match only (matched == members.len(), matched >= 2).
+                let mut best_group: Option<(usize, u16)> = None;
+                for &(gid, matched) in &self.cand_scratch {
+                    if matched < 2 {
+                        continue;
+                    }
+                    if let Some((best_matched, _)) = best_group {
+                        if matched < best_matched {
+                            continue;
+                        }
+                    }
+                    let Some(members) = self.groups.get(&gid) else {
+                        continue;
+                    };
+                    if matched == members.len() {
+                        best_group = Some((matched, gid));
+                    }
+                }
+
+                match best_group {
+                    Some((matched, gid)) => {
+                        self.stats.coalesced_groupcasts += 1;
+                        self.stats.coalesced_commands_saved += (matched.saturating_sub(1)) as u64;
+                        out.push_groupcast_zcl(gid, src_ep, cmd);
+                        if let Some(members) = self.groups.get(&gid) {
+                            if !self.in_flight.is_empty() {
+                                for &addr in members {
+                                    remove_in_flight_for_addr(
+                                        &mut self.in_flight,
+                                        &mut self.next_in_flight_timeout_us,
+                                        addr,
+                                        |tx| tx.dst_ep == 1 && tx.cluster_id == cmd.cluster_id,
+                                    );
+                                }
+                            }
+                            if !self.unicast_queue.is_empty() {
+                                self.unicast_queue.retain(|tx| {
+                                    !(tx.dst_ep == 1
+                                        && tx.cluster_id == cmd.cluster_id
+                                        && members.binary_search(&tx.dst_addr).is_ok())
+                                });
+                            }
+                        }
+                        if matched == bucket_targets.len() {
+                            bucket_targets.clear();
+                            break;
+                        }
+                        if !targets_sorted {
+                            insertion_sort_by_key(&mut bucket_targets, |&x| x);
+                            targets_sorted = true;
+                        }
+                        if let Some(members) = self.groups.get(&gid) {
+                            remove_sorted_in_place(&mut bucket_targets, members);
+                        }
+                    }
+                    None => break,
+                }
+            }
+
+            if !bucket_targets.is_empty() {
+                if !targets_sorted {
+                    insertion_sort_by_key(&mut bucket_targets, |&x| x);
+                }
+                for &addr in bucket_targets.iter() {
+                    let zcl = self.encode_coalesced_zcl(&cmd);
+                    let _ =
+                        self.enqueue_unicast(addr, 1, src_ep, cmd.cluster_id, PROFILE_HA, zcl);
+                }
+            }
         }
-
-        targets_off.clear();
-        targets_on.clear();
-        self.targets_off_scratch = targets_off;
-        self.targets_on_scratch = targets_on;
+        bucket_targets.clear();
+        self.targets_off_scratch = bucket_targets;
+        pending.clear();
+        self.pending_zcl = pending;
     }
 
     fn coalesce_polarity<S: ScheduledSink>(
@@ -1405,7 +1737,7 @@ impl StormShaper {
                     true
                 } else {
                     if !targets_sorted {
-                        targets.sort_unstable();
+                        insertion_sort_by_key(targets, |&x| x);
                         targets_sorted = true;
                     }
                     group_safe_two_pointer(
@@ -1462,7 +1794,7 @@ impl StormShaper {
                         break;
                     }
                     if !targets_sorted {
-                        targets.sort_unstable();
+                        insertion_sort_by_key(targets, |&x| x);
                         targets_sorted = true;
                     }
                     if let Some(members) = self.groups.get(&gid) {
@@ -1477,7 +1809,7 @@ impl StormShaper {
         // in deterministic sorted short-address order.
         if !targets.is_empty() {
             if !targets_sorted {
-                targets.sort_unstable();
+                insertion_sort_by_key(targets, |&x| x);
             }
             for &addr in targets.iter() {
                 if matches!(self.known_light_states.get(&addr), Some(&(st, _)) if st != target_on) {
@@ -1490,7 +1822,7 @@ impl StormShaper {
                     OnOffCmd::Off
                 };
                 let zcl = build_zcl_on_off(tsn, cmd);
-                self.enqueue_unicast(addr, 1, 1, CLUSTER_ON_OFF, PROFILE_HA, zcl);
+                let _ = self.enqueue_unicast(addr, 1, 1, CLUSTER_ON_OFF, PROFILE_HA, zcl);
             }
         }
     }

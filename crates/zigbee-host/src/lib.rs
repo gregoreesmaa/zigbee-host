@@ -65,12 +65,15 @@ pub mod aps {
     pub use crate::aps_zcl::{
         build_aps_ack_into, build_aps_tunnel_data, build_zcl_read_attributes,
         build_zcl_read_attributes_response, parse_aps_tunnel_data, parse_zcl_read_attributes,
-        parse_zcl_read_attributes_response, ApsDeliveryMode, ApsDupTable, ApsFrameType, ApsHeader,
+        parse_zcl_read_attributes_response, scan_zcl_read_attr_rsp_on_off, scan_zcl_report_on_off, ApsDeliveryMode, ApsDupTable, ApsFrameType, ApsHeader,
         ApsTunnelData, ApsZclError, AttributeReport, MoveToLevelWithOnOff, OnOffCmd,
         ReadAttributeStatusRecord, ReportingConfig, ZclDirection, ZclFrameType, ZclHeader,
         ZclValue, APS_CMD_TUNNEL_DATA, APS_DUP_TTL_US, APS_STATUS_SECURITY_FAIL,
-        APS_STATUS_SUCCESS, CLUSTER_GROUPS, CLUSTER_LEVEL_CONTROL, CLUSTER_ON_OFF, PROFILE_HA,
-        PROFILE_ZDO, REPORTING_DISABLED_INTERVAL, ZCL_ATTR_ON_OFF, ZCL_CMD_READ_ATTRIBUTES,
+        APS_STATUS_SUCCESS, CLUSTER_COLOR_CONTROL, CLUSTER_GROUPS, CLUSTER_LEVEL_CONTROL,
+        CLUSTER_ON_OFF, PROFILE_HA, PROFILE_ZDO, REPORTING_DISABLED_INTERVAL, ZCL_ATTR_ON_OFF,
+        ZCL_CMD_COLOR_MOVE_TO_COLOR, ZCL_CMD_COLOR_MOVE_TO_COLOR_TEMPERATURE,
+        ZCL_CMD_COLOR_MOVE_TO_HUE_AND_SATURATION, ZCL_CMD_LEVEL_MOVE_TO_LEVEL,
+        ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF, ZCL_CMD_READ_ATTRIBUTES,
         ZCL_CMD_READ_ATTRIBUTES_RESPONSE, ZCL_STATUS_SUCCESS,
     };
 }
@@ -101,7 +104,8 @@ pub mod security {
 pub mod zdo {
     pub use crate::aps_zcl::{
         build_mgmt_lqi_req, build_mgmt_rtg_req, build_node_desc_req, build_power_desc_req,
-        build_zdo_mgmt_permit_joining_req, parse_mgmt_lqi_req, parse_mgmt_rtg_req,
+        build_zdo_mgmt_permit_joining_req, parse_match_desc_req_header, parse_mgmt_lqi_req,
+        parse_mgmt_rtg_req,
         parse_node_desc_req, parse_power_desc_req, parse_zdo_mgmt_permit_joining_req, ActiveEpRsp,
         AddrRsp, DeviceAnnce, IeeeAddrReq, MatchDescReq, MatchDescRsp, MgmtLqiNeighborEntry,
         MgmtLqiRsp, MgmtRtgEntry, MgmtRtgRsp, NodeDescRsp, NodeDescriptor, NwkAddrReq,
@@ -121,9 +125,10 @@ pub use aps_zcl::{
     build_zcl_read_attributes, build_zcl_read_attributes_response,
     build_zdo_mgmt_permit_joining_req, decrypt_aps_command_payload_into,
     derive_install_code_link_key, derive_key_load_key, derive_key_verify_hash,
-    parse_aps_tunnel_data, parse_mgmt_lqi_req, parse_mgmt_rtg_req, parse_node_desc_req,
-    parse_power_desc_req, parse_transport_link_key_aps, parse_zcl_read_attributes,
-    parse_zcl_read_attributes_response, parse_zdo_mgmt_permit_joining_req,
+    parse_aps_tunnel_data, parse_match_desc_req_header, parse_mgmt_lqi_req, parse_mgmt_rtg_req,
+    parse_node_desc_req, parse_power_desc_req, parse_transport_link_key_aps,
+    parse_zcl_read_attributes, parse_zcl_read_attributes_response,
+    parse_zdo_mgmt_permit_joining_req, scan_zcl_read_attr_rsp_on_off, scan_zcl_report_on_off,
     zigbee_alliance_09_key_load_key, zigbee_alliance_09_key_transport_key,
     zigbee_install_code_crc16, ActiveEpRsp, AddrRsp, ApsDeliveryMode, ApsDupTable, ApsFrameType,
     ApsHeader, ApsTunnelData, ApsZclError, AttributeReport, ConfirmKeyCommand, DeviceAnnce,
@@ -134,10 +139,13 @@ pub use aps_zcl::{
     UpdateDeviceStatus, VerifyKeyCommand, ZclDirection, ZclFrameType, ZclHeader, ZclValue,
     APS_CMD_CONFIRM_KEY, APS_CMD_REQUEST_KEY, APS_CMD_TUNNEL_DATA, APS_CMD_UPDATE_DEVICE,
     APS_CMD_VERIFY_KEY, APS_DUP_TTL_US, APS_STATUS_SECURITY_FAIL, APS_STATUS_SUCCESS,
-    CLUSTER_GROUPS, CLUSTER_LEVEL_CONTROL, CLUSTER_ON_OFF, COORDINATOR_POWER_DESC,
-    MGMT_LQI_MAX_ENTRIES_PER_RSP, MGMT_RTG_MAX_ENTRIES_PER_RSP, PROFILE_HA, PROFILE_ZDO,
-    REPORTING_DISABLED_INTERVAL, REQUEST_KEY_TYPE_TC_LINK_KEY, TRANSPORT_KEY_TYPE_TC_LINK_KEY,
-    ZCL_ATTR_ON_OFF, ZCL_CMD_READ_ATTRIBUTES, ZCL_CMD_READ_ATTRIBUTES_RESPONSE, ZCL_STATUS_SUCCESS,
+    CLUSTER_COLOR_CONTROL, CLUSTER_GROUPS, CLUSTER_LEVEL_CONTROL, CLUSTER_ON_OFF,
+    COORDINATOR_POWER_DESC, MGMT_LQI_MAX_ENTRIES_PER_RSP, MGMT_RTG_MAX_ENTRIES_PER_RSP,
+    PROFILE_HA, PROFILE_ZDO, REPORTING_DISABLED_INTERVAL, REQUEST_KEY_TYPE_TC_LINK_KEY,
+    TRANSPORT_KEY_TYPE_TC_LINK_KEY, ZCL_ATTR_ON_OFF, ZCL_CMD_COLOR_MOVE_TO_COLOR,
+    ZCL_CMD_COLOR_MOVE_TO_COLOR_TEMPERATURE, ZCL_CMD_COLOR_MOVE_TO_HUE_AND_SATURATION,
+    ZCL_CMD_LEVEL_MOVE_TO_LEVEL, ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF, ZCL_CMD_READ_ATTRIBUTES,
+    ZCL_CMD_READ_ATTRIBUTES_RESPONSE, ZCL_STATUS_SUCCESS,
     ZDO_ACTIVE_EP_REQ, ZDO_ACTIVE_EP_RSP, ZDO_CLUSTER_MGMT_PERMIT_JOINING_REQ, ZDO_IEEE_ADDR_REQ,
     ZDO_IEEE_ADDR_RSP, ZDO_MATCH_DESC_REQ, ZDO_MATCH_DESC_RSP, ZDO_MGMT_LQI_REQ, ZDO_MGMT_LQI_RSP,
     ZDO_MGMT_RTG_REQ, ZDO_MGMT_RTG_RSP, ZDO_NODE_DESC_REQ, ZDO_NODE_DESC_RSP, ZDO_NWK_ADDR_REQ,
@@ -181,9 +189,10 @@ pub use persist::{
     SNAPSHOT_VERSION,
 };
 pub use storm_shaper::{
-    BroadcastTokenBucket, BroadcastTx, ScheduledTx, StormShaper, StormShaperConfig,
-    StormShaperStats, UnicastTx, DEFAULT_STATE_TTL_US, DEFAULT_VERIFICATION_DELAY_US,
-    DEFAULT_VERIFICATION_STAGGER_US, DEFAULT_VERIFICATION_TIMEOUT_US,
+    BroadcastTokenBucket, BroadcastTx, CoalescedZclCmd, ScheduledTx, StormShaper,
+    StormShaperConfig, StormShaperStats, UnicastTx, DEFAULT_STATE_TTL_US,
+    DEFAULT_VERIFICATION_DELAY_US, DEFAULT_VERIFICATION_STAGGER_US,
+    DEFAULT_VERIFICATION_TIMEOUT_US,
 };
 
 #[cfg(test)]
@@ -625,13 +634,13 @@ mod tests {
     fn broadcast_token_bucket_throttles_to_one_per_two_seconds_with_burst_two() {
         let mut shaper = StormShaper::new(StormShaperConfig::default());
 
-        // Enqueue 5 NWK broadcasts at t = 0.
+        // Enqueue 5 distinct non-coalescing broadcasts at t = 0.
         for i in 0..5u8 {
             assert!(shaper.enqueue_broadcast(BroadcastTx {
                 dst_addr: 0xFFFC,
-                is_nwk_command: true,
+                is_nwk_command: false,
                 radius: 30,
-                payload: build_mtorr_cmd(i, true),
+                payload: vec![0xA0, i],
             }));
         }
 
@@ -1137,9 +1146,9 @@ mod tests {
         for i in 0..5u8 {
             assert!(shaper.enqueue_broadcast(BroadcastTx {
                 dst_addr: 0xFFFC,
-                is_nwk_command: true,
+                is_nwk_command: false,
                 radius: 30,
-                payload: build_mtorr_cmd(i, true),
+                payload: vec![0xB0, i],
             }));
         }
 
@@ -3929,9 +3938,13 @@ mod tests {
         );
         let tx1 = host.tick(2_000);
         assert_eq!(tx1.len(), 1);
+        let mut expected_psdu1 = psdu1.clone();
+        expected_psdu1[0] |= 1 << 4; // FPB=1 patched because psdu2 is still pending
+        let fcs1 = ieee802154_core::crc::ieee802154_fcs(&expected_psdu1[..3]);
+        expected_psdu1[3..5].copy_from_slice(&fcs1.to_le_bytes());
         assert_eq!(
             decode_spinel_frame(&tx1[0]).unwrap().payload,
-            psdu1.as_slice()
+            expected_psdu1.as_slice()
         );
 
         let poll2 = build_data_req(child_ieee, 2);
@@ -10146,5 +10159,538 @@ mod tests {
             assert!(!dup.check_and_insert(0x6000, i, 1_000 + u64::from(i)));
         }
         assert_eq!(dup.len(), crate::aps_zcl::APS_DUP_CAP);
+    }
+
+    #[test]
+    fn r2_track3_insertion_sort_and_zero_alloc_scanners_zdo_crypto() {
+        // 1. insertion_sort_by_key stability and ordering
+        let mut items = [(3u8, 'a'), (1, 'b'), (2, 'c'), (1, 'd'), (3, 'e')];
+        crate::fxhash::insertion_sort_by_key(&mut items, |x| x.0);
+        assert_eq!(items, [(1, 'b'), (1, 'd'), (2, 'c'), (3, 'a'), (3, 'e')]);
+
+        // 2. SourceRouteCache::insert_slice preserves K <= 3 order and refresh
+        let mut sr = SourceRouteCache::new();
+        sr.insert_slice(0x1111, &[0xA001], 10);
+        sr.insert_slice(0x1111, &[0xA002], 20);
+        sr.insert_slice(0x1111, &[0xA003], 30);
+        sr.insert_slice(0x1111, &[0xA004], 40);
+        let all = sr.get_all(0x1111);
+        assert_eq!(all.len(), MAX_SOURCE_ROUTES_PER_DEST);
+        assert_eq!(all[0].relays.as_slice(), &[0xA004]);
+        assert_eq!(all[1].relays.as_slice(), &[0xA003]);
+        assert_eq!(all[2].relays.as_slice(), &[0xA002]);
+        sr.insert_slice(0x1111, &[0xA002], 50);
+        assert_eq!(sr.get_all(0x1111)[0].relays.as_slice(), &[0xA002]);
+
+        // 3. Zero-alloc OnOff scanners (ReportAttributes & ReadAttributesResponse)
+        let ra = build_zcl_report_attributes(
+            9,
+            &[
+                AttributeReport {
+                    attr_id: 0x0005,
+                    value: ZclValue::CharString(b"lamp".to_vec()),
+                },
+                AttributeReport {
+                    attr_id: ZCL_ATTR_ON_OFF,
+                    value: ZclValue::Bool(true),
+                },
+                AttributeReport {
+                    attr_id: 0x0010,
+                    value: ZclValue::Uint16(1234),
+                },
+                AttributeReport {
+                    attr_id: ZCL_ATTR_ON_OFF,
+                    value: ZclValue::Bool(false),
+                },
+            ],
+        );
+        let mut seen = Vec::new();
+        scan_zcl_report_on_off(&ra, |v| seen.push(v));
+        assert_eq!(seen, vec![true, false]);
+
+        let rr = build_zcl_read_attributes_response(
+            10,
+            &[
+                ReadAttributeStatusRecord {
+                    attr_id: 0x0001,
+                    status: 0x86, // unsupported
+                    value: None,
+                },
+                ReadAttributeStatusRecord {
+                    attr_id: 0x0004,
+                    status: ZCL_STATUS_SUCCESS,
+                    value: ZclValue::OctetString(vec![1, 2, 3]).into(),
+                },
+                ReadAttributeStatusRecord {
+                    attr_id: ZCL_ATTR_ON_OFF,
+                    status: ZCL_STATUS_SUCCESS,
+                    value: Some(ZclValue::Bool(true)),
+                },
+            ],
+        );
+        seen.clear();
+        scan_zcl_read_attr_rsp_on_off(&rr, |v| seen.push(v));
+        assert_eq!(seen, vec![true]);
+
+        // 4. Batched HMAC-AES-MMO matches reference two-call AES-MMO on arbitrary key
+        let custom_key = [
+            0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0xFE, 0xDC,
+            0xBA, 0x98,
+        ];
+        for (tag, got) in [
+            (0x00u8, crate::aps_zcl::derive_key_transport_key(&custom_key)),
+            (0x02u8, derive_key_load_key(&custom_key)),
+            (0x03u8, derive_key_verify_hash(&custom_key)),
+        ] {
+            let mut inner = [0u8; 17];
+            let mut outer = [0u8; 32];
+            for i in 0..16 {
+                inner[i] = custom_key[i] ^ 0x36;
+                outer[i] = custom_key[i] ^ 0x5C;
+            }
+            inner[16] = tag;
+            let ih = aes_mmo_hash(&inner);
+            outer[16..32].copy_from_slice(&ih);
+            assert_eq!(got, aes_mmo_hash(&outer));
+        }
+
+        // 5. ZCL Level / Color constants
+        assert_eq!(CLUSTER_COLOR_CONTROL, 0x0300);
+        assert_eq!(ZCL_CMD_LEVEL_MOVE_TO_LEVEL, 0x00);
+        assert_eq!(ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF, 0x04);
+        assert_eq!(ZCL_CMD_COLOR_MOVE_TO_HUE_AND_SATURATION, 0x06);
+        assert_eq!(ZCL_CMD_COLOR_MOVE_TO_COLOR, 0x07);
+        assert_eq!(ZCL_CMD_COLOR_MOVE_TO_COLOR_TEMPERATURE, 0x0A);
+
+        // 6. Zero-alloc ZDO reply encoders & Match_Desc_req header parser
+        assert_eq!(
+            SimpleDescriptor::coordinator_ep1().encode().as_slice(),
+            SimpleDescriptor::COORDINATOR_EP1_BYTES.as_slice()
+        );
+
+        let mut buf = [0u8; 64];
+        let n = ActiveEpRsp::encode_slice_into(7, ZDO_STATUS_SUCCESS, 0x0000, &[1], &mut buf)
+            .unwrap();
+        assert_eq!(
+            &buf[..n],
+            ActiveEpRsp {
+                tsn: 7,
+                status: ZDO_STATUS_SUCCESS,
+                nwk_addr_of_interest: 0x0000,
+                active_endpoints: vec![1],
+            }
+            .encode()
+            .as_slice()
+        );
+        assert_eq!(
+            ActiveEpRsp::encode_slice_into(7, ZDO_STATUS_SUCCESS, 0x0000, &[1], &mut buf[..5]),
+            Err(ApsZclError::BufferTooSmall)
+        );
+
+        let n = AddrRsp::encode_basic_into(8, ZDO_STATUS_SUCCESS, COORD_IEEE, 0x0000, &mut buf)
+            .unwrap();
+        assert_eq!(
+            &buf[..n],
+            AddrRsp {
+                tsn: 8,
+                status: ZDO_STATUS_SUCCESS,
+                ieee_addr: COORD_IEEE,
+                nwk_addr: 0x0000,
+                extended: None,
+            }
+            .encode()
+            .as_slice()
+        );
+
+        let n = SimpleDescRsp::encode_into(
+            9,
+            ZDO_STATUS_SUCCESS,
+            0x0000,
+            &SimpleDescriptor::COORDINATOR_EP1_BYTES,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(
+            &buf[..n],
+            SimpleDescRsp {
+                tsn: 9,
+                status: ZDO_STATUS_SUCCESS,
+                nwk_addr_of_interest: 0x0000,
+                descriptor: Some(SimpleDescriptor::coordinator_ep1()),
+            }
+            .encode()
+            .as_slice()
+        );
+
+        let lqi_entry = MgmtLqiNeighborEntry {
+            extended_pan_id: COORD_IEEE,
+            extended_addr: DEVICE_IEEE,
+            network_addr: 0x1234,
+            flags1: 0x25,
+            flags2: 0x01,
+            depth: 1,
+            lqi: 240,
+        };
+        let n = MgmtLqiRsp::encode_entries_into(
+            10,
+            ZDO_STATUS_SUCCESS,
+            3,
+            0,
+            &[lqi_entry],
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(
+            &buf[..n],
+            MgmtLqiRsp {
+                tsn: 10,
+                status: ZDO_STATUS_SUCCESS,
+                neighbor_table_entries: 3,
+                start_index: 0,
+                entries: vec![lqi_entry],
+            }
+            .encode()
+            .as_slice()
+        );
+
+        let rtg_entry = MgmtRtgEntry {
+            destination_addr: 0x2345,
+            status_and_flags: 0x00,
+            next_hop_addr: 0x1234,
+        };
+        let n = MgmtRtgRsp::encode_entries_into(
+            11,
+            ZDO_STATUS_SUCCESS,
+            1,
+            0,
+            &[rtg_entry],
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(
+            &buf[..n],
+            MgmtRtgRsp {
+                tsn: 11,
+                status: ZDO_STATUS_SUCCESS,
+                routing_table_entries: 1,
+                start_index: 0,
+                entries: vec![rtg_entry],
+            }
+            .encode()
+            .as_slice()
+        );
+
+        let match_req = MatchDescReq {
+            tsn: 12,
+            nwk_addr_of_interest: 0x0000,
+            profile_id: PROFILE_HA,
+            in_clusters: vec![CLUSTER_ON_OFF],
+            out_clusters: vec![CLUSTER_LEVEL_CONTROL, CLUSTER_COLOR_CONTROL],
+        }
+        .encode();
+        assert_eq!(
+            parse_match_desc_req_header(&match_req).unwrap(),
+            (12, 0x0000, PROFILE_HA)
+        );
+        assert_eq!(
+            parse_match_desc_req_header(&match_req[..match_req.len() - 1]),
+            Err(ApsZclError::TooShort)
+        );
+    }
+
+    #[test]
+    fn r2_track4_zdo_exempt_from_unicast_dedup_and_backpressure() {
+        let cfg = StormShaperConfig {
+            max_unicast_queue: 3,
+            ..StormShaperConfig::default()
+        };
+        let mut shaper = StormShaper::new(cfg);
+
+        // Two pipelined ZDO Simple_Desc_req to same device/cluster/ep=0 must NOT dedup.
+        assert!(shaper.enqueue_unicast(
+            0x2222,
+            0,
+            0,
+            ZDO_SIMPLE_DESC_REQ,
+            PROFILE_ZDO,
+            build_simple_desc_req(1, 0x2222, 1).to_vec(),
+        ));
+        assert!(shaper.enqueue_unicast(
+            0x2222,
+            0,
+            0,
+            ZDO_SIMPLE_DESC_REQ,
+            PROFILE_ZDO,
+            build_simple_desc_req(2, 0x2222, 2).to_vec(),
+        ));
+        assert_eq!(shaper.queued_unicast_count(), 2);
+
+        // Fill 3rd slot with an HA command.
+        assert!(shaper.enqueue_unicast(
+            0x3333,
+            1,
+            1,
+            CLUSTER_ON_OFF,
+            PROFILE_HA,
+            build_zcl_on_off(3, OnOffCmd::On),
+        ));
+        assert_eq!(shaper.queued_unicast_count(), 3);
+
+        // Queue full: new distinct unicast returns false without evicting oldest ZDO entry.
+        assert!(!shaper.enqueue_unicast(
+            0x4444,
+            1,
+            1,
+            CLUSTER_ON_OFF,
+            PROFILE_HA,
+            build_zcl_on_off(4, OnOffCmd::Off),
+        ));
+        assert_eq!(shaper.queued_unicast_count(), 3);
+
+        // Deduping existing HA entry in-place still returns true even when queue is full.
+        assert!(shaper.enqueue_unicast(
+            0x3333,
+            1,
+            1,
+            CLUSTER_ON_OFF,
+            PROFILE_HA,
+            build_zcl_on_off(5, OnOffCmd::Off),
+        ));
+        assert_eq!(shaper.queued_unicast_count(), 3);
+
+        // Drain confirms oldest ZDO ep=1 was NOT evicted and both ZDO requests are emitted.
+        let t0 = shaper.tick(0);
+        assert_eq!(t0.len(), 1);
+        match &t0[0] {
+            ScheduledTx::Unicast(u) => {
+                assert_eq!(u.dst_ep, 0);
+                assert_eq!(parse_simple_desc_req(&u.payload).unwrap(), (1, 0x2222, 1));
+            }
+            other => panic!("expected ZDO ep=1 unicast, got {other:?}"),
+        }
+        let t1 = shaper.tick(20_000);
+        assert_eq!(t1.len(), 1);
+        match &t1[0] {
+            ScheduledTx::Unicast(u) => {
+                assert_eq!(u.dst_ep, 0);
+                assert_eq!(parse_simple_desc_req(&u.payload).unwrap(), (2, 0x2222, 2));
+            }
+            other => panic!("expected ZDO ep=2 unicast, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn r2_track4_broadcast_coalesces_link_status_and_mtorr_not_targeted_rreq() {
+        let cfg = StormShaperConfig {
+            max_broadcast_queue: 3,
+            ..StormShaperConfig::default()
+        };
+        let mut shaper = StormShaper::new(cfg);
+
+        // Position 0: Link Status v1
+        assert!(shaper.enqueue_broadcast(BroadcastTx {
+            dst_addr: 0xFFFC,
+            is_nwk_command: true,
+            radius: 1,
+            payload: build_link_status_cmd(&[], true, true),
+        }));
+        // Position 1: MTORR id=1
+        assert!(shaper.enqueue_broadcast(BroadcastTx {
+            dst_addr: 0xFFFC,
+            is_nwk_command: true,
+            radius: 30,
+            payload: build_mtorr_cmd(1, true),
+        }));
+        // Position 2: Targeted unicast Route Request (many_to_one == 0)
+        let rreq1 = build_route_request_cmd(&RouteRequestCmd {
+            options: 0x00,
+            route_req_id: 10,
+            dst_addr: 0x1234,
+            path_cost: 0,
+            dst_ieee: None,
+        });
+        assert!(shaper.enqueue_broadcast(BroadcastTx {
+            dst_addr: 0xFFFC,
+            is_nwk_command: true,
+            radius: 30,
+            payload: rreq1.clone(),
+        }));
+        assert_eq!(shaper.queued_broadcast_count(), 3);
+
+        // At capacity: duplicate Link Status and MTORR replace in-place & return true!
+        let ls2 = build_link_status_cmd(
+            &[LinkStatusEntry {
+                neighbor_addr: 0x1001,
+                incoming_cost: 1,
+                outgoing_cost: 1,
+            }],
+            true,
+            true,
+        );
+        assert!(shaper.enqueue_broadcast(BroadcastTx {
+            dst_addr: 0xFFFC,
+            is_nwk_command: true,
+            radius: 1,
+            payload: ls2.clone(),
+        }));
+        let mtorr2 = build_mtorr_cmd(2, true);
+        assert!(shaper.enqueue_broadcast(BroadcastTx {
+            dst_addr: 0xFFFC,
+            is_nwk_command: true,
+            radius: 30,
+            payload: mtorr2.clone(),
+        }));
+        assert_eq!(shaper.queued_broadcast_count(), 3);
+
+        // Targeted Route Request (many_to_one == 0) must NOT coalesce -> rejected at capacity.
+        let rreq2 = build_route_request_cmd(&RouteRequestCmd {
+            options: 0x00,
+            route_req_id: 11,
+            dst_addr: 0x5678,
+            path_cost: 0,
+            dst_ieee: None,
+        });
+        assert!(!shaper.enqueue_broadcast(BroadcastTx {
+            dst_addr: 0xFFFC,
+            is_nwk_command: true,
+            radius: 30,
+            payload: rreq2,
+        }));
+
+        // Verify queue order preserved: [ls2, mtorr2, rreq1].
+        let b0 = shaper.tick(0);
+        assert_eq!(b0.len(), 1);
+        assert!(matches!(&b0[0], ScheduledTx::Broadcast(b) if b.payload == ls2));
+        let b1 = shaper.tick(500_000);
+        assert_eq!(b1.len(), 1);
+        assert!(matches!(&b1[0], ScheduledTx::Broadcast(b) if b.payload == mtorr2));
+        let b2 = shaper.tick(2_000_000);
+        assert_eq!(b2.len(), 1);
+        assert!(matches!(&b2[0], ScheduledTx::Broadcast(b) if b.payload == rreq1));
+    }
+
+    #[test]
+    fn r2_track4_full_group_level_and_color_coalescing() {
+        let cfg = ZigbeeHostConfig::new(0x1A62, COORD_IEEE, TEST_NWK_KEY, 15);
+        let mut host = ZigbeeHost::new(cfg);
+        host.register_group(0x2001, [0x3001, 0x3002, 0x3003]);
+
+        // Seed cached state as ON so MoveToLevelWithOnOff(level=0) must invalidate it.
+        host.update_light_state_at(0x3001, true, 0);
+        host.update_light_state_at(0x3002, true, 0);
+        host.update_light_state_at(0x3003, true, 0);
+
+        let level_zero = CoalescedZclCmd {
+            cluster_id: CLUSTER_LEVEL_CONTROL,
+            cmd_id: ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF,
+            payload: [0, 10, 0, 0, 0, 0, 0, 0],
+            payload_len: 3,
+        };
+
+        // 1. Partial group (2 of 3) must NOT coalesce into a groupcast.
+        assert!(host.command_light_zcl(0x3001, 1, level_zero, 1_000));
+        assert!(host.command_light_zcl(0x3002, 1, level_zero, 2_000));
+        // Cached ON state was invalidated for 0x3001/0x3002, untouched for 0x3003.
+        let frames_partial = host.tick(120_000);
+        assert_eq!(host.shaper_stats().coalesced_groupcasts, 0);
+        assert_eq!(frames_partial.len(), 1); // 1st paced unicast
+        let frames_partial2 = host.tick(140_000);
+        assert_eq!(frames_partial2.len(), 1); // 2nd paced unicast
+
+        // 2. Full group (3 of 3) with exact same Color command coalesces into 1 APS Groupcast.
+        let color_ct = CoalescedZclCmd {
+            cluster_id: CLUSTER_COLOR_CONTROL,
+            cmd_id: ZCL_CMD_COLOR_MOVE_TO_COLOR_TEMPERATURE,
+            payload: [0xFA, 0x00, 0x05, 0x00, 0, 0, 0, 0],
+            payload_len: 4,
+        };
+        assert!(host.command_light_zcl(0x3001, 1, color_ct, 200_000));
+        assert!(host.command_light_zcl(0x3002, 1, color_ct, 205_000));
+        assert!(host.command_light_zcl(0x3003, 1, color_ct, 210_000));
+        let gc_frames = host.tick(310_000);
+        assert_eq!(host.shaper_stats().coalesced_groupcasts, 1);
+        assert_eq!(gc_frames.len(), 1);
+
+        let sp = decode_spinel_frame(&gc_frames[0]).unwrap();
+        let mac = parse_frame(sp.payload).unwrap();
+        let nwk = decrypt_nwk_frame(mac.payload, &TEST_NWK_KEY, None).unwrap();
+        let (aps, aps_len) = ApsHeader::parse(&nwk.payload).unwrap();
+        assert_eq!(aps.delivery_mode, ApsDeliveryMode::Group);
+        assert_eq!(aps.group_id, Some(0x2001));
+        assert_eq!(aps.cluster_id, Some(CLUSTER_COLOR_CONTROL));
+        let (zcl_hdr, zcl_len) = ZclHeader::parse(&nwk.payload[aps_len..]).unwrap();
+        assert!(zcl_hdr.disable_default_response);
+        assert_eq!(zcl_hdr.cmd_id, ZCL_CMD_COLOR_MOVE_TO_COLOR_TEMPERATURE);
+        assert_eq!(&nwk.payload[aps_len + zcl_len..], &[0xFA, 0x00, 0x05, 0x00]);
+    }
+
+    #[test]
+    fn r2_track4_devices_record_fc_zero_established_next_hop_raw_rx_and_helpers() {
+        let mut cfg = ZigbeeHostConfig::new(0x1A62, COORD_IEEE, TEST_NWK_KEY, 15);
+        cfg.compact_unicast_nonce = true;
+        let mut host = ZigbeeHost::new(cfg);
+
+        assert!(!host.take_addr_table_dirty());
+        assert!(!host.is_established_next_hop(0x4001));
+
+        // 1. First NWK frame with fc == 0 must be accepted; repeated fc == 0 must be rejected.
+        let zcl_rep = build_zcl_report_attributes(
+            1,
+            &[AttributeReport {
+                attr_id: ZCL_ATTR_ON_OFF,
+                value: ZclValue::Bool(true),
+            }],
+        );
+        let mut aps_rep = ApsHeader::unicast_ha(1, 1, CLUSTER_ON_OFF, 10, false).encode();
+        aps_rep.extend_from_slice(&zcl_rep);
+        let rx0 = wrap_device_spinel_data(
+            0x1A62,
+            0x4001,
+            DEVICE_IEEE,
+            &TEST_NWK_KEY,
+            0,
+            NwkFrameType::Data,
+            &aps_rep,
+        );
+        let psdu0 = decode_spinel_frame(&rx0).unwrap().payload;
+        let (ev0, meta0) = host.handle_mac_psdu_rx_raw(psdu0, Some(220), 1_000).unwrap();
+        // Raw RX returns ZclFrame (no Vec<AttributeReport>) and empty meta.raw_zcl (no double alloc),
+        // while updating StormShaper On/Off state via zero-alloc scanner!
+        assert!(matches!(
+            ev0,
+            HostEvent::ZclFrame {
+                src_addr: 0x4001,
+                src_ep: 1,
+                cluster_id: CLUSTER_ON_OFF,
+                ref payload
+            } if payload == &zcl_rep
+        ));
+        let meta0 = meta0.expect("raw RX captures RxApsMeta");
+        assert!(meta0.raw_zcl.is_empty());
+        assert_eq!(host.ieee_to_short(DEVICE_IEEE), Some(0x4001));
+        assert!(host.take_addr_table_dirty());
+        assert!(!host.take_addr_table_dirty());
+        assert!(host.is_established_next_hop(0x4001));
+        // State was updated to true -> commanding ON is deduplicated!
+        assert!(!host.command_light_on_off(0x4001, true, 2_000));
+
+        // Repeated NWK fc == 0 rejected as ReplayDetected!
+        assert_eq!(
+            host.handle_mac_psdu_rx_raw(psdu0, Some(220), 3_000),
+            Err(HostError::Nwk(NwkError::ReplayDetected))
+        );
+
+        // 2. Snapshot roundtrip from consolidated devices map preserves binding & counters.
+        let snap = host.export_snapshot();
+        assert_eq!(snap.devices.len(), 1);
+        assert_eq!(snap.devices[0].ieee_addr, DEVICE_IEEE);
+        assert_eq!(snap.devices[0].short_addr, 0x4001);
+
+        // 3. NCP-facing broadcast/permit-join helpers work cleanly.
+        assert!(host.enqueue_permit_join_broadcast(60, 4_000));
+        assert!(host.is_permit_join_open(4_000));
+        assert!(host.enqueue_aps_broadcast(0xFFFD, 30, vec![0x00, 0x01]));
+        let tx = host.tick(4_000);
+        assert_eq!(tx.len(), 1);
     }
 }

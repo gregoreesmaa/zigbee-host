@@ -51,13 +51,44 @@ pub trait KeyedAes128Cipher: Aes128BlockCipher {
     fn from_key(key: &[u8; 16]) -> Self;
 }
 
+/// Lightweight AES-128 encryption cipher wrapper without storing a copy of the raw key.
+///
+/// Retains RustCrypto's [`Aes128Enc`] automatic round-key zeroization on drop and is shared
+/// between [`Aes128`] and one-shot `ccm_star_encrypt`/`ccm_star_decrypt` so CCM* backend loops
+/// monomorphize only once.
+#[derive(Clone)]
+struct OneshotAes128Enc(Aes128Enc);
+
+impl OneshotAes128Enc {
+    #[inline]
+    fn new(key: &[u8; 16]) -> Self {
+        Self(Aes128Enc::new(GenericArray::from_slice(key)))
+    }
+}
+
+impl Aes128BlockCipher for OneshotAes128Enc {
+    #[inline]
+    fn encrypt_block(&self, block: &mut [u8; 16]) {
+        self.0.encrypt_block(GenericArray::from_mut_slice(block));
+    }
+
+    fn encrypt_two_blocks(&self, b0: &mut [u8; 16], b1: &mut [u8; 16]) {
+        let mut blocks = [GenericArray::from(*b0), GenericArray::from(*b1)];
+        self.0.encrypt_blocks(&mut blocks);
+        *b0 = blocks[0].into();
+        *b1 = blocks[1].into();
+        blocks[0].as_mut_slice().zeroize();
+        blocks[1].as_mut_slice().zeroize();
+    }
+}
+
 /// FIPS-197 AES-128 block cipher (encryption direction, sufficient for CCM*).
 ///
 /// Backed by RustCrypto's [`Aes128Enc`] with automatic zeroization of expanded round keys
 /// and raw key material on drop.
 #[derive(Clone)]
 pub struct Aes128 {
-    cipher: Aes128Enc,
+    cipher: OneshotAes128Enc,
     raw_key: Zeroizing<[u8; 16]>,
 }
 
@@ -71,7 +102,7 @@ impl Aes128 {
     /// Expand a 128-bit key into an AES-128 encryption cipher.
     pub fn new(key: &[u8; 16]) -> Self {
         Self {
-            cipher: Aes128Enc::new(GenericArray::from_slice(key)),
+            cipher: OneshotAes128Enc::new(key),
             raw_key: Zeroizing::new(*key),
         }
     }
@@ -90,17 +121,12 @@ impl Aes128 {
     /// Encrypt a single 16-byte block in place.
     #[inline]
     pub fn encrypt_block(&self, block: &mut [u8; 16]) {
-        self.cipher
-            .encrypt_block(GenericArray::from_mut_slice(block));
+        self.cipher.encrypt_block(block);
     }
 
     /// Encrypt two independent 16-byte blocks in one batched backend call.
-    #[inline(always)]
-    fn encrypt_two_blocks(&self, b0: &mut [u8; 16], b1: &mut [u8; 16]) {
-        let mut blocks = [GenericArray::from(*b0), GenericArray::from(*b1)];
-        self.cipher.encrypt_blocks(&mut blocks);
-        *b0 = blocks[0].into();
-        *b1 = blocks[1].into();
+    pub fn encrypt_two_blocks(&self, b0: &mut [u8; 16], b1: &mut [u8; 16]) {
+        self.cipher.encrypt_two_blocks(b0, b1);
     }
 
     /// Encrypt and/or authenticate `payload` in place using this pre-expanded cipher.
@@ -134,7 +160,6 @@ impl Aes128BlockCipher for Aes128 {
         Aes128::encrypt_block(self, block);
     }
 
-    #[inline(always)]
     fn encrypt_two_blocks(&self, b0: &mut [u8; 16], b1: &mut [u8; 16]) {
         Aes128::encrypt_two_blocks(self, b0, b1);
     }
@@ -588,7 +613,7 @@ pub fn ccm_star_encrypt_with_cipher(
     sec_level: SecurityLevel,
     mic_out: &mut [u8],
 ) -> Result<usize, CcmError> {
-    ccm_star_encrypt_with_backend(aes, nonce, aad, payload, sec_level, mic_out)
+    ccm_star_encrypt_with_backend(&aes.cipher, nonce, aad, payload, sec_level, mic_out)
 }
 
 /// Encrypt and/or authenticate `payload` in place using IEEE 802.15.4 AES-128-CCM* (`L = 2`).
@@ -615,8 +640,8 @@ pub fn ccm_star_encrypt(
         return Ok(0);
     }
 
-    let aes = Aes128::new(key);
-    ccm_star_encrypt_with_cipher(&aes, nonce, aad, payload, sec_level, mic_out)
+    let cipher = OneshotAes128Enc::new(key);
+    ccm_star_encrypt_with_backend(&cipher, nonce, aad, payload, sec_level, mic_out)
 }
 
 /// Decrypt and/or verify `payload` in place using any [`Aes128BlockCipher`] backend
@@ -719,7 +744,7 @@ pub fn ccm_star_decrypt_with_cipher(
     mic: &[u8],
     sec_level: SecurityLevel,
 ) -> Result<(), CcmError> {
-    ccm_star_decrypt_with_backend(aes, nonce, aad, payload, mic, sec_level)
+    ccm_star_decrypt_with_backend(&aes.cipher, nonce, aad, payload, mic, sec_level)
 }
 
 /// Decrypt and/or verify `payload` in place using IEEE 802.15.4 AES-128-CCM* (`L = 2`).
@@ -743,8 +768,8 @@ pub fn ccm_star_decrypt(
         return Ok(());
     }
 
-    let aes = Aes128::new(key);
-    ccm_star_decrypt_with_cipher(&aes, nonce, aad, payload, mic, sec_level)
+    let cipher = OneshotAes128Enc::new(key);
+    ccm_star_decrypt_with_backend(&cipher, nonce, aad, payload, mic, sec_level)
 }
 
 #[cfg(test)]
@@ -1809,5 +1834,31 @@ mod tests {
         assert!(hw_fallback.sw_block_calls.get() > 0);
         assert_eq!(fb_payload, sw_payload);
         assert_eq!(fb_mic, sw_mic);
+    }
+
+    #[test]
+    fn aes128_encrypt_two_blocks_matches_single_block() {
+        let key: [u8; 16] = [
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+            0x0e, 0x0f,
+        ];
+        let mut b0: [u8; 16] = [
+            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+            0xee, 0xff,
+        ];
+        let mut b1: [u8; 16] = [
+            0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22,
+            0x11, 0x00,
+        ];
+        let mut expected0 = b0;
+        let mut expected1 = b1;
+
+        let aes = Aes128::new(&key);
+        aes.encrypt_block(&mut expected0);
+        aes.encrypt_block(&mut expected1);
+
+        aes.encrypt_two_blocks(&mut b0, &mut b1);
+        assert_eq!(b0, expected0);
+        assert_eq!(b1, expected1);
     }
 }

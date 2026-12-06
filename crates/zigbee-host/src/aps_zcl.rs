@@ -14,8 +14,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use ieee802154_core::aes_ccm::{
-    ccm_star_decrypt, ccm_star_decrypt_with_cipher, ccm_star_encrypt_with_cipher, Aes128, CcmError,
-    SecurityLevel,
+    ccm_star_decrypt, ccm_star_decrypt_with_cipher, ccm_star_encrypt_with_cipher,
+    encrypt_block_oneshot, Aes128, Aes128BlockCipher, CcmError, SecurityLevel,
 };
 use ieee802154_core::crc::hdlc_fcs;
 use subtle::ConstantTimeEq;
@@ -120,6 +120,20 @@ pub const CLUSTER_GROUPS: u16 = 0x0004;
 pub const CLUSTER_ON_OFF: u16 = 0x0006;
 /// ZCL Cluster ID: Level Control (`0x0008`).
 pub const CLUSTER_LEVEL_CONTROL: u16 = 0x0008;
+/// ZCL Cluster ID: Color Control (`0x0300`).
+pub const CLUSTER_COLOR_CONTROL: u16 = 0x0300;
+
+/// ZCL LevelControl (`0x0008`) Cluster Command: Move to Level (`0x00`).
+pub const ZCL_CMD_LEVEL_MOVE_TO_LEVEL: u8 = 0x00;
+/// ZCL LevelControl (`0x0008`) Cluster Command: Move to Level (with On/Off) (`0x04`).
+pub const ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF: u8 = 0x04;
+
+/// ZCL ColorControl (`0x0300`) Cluster Command: Move to Hue and Saturation (`0x06`).
+pub const ZCL_CMD_COLOR_MOVE_TO_HUE_AND_SATURATION: u8 = 0x06;
+/// ZCL ColorControl (`0x0300`) Cluster Command: Move to Color (`0x07`).
+pub const ZCL_CMD_COLOR_MOVE_TO_COLOR: u8 = 0x07;
+/// ZCL ColorControl (`0x0300`) Cluster Command: Move to Color Temperature (`0x0A`).
+pub const ZCL_CMD_COLOR_MOVE_TO_COLOR_TEMPERATURE: u8 = 0x0A;
 
 /// ZCL Global Command: Read Attributes (`0x00`).
 pub const ZCL_CMD_READ_ATTRIBUTES: u8 = 0x00;
@@ -491,7 +505,7 @@ impl ApsHeader {
         if bytes.len() < 2 {
             return Err(ApsZclError::TooShort);
         }
-        let fc = bytes[0];
+        let (&fc, mut cur) = bytes.split_first().ok_or(ApsZclError::TooShort)?;
         let frame_type = ApsFrameType::from_u8(fc & 0x03)?;
         let delivery_mode = ApsDeliveryMode::from_u8((fc >> 2) & 0x03)?;
         let ack_format = (fc & (1 << 4)) != 0;
@@ -501,7 +515,6 @@ impl ApsHeader {
         if extended_header {
             return Err(ApsZclError::UnsupportedExtendedHeader);
         }
-        let mut pos = 1;
 
         let mut dst_endpoint = None;
         let mut group_id = None;
@@ -512,48 +525,35 @@ impl ApsHeader {
         match frame_type {
             ApsFrameType::Data => {
                 if delivery_mode == ApsDeliveryMode::Group {
-                    if bytes.len() < pos + 7 {
-                        return Err(ApsZclError::TooShort);
-                    }
-                    group_id = Some(u16::from_le_bytes([bytes[pos], bytes[pos + 1]]));
-                    pos += 2;
+                    let (grp, rest) = cur.split_first_chunk::<2>().ok_or(ApsZclError::TooShort)?;
+                    group_id = Some(u16::from_le_bytes(*grp));
+                    cur = rest;
                 } else {
-                    if bytes.len() < pos + 6 {
-                        return Err(ApsZclError::TooShort);
-                    }
-                    dst_endpoint = Some(bytes[pos]);
-                    pos += 1;
+                    let (&ep, rest) = cur.split_first().ok_or(ApsZclError::TooShort)?;
+                    dst_endpoint = Some(ep);
+                    cur = rest;
                 }
-                cluster_id = Some(u16::from_le_bytes([bytes[pos], bytes[pos + 1]]));
-                pos += 2;
-                profile_id = Some(u16::from_le_bytes([bytes[pos], bytes[pos + 1]]));
-                pos += 2;
-                src_endpoint = Some(bytes[pos]);
-                pos += 1;
+                let (fields, rest) = cur.split_first_chunk::<5>().ok_or(ApsZclError::TooShort)?;
+                cluster_id = Some(u16::from_le_bytes([fields[0], fields[1]]));
+                profile_id = Some(u16::from_le_bytes([fields[2], fields[3]]));
+                src_endpoint = Some(fields[4]);
+                cur = rest;
             }
             ApsFrameType::Ack => {
                 if !ack_format {
-                    if bytes.len() < pos + 6 {
-                        return Err(ApsZclError::TooShort);
-                    }
-                    dst_endpoint = Some(bytes[pos]);
-                    pos += 1;
-                    cluster_id = Some(u16::from_le_bytes([bytes[pos], bytes[pos + 1]]));
-                    pos += 2;
-                    profile_id = Some(u16::from_le_bytes([bytes[pos], bytes[pos + 1]]));
-                    pos += 2;
-                    src_endpoint = Some(bytes[pos]);
-                    pos += 1;
+                    let (fields, rest) = cur.split_first_chunk::<6>().ok_or(ApsZclError::TooShort)?;
+                    dst_endpoint = Some(fields[0]);
+                    cluster_id = Some(u16::from_le_bytes([fields[1], fields[2]]));
+                    profile_id = Some(u16::from_le_bytes([fields[3], fields[4]]));
+                    src_endpoint = Some(fields[5]);
+                    cur = rest;
                 }
             }
             ApsFrameType::Command | ApsFrameType::InterPan => {}
         }
 
-        if bytes.len() < pos + 1 {
-            return Err(ApsZclError::TooShort);
-        }
-        let aps_counter = bytes[pos];
-        pos += 1;
+        let (&aps_counter, rest) = cur.split_first().ok_or(ApsZclError::TooShort)?;
+        let consumed = bytes.len() - rest.len();
 
         Ok((
             Self {
@@ -570,7 +570,7 @@ impl ApsHeader {
                 src_endpoint,
                 aps_counter,
             },
-            pos,
+            consumed,
         ))
     }
 }
@@ -738,13 +738,20 @@ impl ApsDupTable {
 }
 
 #[inline]
-fn aes_mmo_compress(hash: &mut [u8; 16], block: &[u8; 16]) {
-    let aes = Aes128::new(hash);
-    let mut encrypted = *block;
-    aes.encrypt_block(&mut encrypted);
-    for i in 0..16 {
-        hash[i] = encrypted[i] ^ block[i];
+fn xor_block_into(dst: &mut [u8; 16], a: &[u8; 16], b: &[u8; 16]) {
+    let (da, _) = dst.as_chunks_mut::<4>();
+    let (aa, _) = a.as_chunks::<4>();
+    let (ba, _) = b.as_chunks::<4>();
+    for i in 0..4 {
+        da[i] = (u32::from_ne_bytes(aa[i]) ^ u32::from_ne_bytes(ba[i])).to_ne_bytes();
     }
+}
+
+#[inline]
+fn aes_mmo_compress(hash: &mut [u8; 16], block: &[u8; 16]) {
+    let mut encrypted = *block;
+    encrypt_block_oneshot(hash, &mut encrypted);
+    xor_block_into(hash, &encrypted, block);
     encrypted.zeroize();
 }
 
@@ -830,20 +837,48 @@ pub fn derive_install_code_link_key(install_code_with_crc: &[u8]) -> Result<[u8;
 
 #[inline]
 fn hmac_aes_mmo_byte(key: &[u8; 16], tag: u8) -> [u8; 16] {
-    let mut inner_input = [0u8; 17];
-    let mut outer_input = [0u8; 32];
+    let mut ipad = [0u8; 16];
+    let mut opad = [0u8; 16];
     for i in 0..16 {
-        inner_input[i] = key[i] ^ 0x36;
-        outer_input[i] = key[i] ^ 0x5C;
+        ipad[i] = key[i] ^ 0x36;
+        opad[i] = key[i] ^ 0x5C;
     }
-    inner_input[16] = tag;
-    let mut inner_hash = aes_mmo_hash(&inner_input);
-    outer_input[16..32].copy_from_slice(&inner_hash);
-    let out = aes_mmo_hash(&outer_input);
-    inner_input.zeroize();
-    outer_input.zeroize();
+
+    // Both inner and outer AES-MMO hashes start from H_0 = [0u8; 16]; batch their
+    // block-0 encryptions with a single zero-key expansion.
+    let mut enc_ipad = ipad;
+    let mut enc_opad = opad;
+    let zero_aes = Aes128::new(&[0u8; 16]);
+    <Aes128 as Aes128BlockCipher>::encrypt_two_blocks(&zero_aes, &mut enc_ipad, &mut enc_opad);
+
+    let mut inner_hash = [0u8; 16];
+    xor_block_into(&mut inner_hash, &enc_ipad, &ipad);
+    let mut outer_hash = [0u8; 16];
+    xor_block_into(&mut outer_hash, &enc_opad, &opad);
+
+    // Inner block 1: [tag, 0x80, 0..0, bit_len_be16 = 17 * 8]
+    let mut pad_block = [0u8; 16];
+    pad_block[0] = tag;
+    pad_block[1] = 0x80;
+    pad_block[14..16].copy_from_slice(&(17u16 * 8).to_be_bytes());
+    aes_mmo_compress(&mut inner_hash, &pad_block);
+
+    // Outer block 1: inner_hash
+    aes_mmo_compress(&mut outer_hash, &inner_hash);
+
+    // Outer block 2: [0x80, 0..0, bit_len_be16 = 32 * 8]
+    pad_block.zeroize();
+    pad_block[0] = 0x80;
+    pad_block[14..16].copy_from_slice(&(32u16 * 8).to_be_bytes());
+    aes_mmo_compress(&mut outer_hash, &pad_block);
+
+    ipad.zeroize();
+    opad.zeroize();
+    enc_ipad.zeroize();
+    enc_opad.zeroize();
     inner_hash.zeroize();
-    out
+    pad_block.zeroize();
+    outer_hash
 }
 
 /// Derive the Zigbee Key-Transport Key from a Trust Center Link Key via
@@ -1883,6 +1918,27 @@ pub struct ActiveEpRsp {
 }
 
 impl ActiveEpRsp {
+    /// Zero-allocation encoder for `Active_EP_rsp` (`0x8005`) into `buf`, returning bytes written.
+    pub fn encode_slice_into(
+        tsn: u8,
+        status: u8,
+        nwk_addr_of_interest: u16,
+        active_endpoints: &[u8],
+        buf: &mut [u8],
+    ) -> Result<usize, ApsZclError> {
+        let count = active_endpoints.len().min(u8::MAX as usize);
+        let total = 5 + count;
+        if buf.len() < total {
+            return Err(ApsZclError::BufferTooSmall);
+        }
+        buf[0] = tsn;
+        buf[1] = status;
+        buf[2..4].copy_from_slice(&nwk_addr_of_interest.to_le_bytes());
+        buf[4] = count as u8;
+        buf[5..total].copy_from_slice(&active_endpoints[..count]);
+        Ok(total)
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let count = self.active_endpoints.len().min(255);
         let mut out = Vec::with_capacity(5 + count);
@@ -1978,6 +2034,24 @@ impl MatchDescReq {
             out_clusters,
         })
     }
+}
+
+/// Zero-allocation header parser for ZDO `Match_Desc_req` (`0x0006`), validating the full
+/// cluster-list framing and returning `(tsn, nwk_addr_of_interest, profile_id)`.
+pub fn parse_match_desc_req_header(bytes: &[u8]) -> Result<(u8, u16, u16), ApsZclError> {
+    let (hdr, cur) = bytes.split_first_chunk::<6>().ok_or(ApsZclError::TooShort)?;
+    let tsn = hdr[0];
+    let nwk_addr_of_interest = u16::from_le_bytes([hdr[1], hdr[2]]);
+    let profile_id = u16::from_le_bytes([hdr[3], hdr[4]]);
+    let in_cnt = usize::from(hdr[5]);
+    let (_, rest) = cur
+        .split_at_checked(in_cnt * 2)
+        .ok_or(ApsZclError::TooShort)?;
+    let (&out_cnt, rest) = rest.split_first().ok_or(ApsZclError::TooShort)?;
+    if rest.len() < usize::from(out_cnt) * 2 {
+        return Err(ApsZclError::TooShort);
+    }
+    Ok((tsn, nwk_addr_of_interest, profile_id))
 }
 
 /// ZDO `Match_Desc_rsp` (`0x8006`) payload.
@@ -2146,6 +2220,25 @@ pub struct AddrRsp {
 }
 
 impl AddrRsp {
+    /// Zero-allocation encoder for a basic (non-extended, 12-byte) `NWK_addr_rsp` (`0x8000`) /
+    /// `IEEE_addr_rsp` (`0x8001`) into `buf`, returning bytes written (`12`).
+    pub fn encode_basic_into(
+        tsn: u8,
+        status: u8,
+        ieee_addr: u64,
+        nwk_addr: u16,
+        buf: &mut [u8],
+    ) -> Result<usize, ApsZclError> {
+        if buf.len() < 12 {
+            return Err(ApsZclError::BufferTooSmall);
+        }
+        buf[0] = tsn;
+        buf[1] = status;
+        buf[2..10].copy_from_slice(&ieee_addr.to_le_bytes());
+        buf[10..12].copy_from_slice(&nwk_addr.to_le_bytes());
+        Ok(12)
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let extra = self
             .extended
@@ -2262,6 +2355,23 @@ pub struct SimpleDescriptor {
 }
 
 impl SimpleDescriptor {
+    /// Pre-encoded wire bytes of [`Self::coordinator_ep1`] (22 bytes, zero heap allocation).
+    pub const COORDINATOR_EP1_BYTES: [u8; 22] = [
+        0x01, // endpoint = 1
+        0x04, 0x01, // profile_id = PROFILE_HA (0x0104)
+        0x50, 0x00, // device_id = 0x0050 (Home Gateway)
+        0x01, // device_version = 0x01
+        0x04, // in_clusters.len() = 4
+        0x00, 0x00, // Basic (0x0000)
+        0x03, 0x00, // Identify (0x0003)
+        0x0A, 0x00, // Time (0x000A)
+        0x19, 0x00, // OTA Upgrade (0x0019)
+        0x03, // out_clusters.len() = 3
+        0x04, 0x00, // Groups (0x0004)
+        0x06, 0x00, // OnOff (0x0006)
+        0x08, 0x00, // LevelControl (0x0008)
+    ];
+
     /// Default coordinator endpoint 1 Simple Descriptor (HA profile `0x0104`, Home Gateway `0x0050`).
     pub fn coordinator_ep1() -> Self {
         Self {
@@ -2342,6 +2452,28 @@ pub struct SimpleDescRsp {
 }
 
 impl SimpleDescRsp {
+    /// Zero-allocation encoder for `Simple_Desc_rsp` (`0x8004`) from pre-encoded descriptor bytes
+    /// (e.g. [`SimpleDescriptor::COORDINATOR_EP1_BYTES`], or `&[]` when `status != ZDO_STATUS_SUCCESS`).
+    pub fn encode_into(
+        tsn: u8,
+        status: u8,
+        nwk_addr_of_interest: u16,
+        descriptor_bytes: &[u8],
+        buf: &mut [u8],
+    ) -> Result<usize, ApsZclError> {
+        let desc_len = descriptor_bytes.len().min(u8::MAX as usize);
+        let total = 5 + desc_len;
+        if buf.len() < total {
+            return Err(ApsZclError::BufferTooSmall);
+        }
+        buf[0] = tsn;
+        buf[1] = status;
+        buf[2..4].copy_from_slice(&nwk_addr_of_interest.to_le_bytes());
+        buf[4] = desc_len as u8;
+        buf[5..total].copy_from_slice(&descriptor_bytes[..desc_len]);
+        Ok(total)
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let desc_bytes = self
             .descriptor
@@ -2454,6 +2586,34 @@ pub struct MgmtLqiRsp {
 }
 
 impl MgmtLqiRsp {
+    /// Zero-allocation encoder for `Mgmt_Lqi_rsp` (`0x8031`) from a slice of entries into `buf`,
+    /// returning bytes written.
+    pub fn encode_entries_into(
+        tsn: u8,
+        status: u8,
+        neighbor_table_entries: u8,
+        start_index: u8,
+        entries: &[MgmtLqiNeighborEntry],
+        buf: &mut [u8],
+    ) -> Result<usize, ApsZclError> {
+        let count = entries.len().min(u8::MAX as usize);
+        let total = 5 + count * 22;
+        if buf.len() < total {
+            return Err(ApsZclError::BufferTooSmall);
+        }
+        buf[0] = tsn;
+        buf[1] = status;
+        buf[2] = neighbor_table_entries;
+        buf[3] = start_index;
+        buf[4] = count as u8;
+        let mut pos = 5;
+        for entry in entries.iter().take(count) {
+            buf[pos..pos + 22].copy_from_slice(&entry.encode());
+            pos += 22;
+        }
+        Ok(pos)
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let count = self.entries.len().min(u8::MAX as usize);
         let mut out = Vec::with_capacity(5 + count * 22);
@@ -2548,6 +2708,34 @@ pub struct MgmtRtgRsp {
 }
 
 impl MgmtRtgRsp {
+    /// Zero-allocation encoder for `Mgmt_Rtg_rsp` (`0x8032`) from a slice of entries into `buf`,
+    /// returning bytes written.
+    pub fn encode_entries_into(
+        tsn: u8,
+        status: u8,
+        routing_table_entries: u8,
+        start_index: u8,
+        entries: &[MgmtRtgEntry],
+        buf: &mut [u8],
+    ) -> Result<usize, ApsZclError> {
+        let count = entries.len().min(u8::MAX as usize);
+        let total = 5 + count * 5;
+        if buf.len() < total {
+            return Err(ApsZclError::BufferTooSmall);
+        }
+        buf[0] = tsn;
+        buf[1] = status;
+        buf[2] = routing_table_entries;
+        buf[3] = start_index;
+        buf[4] = count as u8;
+        let mut pos = 5;
+        for entry in entries.iter().take(count) {
+            buf[pos..pos + 5].copy_from_slice(&entry.encode());
+            pos += 5;
+        }
+        Ok(pos)
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let count = self.entries.len().min(u8::MAX as usize);
         let mut out = Vec::with_capacity(5 + count * 5);
@@ -2697,7 +2885,7 @@ impl ZclHeader {
         if bytes.len() < 3 {
             return Err(ApsZclError::TooShort);
         }
-        let fc = bytes[0];
+        let (&fc, mut cur) = bytes.split_first().ok_or(ApsZclError::TooShort)?;
         let frame_type = match fc & 0x03 {
             0 => ZclFrameType::Global,
             1 => ZclFrameType::ClusterSpecific,
@@ -2710,25 +2898,17 @@ impl ZclHeader {
             ZclDirection::ClientToServer
         };
         let disable_default_response = (fc & (1 << 4)) != 0;
-        let mut pos = 1;
 
         let manufacturer_code = if mfr_specific {
-            if bytes.len() < pos + 4 {
-                return Err(ApsZclError::TooShort);
-            }
-            let code = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
-            pos += 2;
-            Some(code)
+            let (raw, rest) = cur.split_first_chunk::<2>().ok_or(ApsZclError::TooShort)?;
+            cur = rest;
+            Some(u16::from_le_bytes(*raw))
         } else {
             None
         };
 
-        if bytes.len() < pos + 2 {
-            return Err(ApsZclError::TooShort);
-        }
-        let tsn = bytes[pos];
-        let cmd_id = bytes[pos + 1];
-        pos += 2;
+        let (&[tsn, cmd_id], rest) = cur.split_first_chunk::<2>().ok_or(ApsZclError::TooShort)?;
+        let consumed = bytes.len() - rest.len();
 
         Ok((
             Self {
@@ -2739,7 +2919,7 @@ impl ZclHeader {
                 tsn,
                 cmd_id,
             },
-            pos,
+            consumed,
         ))
     }
 }
@@ -3517,4 +3697,87 @@ pub fn parse_zcl_report_attributes(
         reports.push(AttributeReport { attr_id, value });
     }
     Ok((hdr, reports))
+}
+
+#[inline]
+fn skip_zcl_value(data_type: u8, cur: &[u8]) -> Option<&[u8]> {
+    if let Some(width) = zcl_type_width(data_type) {
+        return cur.get(width..);
+    }
+    if matches!(data_type, ZCL_TYPE_OCTET_STRING | ZCL_TYPE_CHAR_STRING) {
+        let (&len_byte, rest) = cur.split_first()?;
+        if len_byte == 0xFF {
+            return Some(rest);
+        }
+        return rest.get(usize::from(len_byte)..);
+    }
+    None
+}
+
+/// Zero-allocation scanner for ZCL `ReportAttributes` (`0x0A`) frames that invokes
+/// `on_bool` for every `OnOff` (`attr_id = 0x0000`, `data_type = ZCL_TYPE_BOOL`) record.
+pub fn scan_zcl_report_on_off(bytes: &[u8], mut on_bool: impl FnMut(bool)) {
+    let Ok((hdr, hdr_len)) = ZclHeader::parse(bytes) else {
+        return;
+    };
+    if hdr.frame_type != ZclFrameType::Global || hdr.cmd_id != ZCL_CMD_REPORT_ATTRIBUTES {
+        return;
+    }
+    let mut cur = &bytes[hdr_len..];
+    while !cur.is_empty() {
+        let Some((&[id_lo, id_hi, data_type], rest)) = cur.split_first_chunk::<3>() else {
+            break;
+        };
+        let attr_id = u16::from_le_bytes([id_lo, id_hi]);
+        if attr_id == ZCL_ATTR_ON_OFF && data_type == ZCL_TYPE_BOOL {
+            let Some((&val, next)) = rest.split_first() else {
+                break;
+            };
+            on_bool(val != 0);
+            cur = next;
+        } else {
+            let Some(next) = skip_zcl_value(data_type, rest) else {
+                break;
+            };
+            cur = next;
+        }
+    }
+}
+
+/// Zero-allocation scanner for ZCL `ReadAttributesResponse` (`0x01`) frames that invokes
+/// `on_bool` for every successful `OnOff` (`attr_id = 0x0000`, `status = 0x00`,
+/// `data_type = ZCL_TYPE_BOOL`) record.
+pub fn scan_zcl_read_attr_rsp_on_off(bytes: &[u8], mut on_bool: impl FnMut(bool)) {
+    let Ok((hdr, hdr_len)) = ZclHeader::parse(bytes) else {
+        return;
+    };
+    if hdr.frame_type != ZclFrameType::Global || hdr.cmd_id != ZCL_CMD_READ_ATTRIBUTES_RESPONSE {
+        return;
+    }
+    let mut cur = &bytes[hdr_len..];
+    while !cur.is_empty() {
+        let Some((&[id_lo, id_hi, status], rest)) = cur.split_first_chunk::<3>() else {
+            break;
+        };
+        if status != ZCL_STATUS_SUCCESS {
+            cur = rest;
+            continue;
+        }
+        let Some((&data_type, after_type)) = rest.split_first() else {
+            break;
+        };
+        let attr_id = u16::from_le_bytes([id_lo, id_hi]);
+        if attr_id == ZCL_ATTR_ON_OFF && data_type == ZCL_TYPE_BOOL {
+            let Some((&val, next)) = after_type.split_first() else {
+                break;
+            };
+            on_bool(val != 0);
+            cur = next;
+        } else {
+            let Some(next) = skip_zcl_value(data_type, after_type) else {
+                break;
+            };
+            cur = next;
+        }
+    }
 }

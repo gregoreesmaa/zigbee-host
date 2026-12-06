@@ -745,7 +745,7 @@ fn cr47_storm_shaper_opposite_polarity_partial_group_overlap() {
         let batch = shaper.tick(now);
         for tx in batch {
             match tx {
-                ScheduledTx::GroupcastOnOff { .. } => {
+                ScheduledTx::GroupcastOnOff { .. } | ScheduledTx::GroupcastZcl { .. } => {
                     groupcast_seen = true;
                 }
                 ScheduledTx::Unicast(u) => {

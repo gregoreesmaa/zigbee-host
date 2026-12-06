@@ -235,11 +235,22 @@ fn ot_stream_raw_tx_metadata_wraps_outbound_stream_raw_frames() {
     for raw in &spinel_out {
         let sp = decode_spinel_frame(raw).unwrap();
         if sp.prop == Some(SpinelProp::StreamRaw) {
+            assert_eq!(
+                sp.header.tid, 0,
+                "OT StreamRaw TX must use fire-and-forget TID=0"
+            );
             let (psdu, meta) = decode_stream_raw_tx(sp.payload).expect("valid OT StreamRaw TX");
-            assert_eq!(meta.channel, 15);
+            assert_eq!(meta.channel, 0, "trimmed TX meta omits channel (defaults to 0)");
+            assert_eq!(meta.max_csma_backoffs, 4);
             assert!(meta.csma_ca_enabled);
             let mac = parse_frame(psdu).expect("valid IEEE 802.15.4 PSDU inside OT StreamRaw TX");
             if mac.prefix.dst_addr == Addr::Short(0x1234) {
+                assert_eq!(meta.max_frame_retries, 3);
+                assert_eq!(
+                    sp.payload.len(),
+                    2 + psdu.len(),
+                    "ack_req=true must omit all 15 trailing StreamRawTxMeta bytes"
+                );
                 found_unicast = true;
             }
         }
@@ -399,6 +410,8 @@ fn nwk_and_aps_frame_counters_never_collide_across_mixed_tx_paths() {
         130_000,
     );
 
+    // Flush StormShaper's broadcast token bucket (2 s refill) so both groupcast and broadcast emit.
+    ncp.tick(2_200_000);
     let frames = ncp.drain_spinel_tx();
     let mut seen_fcs = BTreeSet::new();
     let mut fc_list = Vec::new();
@@ -740,6 +753,10 @@ fn stepped_host_fc_persists_at_512_without_rewriting_snapshot_and_restores_max_p
     assert_eq!(snap_writes_after_form, 1, "fresh form saves initial snapshot");
     assert_eq!(fc_writes_after_form, 1, "fresh form commits initial FC");
 
+    // Disable periodic Link Status so the 510 vs 514 frame step count is exact while
+    // advancing 2.1 s per groupcast to respect StormShaper's broadcast token bucket.
+    ncp.host_mut().unwrap().set_periodic_link_status(false);
+
     // Send 510 groupcast frames (< 512 step): neither snapshot nor FC should rewrite.
     let mut dst = [0u8; 8];
     dst[0..2].copy_from_slice(&0x1001u16.to_le_bytes());
@@ -760,7 +777,7 @@ fn stepped_host_fc_persists_at_512_without_rewriting_snapshot_and_restores_max_p
         ncp.feed_znp_bytes(&req.to_frame().encode(), now_us);
         let _ = ncp.drain_znp_tx();
         let _ = ncp.drain_spinel_tx();
-        now_us += 1_000;
+        now_us += 2_100_000;
     }
     assert_eq!(
         ncp.server().nv().snapshot_writes,
@@ -790,7 +807,7 @@ fn stepped_host_fc_persists_at_512_without_rewriting_snapshot_and_restores_max_p
         ncp.feed_znp_bytes(&req.to_frame().encode(), now_us);
         let _ = ncp.drain_znp_tx();
         let _ = ncp.drain_spinel_tx();
-        now_us += 1_000;
+        now_us += 2_100_000;
     }
     // Even after advancing tick() past 60s, cold snapshot must remain untouched.
     ncp.tick(now_us + 70_000_000);
