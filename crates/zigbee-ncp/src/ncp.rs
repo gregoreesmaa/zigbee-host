@@ -1933,13 +1933,22 @@ fn handle_send_af_data(
         };
     }
 
-    let profile_id = registered_profile_id.unwrap_or(
-        if req.src_endpoint == ENDPOINT_GREEN_POWER || req.dst_endpoint == ENDPOINT_GREEN_POWER {
-            PROFILE_GP
-        } else {
-            PROFILE_HA
-        },
-    );
+    // Green Power (14-0563 §A.1.1): EP 242 / cluster 0x0021 frames MUST be sent
+    // with `profile_id = PROFILE_GP (0xA1E0)` and `src_endpoint = 242` even when
+    // the host (e.g. zigbee-herdsman) submits `AF_DATA_REQUEST` from EP 1
+    // (registered as `PROFILE_HA = 0x0104`). The caller still emits
+    // `AF_DATA_CONFIRM` with `req.src_endpoint` so Z2M matches its pending TX.
+    let is_green_power = req.dst_endpoint == ENDPOINT_GREEN_POWER
+        || req.src_endpoint == ENDPOINT_GREEN_POWER
+        || req.cluster_id == CLUSTER_GREEN_POWER;
+    let (profile_id, effective_src_ep) = if is_green_power {
+        (PROFILE_GP, ENDPOINT_GREEN_POWER)
+    } else {
+        (
+            registered_profile_id.unwrap_or(PROFILE_HA),
+            req.src_endpoint,
+        )
+    };
 
     let dst_short = if req.dst_addr_mode == 0x03 {
         let dst_ieee = u64::from_le_bytes(req.dst_addr);
@@ -1956,7 +1965,7 @@ fn handle_send_af_data(
         0x01 => {
             let aps_counter = host.alloc_aps_counter();
             let mut aps =
-                ApsHeader::groupcast_ha(dst_short, req.src_endpoint, req.cluster_id, aps_counter);
+                ApsHeader::groupcast_ha(dst_short, effective_src_ep, req.cluster_id, aps_counter);
             aps.profile_id = Some(profile_id);
             let mut aps_buf = [0u8; MAX_PSDU_LEN];
             let hdr_len = aps.encode_into(&mut aps_buf);
@@ -1993,7 +2002,7 @@ fn handle_send_af_data(
                 group_id: None,
                 cluster_id: Some(req.cluster_id),
                 profile_id: Some(profile_id),
-                src_endpoint: Some(req.src_endpoint),
+                src_endpoint: Some(effective_src_ep),
                 aps_counter,
             };
             let mut aps_buf = [0u8; MAX_PSDU_LEN];
@@ -2023,7 +2032,7 @@ fn handle_send_af_data(
                     group_id: None,
                     cluster_id: Some(req.cluster_id),
                     profile_id: Some(profile_id),
-                    src_endpoint: Some(req.src_endpoint),
+                    src_endpoint: Some(effective_src_ep),
                     aps_counter,
                 };
                 let mut aps_buf = [0u8; MAX_PSDU_LEN];
@@ -2073,19 +2082,19 @@ fn handle_send_af_data(
                             host.enqueue_unicast(
                                 dst_short,
                                 req.dst_endpoint,
-                                req.src_endpoint,
+                                effective_src_ep,
                                 req.cluster_id,
                                 profile_id,
                                 req.data.to_vec(),
                             )
                         }
                     } else if let Some(cmd) = parse_coalesced_light_zcl(req.cluster_id, req.data) {
-                        host.command_light_zcl(dst_short, req.src_endpoint, cmd, now_us)
+                        host.command_light_zcl(dst_short, effective_src_ep, cmd, now_us)
                     } else {
                         host.enqueue_unicast(
                             dst_short,
                             req.dst_endpoint,
-                            req.src_endpoint,
+                            effective_src_ep,
                             req.cluster_id,
                             profile_id,
                             req.data.to_vec(),
@@ -2095,7 +2104,7 @@ fn handle_send_af_data(
                     host.enqueue_unicast(
                         dst_short,
                         req.dst_endpoint,
-                        req.src_endpoint,
+                        effective_src_ep,
                         req.cluster_id,
                         profile_id,
                         req.data.to_vec(),

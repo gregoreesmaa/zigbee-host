@@ -15,7 +15,7 @@ use zigbee_host::{
     decrypt_nwk_frame, encode_gp_frame_into, encrypt_nwk_frame, ApsDeliveryMode, ApsFrameType,
     ApsHeader, GpAppId, GpDirection, GpFrame, GpFrameType, GpSecurityLevel, HostEvent,
     NwkAuxSecHeader, NwkFrameControl, NwkFrameType, NwkHeader, CLUSTER_GREEN_POWER,
-    CLUSTER_TOUCHLINK, ENDPOINT_GREEN_POWER, NWK_INTERPAN_FCF, PROFILE_GP, PROFILE_ZLL,
+    CLUSTER_TOUCHLINK, ENDPOINT_GREEN_POWER, NWK_INTERPAN_FCF, PROFILE_GP, PROFILE_HA, PROFILE_ZLL,
 };
 use zigbee_ncp::ZigbeeNcp;
 use zigbee_znp::{
@@ -739,6 +739,204 @@ fn ep242_green_power_profile_zcl_read_roundtrip() {
     assert_eq!(znp_inds[0].subsys, MtSubsys::Af);
     assert_eq!(znp_inds[0].cmd1, af_cmd::INCOMING_MSG);
 
+    let inc = AfIncomingMsg::decode(&znp_inds[0].payload).unwrap();
+    assert_eq!(inc.src_addr, ROUTER_SHORT);
+    assert_eq!(inc.src_endpoint, ENDPOINT_GREEN_POWER);
+    assert_eq!(inc.dst_endpoint, ENDPOINT_GREEN_POWER);
+    assert_eq!(inc.cluster_id, CLUSTER_GREEN_POWER);
+    assert_eq!(inc.data, read_rsp_zcl);
+}
+
+#[test]
+fn ep242_from_ha_src_ep1_forces_gp_profile_and_src_ep242() {
+    let mut ncp = form_test_network();
+
+    // Register ONLY EP 1 with PROFILE_HA (0x0104) — EP 242 is intentionally unregistered,
+    // matching how zigbee-herdsman / Z2M sends GP requests from src_endpoint=1 to dst_endpoint=242.
+    let reg_rsps = send_znp(
+        &mut ncp,
+        &AfRegisterReq {
+            endpoint: 1,
+            app_prof_id: PROFILE_HA,
+            app_device_id: 0x0005,
+            app_dev_ver: 0,
+            latency_req: 0,
+            in_clusters: vec![],
+            out_clusters: vec![],
+        }
+        .to_frame(),
+        10_000,
+    );
+    assert_eq!(reg_rsps.len(), 1);
+    assert_eq!(reg_rsps[0].payload, vec![ZnpStatus::Success.as_u8()]);
+
+    // 1. Unicast TX: src_endpoint=1 (HA), dst_endpoint=242 (GP), cluster=0x0021.
+    let read_req_zcl = vec![0x00, 0x21, 0x00, 0x10, 0x00];
+    let tx_rsps = send_znp(
+        &mut ncp,
+        &AfDataRequest {
+            dst_addr: ROUTER_SHORT,
+            dst_endpoint: ENDPOINT_GREEN_POWER,
+            src_endpoint: 1,
+            cluster_id: CLUSTER_GREEN_POWER,
+            trans_id: 0x7A,
+            options: 0x00,
+            radius: 30,
+            data: read_req_zcl.clone(),
+        }
+        .to_frame(),
+        20_000,
+    );
+    // AF_DATA_CONFIRM must preserve the host's req.src_endpoint (1) so Z2M matches its pending TX.
+    let confirm = tx_rsps
+        .iter()
+        .find(|f| f.cmd_type == MtCmdType::Areq && f.cmd1 == af_cmd::DATA_CONFIRM)
+        .expect("AF_DATA_CONFIRM expected");
+    let confirm = AfDataConfirm::decode(&confirm.payload).unwrap();
+    assert_eq!(confirm.status, ZnpStatus::Success.as_u8());
+    assert_eq!(confirm.endpoint, 1);
+    assert_eq!(confirm.trans_id, 0x7A);
+
+    // OTA APS frame MUST force profile_id=PROFILE_GP (0xA1E0) and src_endpoint=242.
+    let spinel_tx = ncp.drain_spinel_tx();
+    assert_eq!(spinel_tx.len(), 1);
+    let sp = decode_spinel_frame(&spinel_tx[0]).unwrap();
+    let mac = parse_frame(sp.payload).unwrap();
+    let decrypted = decrypt_nwk_frame(mac.payload, &TEST_NWK_KEY, Some(COORD_IEEE)).unwrap();
+    let (aps, aps_len) = ApsHeader::parse(&decrypted.payload).unwrap();
+    assert_eq!(aps.frame_type, ApsFrameType::Data);
+    assert_eq!(aps.delivery_mode, ApsDeliveryMode::Unicast);
+    assert_eq!(aps.profile_id, Some(PROFILE_GP));
+    assert_eq!(aps.src_endpoint, Some(ENDPOINT_GREEN_POWER));
+    assert_eq!(aps.dst_endpoint, Some(ENDPOINT_GREEN_POWER));
+    assert_eq!(aps.cluster_id, Some(CLUSTER_GREEN_POWER));
+    assert_eq!(&decrypted.payload[aps_len..], read_req_zcl.as_slice());
+
+    // 2. Broadcast TX (e.g. GP Proxy Commissioning Mode to 0xFFFD from src_endpoint=1).
+    // Advance past the broadcast token-bucket refill window and drain any periodic maintenance TX.
+    ncp.tick(1_500_000);
+    let _ = ncp.drain_spinel_tx();
+    let bcast_zcl = vec![0x11, 0x22, 0x0B, 0x01];
+    let bcast_rsps = send_znp(
+        &mut ncp,
+        &AfDataRequest {
+            dst_addr: 0xFFFD,
+            dst_endpoint: ENDPOINT_GREEN_POWER,
+            src_endpoint: 1,
+            cluster_id: CLUSTER_GREEN_POWER,
+            trans_id: 0x7B,
+            options: 0x00,
+            radius: 30,
+            data: bcast_zcl.clone(),
+        }
+        .to_frame(),
+        3_000_000,
+    );
+    let bcast_confirm = bcast_rsps
+        .iter()
+        .find(|f| f.cmd_type == MtCmdType::Areq && f.cmd1 == af_cmd::DATA_CONFIRM)
+        .expect("broadcast AF_DATA_CONFIRM expected");
+    let bcast_confirm = AfDataConfirm::decode(&bcast_confirm.payload).unwrap();
+    assert_eq!(bcast_confirm.status, ZnpStatus::Success.as_u8());
+    assert_eq!(bcast_confirm.endpoint, 1);
+    assert_eq!(bcast_confirm.trans_id, 0x7B);
+
+    let bcast_spinel = ncp.drain_spinel_tx();
+    let (aps_b, aps_b_payload) = bcast_spinel
+        .iter()
+        .filter_map(|raw| {
+            let sp_b = decode_spinel_frame(raw).ok()?;
+            if sp_b.prop != Some(SpinelProp::StreamRaw) {
+                return None;
+            }
+            let mac_b = parse_frame(sp_b.payload).ok()?;
+            let dec_b = decrypt_nwk_frame(mac_b.payload, &TEST_NWK_KEY, Some(COORD_IEEE)).ok()?;
+            let (aps_b, aps_b_len) = ApsHeader::parse(&dec_b.payload).ok()?;
+            (aps_b.delivery_mode == ApsDeliveryMode::Broadcast)
+                .then(|| (aps_b, dec_b.payload[aps_b_len..].to_vec()))
+        })
+        .next()
+        .expect("expected OTA broadcast APS frame");
+    assert_eq!(aps_b.profile_id, Some(PROFILE_GP));
+    assert_eq!(aps_b.src_endpoint, Some(ENDPOINT_GREEN_POWER));
+    assert_eq!(aps_b.dst_endpoint, Some(ENDPOINT_GREEN_POWER));
+    assert_eq!(aps_b.cluster_id, Some(CLUSTER_GREEN_POWER));
+    assert_eq!(aps_b_payload, bcast_zcl);
+
+    // 3. RX: Router replies to EP 242 with PROFILE_GP even though EP 242 was never AF_REGISTER'd.
+    let read_rsp_zcl = vec![0x18, 0x21, 0x01, 0x10, 0x00, 0x00, 0x20, 0x05];
+    let rsp_aps = ApsHeader {
+        frame_type: ApsFrameType::Data,
+        delivery_mode: ApsDeliveryMode::Unicast,
+        ack_format: false,
+        security: false,
+        ack_request: false,
+        extended_header: false,
+        dst_endpoint: Some(ENDPOINT_GREEN_POWER),
+        group_id: None,
+        cluster_id: Some(CLUSTER_GREEN_POWER),
+        profile_id: Some(PROFILE_GP),
+        src_endpoint: Some(ENDPOINT_GREEN_POWER),
+        aps_counter: 0x33,
+    };
+    let mut aps_frame = rsp_aps.encode();
+    aps_frame.extend_from_slice(&read_rsp_zcl);
+
+    let nwk_hdr = NwkHeader {
+        frame_ctrl: NwkFrameControl {
+            frame_type: NwkFrameType::Data,
+            protocol_version: 2,
+            discover_route: zigbee_host::NwkDiscoverRoute::Suppress,
+            multicast: false,
+            security: true,
+            source_route: false,
+            dst_ieee: false,
+            src_ieee: false,
+            end_device_initiator: false,
+        },
+        dst_addr: 0x0000,
+        src_addr: ROUTER_SHORT,
+        radius: 30,
+        seq_num: 2,
+        dst_ieee: None,
+        src_ieee: None,
+        multicast_ctrl: None,
+        source_route: None,
+    };
+    let aux_sec = NwkAuxSecHeader::network_key(101, ROUTER_IEEE, 0);
+    let encrypted_nwk = encrypt_nwk_frame(&nwk_hdr, &aux_sec, &aps_frame, &TEST_NWK_KEY).unwrap();
+
+    let rx_builder = FrameBuilder {
+        fcf: FrameControl {
+            frame_type: FrameType::Data,
+            security_enabled: false,
+            frame_pending: false,
+            ack_request: false,
+            pan_id_compression: true,
+            seq_num_suppression: false,
+            ie_present: false,
+            dst_addr_mode: AddrMode::Short,
+            frame_version: FrameVersion::Ieee2003,
+            src_addr_mode: AddrMode::Short,
+        },
+        seq_num: Some(3),
+        dst_pan_id: Some(TEST_PAN_ID),
+        dst_addr: Addr::Short(0x0000),
+        src_pan_id: None,
+        src_addr: Addr::Short(ROUTER_SHORT),
+        aux_security: None,
+        header_ies: &[],
+        payload: &encrypted_nwk,
+    };
+    let mut rx_psdu = [0u8; MAX_PSDU_LEN];
+    let rx_len = build_frame(&rx_builder, &mut rx_psdu).unwrap();
+
+    let _ = ncp
+        .feed_spinel_frame(&wrap_spinel_rx_psdu(&rx_psdu[..rx_len]), 3_100_000)
+        .unwrap();
+    let znp_inds = decode_znp_frames(&ncp.drain_znp_tx());
+    assert_eq!(znp_inds.len(), 1);
+    assert_eq!(znp_inds[0].cmd1, af_cmd::INCOMING_MSG);
     let inc = AfIncomingMsg::decode(&znp_inds[0].payload).unwrap();
     assert_eq!(inc.src_addr, ROUTER_SHORT);
     assert_eq!(inc.src_endpoint, ENDPOINT_GREEN_POWER);
