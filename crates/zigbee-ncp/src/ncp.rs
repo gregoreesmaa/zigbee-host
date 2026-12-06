@@ -22,6 +22,7 @@ use zigbee_host::{
     CLUSTER_GROUPS, CLUSTER_ON_OFF, LINK_STATUS_JITTER_US, MAC_ASSOC_STATUS_SUCCESS,
     NWK_CMD_ROUTE_RECORD, PROFILE_HA, SNAPSHOT_FC_SAFETY_JUMP,
 };
+use zigbee_znp::nv::{EX_NWK_SEC_MATERIAL_TABLE, NV_SYS_ID_ZSTACK};
 use zigbee_znp::{
     bdb_mode, AfIncomingMsg, AfSendRequest, AppCnfBdbCommissioningNotification, MtFrame,
     MtFrameDecoder, MtSubsys, NvStore, ZdoEndDeviceAnnceInd, ZdoLeaveInd, ZdoMsgCbIncoming,
@@ -461,6 +462,23 @@ impl<N: NvStore> ZigbeeNcp<N> {
                     }
                 };
 
+                // Also inspect Z-Stack EX_NWK_SEC_MATERIAL_TABLE (sys_id=1, item=7, sub=0)
+                // bytes [0..4] (u32 LE frame_counter) written by Zigbee2MQTT / zigpy-znp
+                // during coordinator backup restoration onto a fresh NCP.
+                let sec_mat_fc = {
+                    let mut sec_buf = [0u8; 12];
+                    if self
+                        .server
+                        .nv()
+                        .get_into(NV_SYS_ID_ZSTACK, EX_NWK_SEC_MATERIAL_TABLE, 0, &mut sec_buf)
+                        .is_some_and(|n| n >= 4)
+                    {
+                        u32::from_le_bytes([sec_buf[0], sec_buf[1], sec_buf[2], sec_buf[3]])
+                    } else {
+                        0
+                    }
+                };
+
                 let key = network_key.unwrap_or_else(|| {
                     if let Some(ref snap) = persisted_snap {
                         if snap.ext_addr == coord_ieee && snap.pan_id == pan_id {
@@ -473,8 +491,9 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 let mut cfg = ZigbeeHostConfig::new(pan_id, coord_ieee, key, channel);
                 cfg.extended_pan_id = ext_pan_u64;
                 cfg.tclk_rng_seed = self.tclk_seed;
-                cfg.initial_nwk_frame_counter = self.init_nwk_fc.max(1);
-                cfg.initial_aps_frame_counter = self.init_aps_fc.max(1);
+                cfg.initial_nwk_frame_counter =
+                    self.init_nwk_fc.max(sec_mat_fc).max(fc_nwk).max(1);
+                cfg.initial_aps_frame_counter = self.init_aps_fc.max(fc_aps).max(1);
 
                 let mut host = Box::new(ZigbeeHost::new(cfg));
                 host.set_periodic_link_status(true);
@@ -491,8 +510,11 @@ impl<N: NvStore> ZigbeeNcp<N> {
                     {
                         channel_changed = snap.channel != channel;
                         snap.channel = channel;
-                        snap.outgoing_nwk_fc =
-                            snap.outgoing_nwk_fc.max(fc_nwk).max(self.init_nwk_fc);
+                        snap.outgoing_nwk_fc = snap
+                            .outgoing_nwk_fc
+                            .max(fc_nwk)
+                            .max(sec_mat_fc)
+                            .max(self.init_nwk_fc);
                         snap.outgoing_aps_fc =
                             snap.outgoing_aps_fc.max(fc_aps).max(self.init_aps_fc);
                         host.restore_snapshot(&snap);
@@ -1133,6 +1155,26 @@ impl<N: NvStore> ZigbeeNcp<N> {
             self.server
                 .nv_mut()
                 .set(NV_SYS_ID_INTERNAL, NV_ITEM_HOST_FC, NV_SUB_HOST_FC, &buf);
+            // Mirror the live NWK frame counter into EX_NWK_SEC_MATERIAL_TABLE[0..4]
+            // so Z2M / zigpy-znp coordinator_backup.json exports capture a real monotonic FC.
+            let mut sec_buf = [0u8; 12];
+            if self
+                .server
+                .nv()
+                .get_into(NV_SYS_ID_ZSTACK, EX_NWK_SEC_MATERIAL_TABLE, 0, &mut sec_buf)
+                == Some(12)
+            {
+                let prev = u32::from_le_bytes([sec_buf[0], sec_buf[1], sec_buf[2], sec_buf[3]]);
+                if nwk_fc > prev {
+                    sec_buf[0..4].copy_from_slice(&nwk_fc.to_le_bytes());
+                    self.server.nv_mut().set(
+                        NV_SYS_ID_ZSTACK,
+                        EX_NWK_SEC_MATERIAL_TABLE,
+                        0,
+                        &sec_buf,
+                    );
+                }
+            }
             self.persisted_nwk_fc = nwk_fc;
             self.persisted_aps_fc = aps_fc;
         }
