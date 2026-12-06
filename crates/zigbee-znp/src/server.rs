@@ -138,6 +138,12 @@ pub enum ZnpActionRef<'a> {
     },
     /// Update radio transmit power in dBm.
     SetTxPower { dbm: i8 },
+    /// Inter-PAN control (`AF_INTER_PAN_CTL`: Clr/Set/Reg).
+    InterPanCtl {
+        cmd: u8,
+        channel: Option<u8>,
+        endpoint: Option<u8>,
+    },
 }
 
 impl<'a> ZnpActionRef<'a> {
@@ -186,6 +192,15 @@ impl<'a> ZnpActionRef<'a> {
                 code: code.to_vec(),
             },
             Self::SetTxPower { dbm } => ZnpAction::SetTxPower { dbm },
+            Self::InterPanCtl {
+                cmd,
+                channel,
+                endpoint,
+            } => ZnpAction::InterPanCtl {
+                cmd,
+                channel,
+                endpoint,
+            },
         }
     }
 }
@@ -223,6 +238,12 @@ pub enum ZnpAction {
     },
     /// Update radio transmit power in dBm.
     SetTxPower { dbm: i8 },
+    /// Inter-PAN control (`AF_INTER_PAN_CTL`: Clr/Set/Reg).
+    InterPanCtl {
+        cmd: u8,
+        channel: Option<u8>,
+        endpoint: Option<u8>,
+    },
 }
 
 /// Result of handling one incoming [`MtFrame`].
@@ -258,6 +279,8 @@ pub struct ZnpServer<N: NvStore> {
     assoc_devices: Vec<u16>,
     groups: Vec<(u8, u16, Vec<u8>)>,
     deleted_virtual_nv: Vec<u64>,
+    interpan_channel: Option<u8>,
+    interpan_endpoint: Option<u8>,
 }
 
 impl<N: NvStore> ZnpServer<N> {
@@ -331,6 +354,8 @@ impl<N: NvStore> ZnpServer<N> {
             assoc_devices: Vec::new(),
             groups: Vec::new(),
             deleted_virtual_nv: Vec::new(),
+            interpan_channel: None,
+            interpan_endpoint: None,
         }
     }
 
@@ -372,6 +397,18 @@ impl<N: NvStore> ZnpServer<N> {
     #[inline]
     pub const fn channel(&self) -> u8 {
         self.channel
+    }
+
+    /// Active Inter-PAN channel if configured via `AF_INTER_PAN_CTL(Set)`.
+    #[inline]
+    pub const fn interpan_channel(&self) -> Option<u8> {
+        self.interpan_channel
+    }
+
+    /// Registered Inter-PAN endpoint if configured via `AF_INTER_PAN_CTL(Reg)`.
+    #[inline]
+    pub const fn interpan_endpoint(&self) -> Option<u8> {
+        self.interpan_endpoint
     }
 
     /// Current ZDO device state.
@@ -641,6 +678,7 @@ impl<N: NvStore> ZnpServer<N> {
             MtSubsys::Util => self.handle_util_ref(frame, &mut on_response, &lookup_short),
             MtSubsys::AppCnf => self.handle_app_cnf_ref(frame, &mut on_response, &mut on_action),
             MtSubsys::Sapi => self.handle_sapi_ref(frame, &mut on_response),
+            MtSubsys::Gp => self.handle_gp_ref(frame, &mut on_response),
             _ => {
                 if frame.cmd_type == MtCmdType::Sreq {
                     emit_rpc_error(rpc_err::SUBSYSTEM_NOT_SUPPORTED, frame, &mut on_response);
@@ -683,6 +721,8 @@ impl<N: NvStore> ZnpServer<N> {
                 self.device_state = ZdoDeviceState::Hold;
                 self.endpoints.clear();
                 self.zdo_callbacks.clear();
+                self.interpan_channel = None;
+                self.interpan_endpoint = None;
 
                 on_action(ZnpActionRef::SoftReset { reset_type });
                 let ind = SysResetInd {
@@ -1247,6 +1287,81 @@ impl<N: NvStore> ZnpServer<N> {
                     emit_status_srsp(
                         MtSubsys::Af,
                         af_cmd::DATA_REQUEST_SRC_RTG,
+                        ZnpStatus::InvalidParam.as_u8(),
+                        on_response,
+                    );
+                }
+            },
+            af_cmd::INTER_PAN_CTL => match AfInterPanCtlReq::decode(frame.payload) {
+                Ok(req) => match InterPanCtlCmd::from_u8(req.cmd) {
+                    Some(InterPanCtlCmd::Clr) => {
+                        self.interpan_channel = None;
+                        on_action(ZnpActionRef::InterPanCtl {
+                            cmd: InterPanCtlCmd::Clr.as_u8(),
+                            channel: None,
+                            endpoint: None,
+                        });
+                        emit_status_srsp(
+                            MtSubsys::Af,
+                            af_cmd::INTER_PAN_CTL,
+                            ZnpStatus::Success.as_u8(),
+                            on_response,
+                        );
+                    }
+                    Some(InterPanCtlCmd::Set)
+                        if req.data_len >= 1 && (11..=26).contains(&req.data[0]) =>
+                    {
+                        let ch = req.data[0];
+                        self.interpan_channel = Some(ch);
+                        on_action(ZnpActionRef::InterPanCtl {
+                            cmd: InterPanCtlCmd::Set.as_u8(),
+                            channel: Some(ch),
+                            endpoint: None,
+                        });
+                        emit_status_srsp(
+                            MtSubsys::Af,
+                            af_cmd::INTER_PAN_CTL,
+                            ZnpStatus::Success.as_u8(),
+                            on_response,
+                        );
+                    }
+                    Some(InterPanCtlCmd::Reg) if req.data_len >= 1 => {
+                        let ep = req.data[0];
+                        self.interpan_endpoint = Some(ep);
+                        on_action(ZnpActionRef::InterPanCtl {
+                            cmd: InterPanCtlCmd::Reg.as_u8(),
+                            channel: None,
+                            endpoint: Some(ep),
+                        });
+                        emit_status_srsp(
+                            MtSubsys::Af,
+                            af_cmd::INTER_PAN_CTL,
+                            ZnpStatus::Success.as_u8(),
+                            on_response,
+                        );
+                    }
+                    Some(InterPanCtlCmd::Chk) if req.data_len >= 3 => {
+                        let ep = req.data[2];
+                        let status = if self.interpan_endpoint == Some(ep) {
+                            ZnpStatus::Success.as_u8()
+                        } else {
+                            ZnpStatus::Failure.as_u8()
+                        };
+                        emit_status_srsp(MtSubsys::Af, af_cmd::INTER_PAN_CTL, status, on_response);
+                    }
+                    _ => {
+                        emit_status_srsp(
+                            MtSubsys::Af,
+                            af_cmd::INTER_PAN_CTL,
+                            ZnpStatus::InvalidParam.as_u8(),
+                            on_response,
+                        );
+                    }
+                },
+                Err(_) => {
+                    emit_status_srsp(
+                        MtSubsys::Af,
+                        af_cmd::INTER_PAN_CTL,
                         ZnpStatus::InvalidParam.as_u8(),
                         on_response,
                     );
@@ -2074,6 +2189,33 @@ impl<N: NvStore> ZnpServer<N> {
                         MtSubsys::Sapi,
                         sapi_cmd::WRITE_CONFIGURATION,
                         ZnpStatus::InvalidParam.as_u8(),
+                        on_response,
+                    );
+                }
+            }
+            _ => {
+                if frame.cmd_type == MtCmdType::Sreq {
+                    emit_rpc_error(rpc_err::COMMAND_ID_NOT_SUPPORTED, frame, on_response);
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // GP (Green Power) subsystem
+    // -----------------------------------------------------------------------
+
+    fn handle_gp_ref<FR>(&mut self, frame: MtFrameRef<'_>, on_response: &mut FR)
+    where
+        FR: FnMut(MtFrameRef<'_>),
+    {
+        match frame.cmd1 {
+            gp_cmd::DATA_REQ | gp_cmd::SEC_RSP => {
+                if frame.cmd_type == MtCmdType::Sreq {
+                    emit_status_srsp(
+                        MtSubsys::Gp,
+                        frame.cmd1,
+                        ZnpStatus::Success.as_u8(),
                         on_response,
                     );
                 }

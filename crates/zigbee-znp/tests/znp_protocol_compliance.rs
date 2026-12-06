@@ -3,28 +3,30 @@
 
 use zigbee_znp::server::{DEFAULT_CHANNEL, DEFAULT_PAN_ID, DEFAULT_SECURITY_LEVEL};
 use zigbee_znp::{
-    af_cmd, app_cnf_cmd, bdb_mode, compute_fcs, mt_cap, rpc_err, sapi_cmd, sys_cmd, util_cmd,
-    zdo_cmd, AfDataConfirm, AfDataRequest, AfDataRequestExt, AfDataRequestSrcRtg, AfDeleteReq,
-    AfIncomingMsg, AfIncomingMsgExt, AfRegisterReq, AppCnfBdbAddInstallCodeReq,
-    AppCnfBdbCommissioningNotification, AppCnfBdbSetChannelReq,
+    af_cmd, app_cnf_cmd, bdb_mode, compute_fcs, gp_cmd, mt_cap, rpc_err, sapi_cmd, sys_cmd,
+    util_cmd, zdo_cmd, AfDataConfirm, AfDataRequest, AfDataRequestExt, AfDataRequestSrcRtg,
+    AfDeleteReq, AfIncomingMsg, AfIncomingMsgExt, AfInterPanCtlReq, AfRegisterReq,
+    AppCnfBdbAddInstallCodeReq, AppCnfBdbCommissioningNotification, AppCnfBdbSetChannelReq,
     AppCnfBdbSetJoinUsesInstallCodeKeyReq, AppCnfBdbSetTcRequireKeyExchangeReq,
-    AppCnfBdbStartCommissioningReq, FrameError, InMemoryNvStore, MtCmdType, MtFrame,
-    MtFrameDecoder, MtSubsys, NvStore, SapiReadConfigurationReq, SapiReadConfigurationRsp,
-    SapiWriteConfigurationReq, SysGetExtAddrRsp, SysNvCreateReq, SysNvKeyReq, SysNvReadReq,
-    SysNvReadRsp, SysNvUpdateReq, SysNvWriteReq, SysOsalNvDeleteReq, SysOsalNvItemInitReq,
-    SysOsalNvLengthReq, SysOsalNvReadExtReq, SysOsalNvReadReq, SysOsalNvWriteExtReq,
-    SysOsalNvWriteReq, SysPingRsp, SysResetInd, SysResetReq, SysSetExtAddrReq, SysSetTxPowerReq,
-    SysStackTuneReq, SysVersionRsp, UtilAddrMgrExtAddrLookupReq, UtilAssocFindDeviceReq,
-    UtilAssocFindDeviceRsp, UtilGetDeviceInfoRsp, UtilGetNvInfoRsp, UtilLedControlReq,
-    ZdoDeviceState, ZdoEndDeviceAnnceInd, ZdoExtAddGroupReq, ZdoExtFindGroupReq,
-    ZdoExtFindGroupRsp, ZdoExtNwkInfoRsp, ZdoExtRemoveGroupReq, ZdoLeaveInd, ZdoMgmtPermitJoinReq,
+    AppCnfBdbStartCommissioningReq, FrameError, GpDataIndRef, InMemoryNvStore, InterPanCtlCmd,
+    MtCmdType, MtFrame, MtFrameDecoder, MtSubsys, NvStore, SapiReadConfigurationReq,
+    SapiReadConfigurationRsp, SapiWriteConfigurationReq, SysGetExtAddrRsp, SysNvCreateReq,
+    SysNvKeyReq, SysNvReadReq, SysNvReadRsp, SysNvUpdateReq, SysNvWriteReq, SysOsalNvDeleteReq,
+    SysOsalNvItemInitReq, SysOsalNvLengthReq, SysOsalNvReadExtReq, SysOsalNvReadReq,
+    SysOsalNvWriteExtReq, SysOsalNvWriteReq, SysPingRsp, SysResetInd, SysResetReq,
+    SysSetExtAddrReq, SysSetTxPowerReq, SysStackTuneReq, SysVersionRsp,
+    UtilAddrMgrExtAddrLookupReq, UtilAssocFindDeviceReq, UtilAssocFindDeviceRsp,
+    UtilGetDeviceInfoRsp, UtilGetNvInfoRsp, UtilLedControlReq, ZdoDeviceState,
+    ZdoEndDeviceAnnceInd, ZdoExtAddGroupReq, ZdoExtFindGroupReq, ZdoExtFindGroupRsp,
+    ZdoExtNwkInfoRsp, ZdoExtRemoveGroupReq, ZdoLeaveInd, ZdoMgmtPermitJoinReq,
     ZdoMgmtPermitJoinRsp, ZdoMsgCbIncoming, ZdoMsgCbRegisterReq, ZdoPermitJoinInd, ZdoSrcRtgInd,
     ZdoStartupFromAppReq, ZdoStateChangeInd, ZdoTcDevInd, ZnpAction, ZnpOutput, ZnpServer,
     ZnpStatus, EX_ADDRMGR, EX_APS_KEY_DATA_TABLE, EX_LEGACY_ZNP, EX_NWK_SEC_MATERIAL_TABLE,
     EX_TCLK_IC_TABLE, EX_TCLK_TABLE, MAX_FRAME_LEN, MAX_PAYLOAD_LEN, MIN_FRAME_LEN,
     NV_BDBNODEISONANETWORK, NV_CHANLIST, NV_EXTADDR, NV_EXTENDED_PAN_ID, NV_NIB, NV_NWKKEY,
-    NV_NWK_ACTIVE_KEY_INFO, NV_NWK_ALTERN_KEY_INFO, NV_OSAL_SUB_ID, NV_PANID, NV_PRECFGKEY, NV_SECURITY_LEVEL,
-    NV_STARTUP_OPTION, NV_SYS_ID_OSAL, NV_SYS_ID_ZSTACK, NV_ZNP_HAS_CONFIGURED_ZSTACK3, SOF,
+    NV_NWK_ACTIVE_KEY_INFO, NV_NWK_ALTERN_KEY_INFO, NV_OSAL_SUB_ID, NV_PANID, NV_PRECFGKEY,
+    NV_SECURITY_LEVEL, NV_STARTUP_OPTION, NV_SYS_ID_OSAL, NV_SYS_ID_ZSTACK,
+    NV_ZNP_HAS_CONFIGURED_ZSTACK3, SOF,
 };
 
 /// Wire-encode a request frame, decode it byte-by-byte, dispatch on `server`,
@@ -2317,4 +2319,257 @@ fn review2_sys_nv_create_rejects_oversized_and_ext_route_cmds_local_only() {
         assert_eq!(out.responses[0].payload, vec![ZnpStatus::Success.as_u8()]);
         assert!(out.actions.is_empty());
     }
+}
+
+// ===========================================================================
+// Inter-PAN (AF_INTER_PAN_CTL) & Green Power (MtSubsys::Gp) Compliance Tests
+// ===========================================================================
+
+#[test]
+fn af_inter_pan_ctl_set_reg_chk_clr_and_validation() {
+    let mut server = new_server();
+    assert_eq!(server.interpan_channel(), None);
+    assert_eq!(server.interpan_endpoint(), None);
+
+    // Chk before Reg returns Failure
+    let chk_req = AfInterPanCtlReq {
+        cmd: InterPanCtlCmd::Chk.as_u8(),
+        data: [0x62, 0x1A, 13, 0],
+        data_len: 3,
+    };
+    let out = wire_dispatch(&mut server, chk_req.to_frame());
+    assert_eq!(out.responses[0].subsys, MtSubsys::Af);
+    assert_eq!(out.responses[0].cmd1, af_cmd::INTER_PAN_CTL);
+    assert_eq!(out.responses[0].payload, vec![ZnpStatus::Failure.as_u8()]);
+    assert!(out.actions.is_empty());
+
+    // Set invalid channel (10, 27) and truncated Set -> InvalidParam, no state change
+    for bad_payload in [vec![1, 10], vec![1, 27], vec![1]] {
+        let out = wire_dispatch(
+            &mut server,
+            MtFrame::sreq(MtSubsys::Af, af_cmd::INTER_PAN_CTL, bad_payload),
+        );
+        assert_eq!(
+            out.responses[0].payload,
+            vec![ZnpStatus::InvalidParam.as_u8()]
+        );
+        assert!(out.actions.is_empty());
+        assert_eq!(server.interpan_channel(), None);
+    }
+
+    // Set valid channel (11, 20, 26) -> Success + InterPanCtl action
+    for ch in [11u8, 20, 26] {
+        let set_req = AfInterPanCtlReq {
+            cmd: InterPanCtlCmd::Set.as_u8(),
+            data: [ch, 0, 0, 0],
+            data_len: 1,
+        };
+        let out = wire_dispatch(&mut server, set_req.to_frame());
+        assert_eq!(out.responses[0].payload, vec![ZnpStatus::Success.as_u8()]);
+        assert_eq!(
+            out.actions,
+            vec![ZnpAction::InterPanCtl {
+                cmd: InterPanCtlCmd::Set.as_u8(),
+                channel: Some(ch),
+                endpoint: None,
+            }]
+        );
+        assert_eq!(server.interpan_channel(), Some(ch));
+    }
+
+    // Reg endpoint 13 -> Success + InterPanCtl action
+    let reg_req = AfInterPanCtlReq {
+        cmd: InterPanCtlCmd::Reg.as_u8(),
+        data: [13, 0, 0, 0],
+        data_len: 1,
+    };
+    let out = wire_dispatch(&mut server, reg_req.to_frame());
+    assert_eq!(out.responses[0].payload, vec![ZnpStatus::Success.as_u8()]);
+    assert_eq!(
+        out.actions,
+        vec![ZnpAction::InterPanCtl {
+            cmd: InterPanCtlCmd::Reg.as_u8(),
+            channel: None,
+            endpoint: Some(13),
+        }]
+    );
+    assert_eq!(server.interpan_endpoint(), Some(13));
+
+    // Chk matching endpoint -> Success; mismatched endpoint -> Failure; truncated -> InvalidParam
+    let out = wire_dispatch(&mut server, chk_req.to_frame());
+    assert_eq!(out.responses[0].payload, vec![ZnpStatus::Success.as_u8()]);
+    assert!(out.actions.is_empty());
+
+    let mismatch_chk = AfInterPanCtlReq {
+        cmd: InterPanCtlCmd::Chk.as_u8(),
+        data: [0x62, 0x1A, 12, 0],
+        data_len: 3,
+    };
+    let out = wire_dispatch(&mut server, mismatch_chk.to_frame());
+    assert_eq!(out.responses[0].payload, vec![ZnpStatus::Failure.as_u8()]);
+
+    let out = wire_dispatch(
+        &mut server,
+        MtFrame::sreq(MtSubsys::Af, af_cmd::INTER_PAN_CTL, vec![3, 0x62, 0x1A]),
+    );
+    assert_eq!(
+        out.responses[0].payload,
+        vec![ZnpStatus::InvalidParam.as_u8()]
+    );
+
+    // Clr -> clears interpan_channel, preserves endpoint, emits InterPanCtl(Clr)
+    let clr_req = AfInterPanCtlReq {
+        cmd: InterPanCtlCmd::Clr.as_u8(),
+        data: [0; 4],
+        data_len: 0,
+    };
+    let out = wire_dispatch(&mut server, clr_req.to_frame());
+    assert_eq!(out.responses[0].payload, vec![ZnpStatus::Success.as_u8()]);
+    assert_eq!(
+        out.actions,
+        vec![ZnpAction::InterPanCtl {
+            cmd: InterPanCtlCmd::Clr.as_u8(),
+            channel: None,
+            endpoint: None,
+        }]
+    );
+    assert_eq!(server.interpan_channel(), None);
+    assert_eq!(server.interpan_endpoint(), Some(13));
+
+    // Unknown cmd, empty payload, and oversized data (>4 bytes) -> InvalidParam
+    for bad_payload in [vec![], vec![4], vec![1, 15, 0, 0, 0, 0]] {
+        let out = wire_dispatch(
+            &mut server,
+            MtFrame::sreq(MtSubsys::Af, af_cmd::INTER_PAN_CTL, bad_payload),
+        );
+        assert_eq!(
+            out.responses[0].payload,
+            vec![ZnpStatus::InvalidParam.as_u8()]
+        );
+    }
+
+    // Soft reset clears Inter-PAN channel and endpoint
+    let _ = wire_dispatch(
+        &mut server,
+        AfInterPanCtlReq {
+            cmd: InterPanCtlCmd::Set.as_u8(),
+            data: [15, 0, 0, 0],
+            data_len: 1,
+        }
+        .to_frame(),
+    );
+    assert_eq!(server.interpan_channel(), Some(15));
+    let _ = wire_dispatch(&mut server, SysResetReq { reset_type: 1 }.to_frame());
+    assert_eq!(server.interpan_channel(), None);
+    assert_eq!(server.interpan_endpoint(), None);
+}
+
+#[test]
+fn gp_subsystem_sreq_and_gp_data_ind_wire_encoding() {
+    assert_eq!(MtSubsys::from_u8(0x15), MtSubsys::Gp);
+    assert_eq!(MtSubsys::Gp.as_u8(), 0x15);
+    assert_eq!(
+        MtFrame::sreq(MtSubsys::Gp, gp_cmd::DATA_REQ, vec![]).cmd0(),
+        0x35
+    );
+    assert_eq!(
+        MtFrame::srsp(MtSubsys::Gp, gp_cmd::DATA_REQ, vec![]).cmd0(),
+        0x75
+    );
+    assert_eq!(
+        MtFrame::areq(MtSubsys::Gp, gp_cmd::DATA_IND, vec![]).cmd0(),
+        0x55
+    );
+
+    let mut server = new_server();
+
+    // GP_DATA_REQ (0x01) and GP_SEC_RSP (0x02) return Success SRSP (not RPC_ERROR)
+    for cmd1 in [gp_cmd::DATA_REQ, gp_cmd::SEC_RSP] {
+        let out = wire_dispatch(
+            &mut server,
+            MtFrame::sreq(MtSubsys::Gp, cmd1, vec![0x01, 0x02, 0x03]),
+        );
+        assert_eq!(out.responses.len(), 1);
+        assert_eq!(out.responses[0].cmd_type, MtCmdType::Srsp);
+        assert_eq!(out.responses[0].subsys, MtSubsys::Gp);
+        assert_eq!(out.responses[0].cmd1, cmd1);
+        assert_eq!(out.responses[0].payload, vec![ZnpStatus::Success.as_u8()]);
+        assert!(out.actions.is_empty());
+    }
+
+    // Unknown GP SREQ command returns RPC_ERROR(COMMAND_ID_NOT_SUPPORTED)
+    let out = wire_dispatch(
+        &mut server,
+        MtFrame::sreq(MtSubsys::Gp, 0x99, vec![]),
+    );
+    assert_eq!(out.responses[0].subsys, MtSubsys::RpcError);
+    assert_eq!(
+        out.responses[0].payload,
+        vec![rpc_err::COMMAND_ID_NOT_SUPPORTED, 0x35, 0x99]
+    );
+
+    // GpDataIndRef wire layout & round-trip verification
+    let mpdu = [0x8C, 0x30, 0x78, 0x56, 0x34, 0x12, 0x20];
+    let ind = GpDataIndRef {
+        status: 0x00,
+        rssi: -58,
+        link_quality: 210,
+        seq_num: 0x42,
+        src_addr_mode: 0x02,
+        src_pan_id: 0x1A62,
+        src_addr: [0x34, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        dst_addr_mode: 0x02,
+        dst_pan_id: 0xFFFF,
+        dst_addr: [0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        gp_mpdu: &mpdu,
+    };
+    assert_eq!(ind.payload_len(), 27 + mpdu.len());
+
+    let mut buf = [0u8; MAX_PAYLOAD_LEN];
+    let n = ind.encode_payload_into(&mut buf).unwrap();
+    assert_eq!(n, 27 + mpdu.len());
+    assert_eq!(buf[0], 0x00); // status
+    assert_eq!(buf[1], (-58i8) as u8); // rssi
+    assert_eq!(buf[2], 210); // link_quality
+    assert_eq!(buf[3], 0x42); // seq_num
+    assert_eq!(buf[4], 0x02); // src_addr_mode
+    assert_eq!(&buf[5..7], &0x1A62u16.to_le_bytes()); // src_pan_id
+    assert_eq!(&buf[7..15], &ind.src_addr); // src_addr
+    assert_eq!(buf[15], 0x02); // dst_addr_mode
+    assert_eq!(&buf[16..18], &0xFFFFu16.to_le_bytes()); // dst_pan_id
+    assert_eq!(&buf[18..26], &ind.dst_addr); // dst_addr
+    assert_eq!(buf[26], mpdu.len() as u8); // gp_mpdu_len
+    assert_eq!(&buf[27..n], &mpdu); // gp_mpdu
+
+    let decoded = GpDataIndRef::decode(&buf[..n]).unwrap();
+    assert_eq!(decoded, ind);
+
+    // Frame encode/decode roundtrip
+    let frame = ind.to_frame();
+    assert_eq!(frame.cmd_type, MtCmdType::Areq);
+    assert_eq!(frame.subsys, MtSubsys::Gp);
+    assert_eq!(frame.cmd1, gp_cmd::DATA_IND);
+    assert_eq!(frame.payload, &buf[..n]);
+    let mut dec = MtFrameDecoder::new();
+    let parsed = dec.feed(&frame.try_encode().unwrap());
+    assert_eq!(parsed, vec![frame]);
+
+    // Error paths on encode_payload_into
+    let mut tiny = [0u8; 10];
+    assert_eq!(
+        ind.encode_payload_into(&mut tiny),
+        Err(FrameError::BufferTooSmall {
+            required: n,
+            available: 10,
+        })
+    );
+    let oversized_mpdu = [0xAAu8; MAX_PAYLOAD_LEN];
+    let oversized = GpDataIndRef {
+        gp_mpdu: &oversized_mpdu,
+        ..ind
+    };
+    assert_eq!(
+        oversized.encode_payload_into(&mut buf),
+        Err(FrameError::PayloadTooLong(27 + MAX_PAYLOAD_LEN))
+    );
 }

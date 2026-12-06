@@ -83,6 +83,8 @@ pub enum MtSubsys {
     Util,
     /// Application Configuration / BDB (`0x0F`).
     AppCnf,
+    /// Green Power (`0x15`).
+    Gp,
     /// Any other 5-bit subsystem identifier.
     Unknown(u8),
 }
@@ -107,6 +109,7 @@ impl MtSubsys {
             0x06 => Self::Sapi,
             0x07 => Self::Util,
             0x0F => Self::AppCnf,
+            0x15 => Self::Gp,
             other => Self::Unknown(other),
         }
     }
@@ -124,6 +127,7 @@ impl MtSubsys {
             Self::Sapi => 0x06,
             Self::Util => 0x07,
             Self::AppCnf => 0x0F,
+            Self::Gp => 0x15,
             Self::Unknown(v) => v & 0x1F,
         }
     }

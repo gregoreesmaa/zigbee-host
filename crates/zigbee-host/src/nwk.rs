@@ -17,6 +17,22 @@ use ieee802154_core::frame::MAX_PSDU_LEN;
 /// Zigbee PRO NWK protocol version (`2`).
 pub const NWK_PROTOCOL_VERSION_PRO: u8 = 2;
 
+/// Zigbee PRO Inter-PAN Stub NWK Frame Control (`frame_type = 3`, `protocol_version = 2`,
+/// `discover_route = 0`, `security = 0`, per Zigbee PRO / BDB `13-0402` §10.2.1).
+pub const NWK_INTERPAN_FCF: [u8; 2] = [0x0B, 0x00];
+
+/// Return `true` if `bytes` begins with a Zigbee PRO Inter-PAN Stub NWK Frame Control
+/// (`frame_type = 3`, `protocol_version = 2` -> `(bytes[0] & 0x0F) == 0x0B`).
+pub const fn is_interpan_nwk_fcf(bytes: &[u8]) -> bool {
+    bytes.len() >= 2 && (bytes[0] & 0x0F) == 0x0B
+}
+
+/// Return `true` if `bytes` begins with a Zigbee Green Power Stub NWK Frame Control
+/// (`frame_type = 3`, `protocol_version = 3` -> `(bytes[0] & 0x0F) == 0x0F`).
+pub const fn is_green_power_nwk_fcf(bytes: &[u8]) -> bool {
+    !bytes.is_empty() && (bytes[0] & 0x0F) == 0x0F
+}
+
 /// Zigbee PRO Stack Profile (`2`).
 pub const ZIGBEE_PRO_STACK_PROFILE: u8 = 2;
 

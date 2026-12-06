@@ -113,6 +113,7 @@ pub mod af_cmd {
     pub const DATA_REQUEST_EXT: u8 = 0x02;
     pub const DATA_REQUEST_SRC_RTG: u8 = 0x03;
     pub const DELETE: u8 = 0x04;
+    pub const INTER_PAN_CTL: u8 = 0x10;
     pub const DATA_CONFIRM: u8 = 0x80;
     pub const INCOMING_MSG: u8 = 0x81;
     pub const INCOMING_MSG_EXT: u8 = 0x82;
@@ -177,6 +178,17 @@ pub mod app_cnf_cmd {
     pub const BDB_SET_CHANNEL: u8 = 0x08;
     pub const BDB_SET_TC_REQUIRE_KEY_EXCHANGE: u8 = 0x09;
     pub const BDB_COMMISSIONING_NOTIFICATION: u8 = 0x80;
+}
+
+/// `GP` (`0x15`) Green Power command IDs.
+pub mod gp_cmd {
+    // SREQ
+    pub const DATA_REQ: u8 = 0x01;
+    pub const SEC_RSP: u8 = 0x02;
+    // AREQ
+    pub const DATA_IND: u8 = 0x02;
+    pub const SEC_REQ: u8 = 0x03;
+    pub const DATA_CNF: u8 = 0x05;
 }
 
 /// BDB commissioning mode bitmask (`APP_CNF_BDB_START_COMMISSIONING`).
@@ -999,6 +1011,78 @@ impl AfDeleteReq {
 
     pub fn to_frame(&self) -> MtFrame {
         MtFrame::sreq(MtSubsys::Af, af_cmd::DELETE, vec![self.endpoint])
+    }
+}
+
+/// Sub-commands for `AF_INTER_PAN_CTL` (`SREQ 0x24 0x10`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum InterPanCtlCmd {
+    /// Clear Inter-PAN channel (`data = []`).
+    Clr = 0,
+    /// Set Inter-PAN channel (`data = [channel: u8]`).
+    Set = 1,
+    /// Register Inter-PAN endpoint (`data = [endpoint: u8]`).
+    Reg = 2,
+    /// Check Inter-PAN PAN ID and endpoint (`data = [pan_id_lo, pan_id_hi, endpoint]`).
+    Chk = 3,
+}
+
+impl InterPanCtlCmd {
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    #[inline]
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Clr),
+            1 => Some(Self::Set),
+            2 => Some(Self::Reg),
+            3 => Some(Self::Chk),
+            _ => None,
+        }
+    }
+}
+
+/// `AF_INTER_PAN_CTL` request (`SREQ 0x24 0x10`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AfInterPanCtlReq {
+    pub cmd: u8,
+    pub data: [u8; 4],
+    pub data_len: u8,
+}
+
+impl AfInterPanCtlReq {
+    pub fn decode(payload: &[u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(payload);
+        let cmd = r.read_u8()?;
+        let rest = r.read_rest();
+        if rest.len() > 4 {
+            return Err(CodecError::InvalidLength);
+        }
+        let mut data = [0u8; 4];
+        data[..rest.len()].copy_from_slice(rest);
+        Ok(Self {
+            cmd,
+            data,
+            data_len: rest.len() as u8,
+        })
+    }
+
+    /// Borrow the active parameter bytes (`0..=4`).
+    #[inline]
+    pub fn data_slice(&self) -> &[u8] {
+        &self.data[..usize::from(self.data_len).min(4)]
+    }
+
+    pub fn to_frame(&self) -> MtFrame {
+        let slice = self.data_slice();
+        let mut out = Vec::with_capacity(1 + slice.len());
+        out.push(self.cmd);
+        out.extend_from_slice(slice);
+        MtFrame::sreq(MtSubsys::Af, af_cmd::INTER_PAN_CTL, out)
     }
 }
 
@@ -2660,6 +2744,118 @@ impl SapiWriteConfigurationReq {
         out.push(self.value.len().min(255) as u8);
         out.extend_from_slice(&self.value);
         MtFrame::sreq(MtSubsys::Sapi, sapi_cmd::WRITE_CONFIGURATION, out)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GP (Green Power) commands
+// ---------------------------------------------------------------------------
+
+/// Borrowed encode/decode view of `GP_DATA_IND` (`AREQ 0x55 0x02`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpDataIndRef<'a> {
+    pub status: u8,
+    pub rssi: i8,
+    pub link_quality: u8,
+    pub seq_num: u8,
+    pub src_addr_mode: u8,
+    pub src_pan_id: u16,
+    pub src_addr: [u8; 8],
+    pub dst_addr_mode: u8,
+    pub dst_pan_id: u16,
+    pub dst_addr: [u8; 8],
+    pub gp_mpdu: &'a [u8],
+}
+
+impl<'a> GpDataIndRef<'a> {
+    /// Fixed header length before `gp_mpdu` bytes (27 bytes).
+    pub const HEADER_LEN: usize = 27;
+
+    /// Wire payload length in bytes.
+    #[inline]
+    pub const fn payload_len(&self) -> usize {
+        Self::HEADER_LEN + self.gp_mpdu.len()
+    }
+
+    pub fn decode(payload: &'a [u8]) -> Result<Self, CodecError> {
+        let mut r = Reader::new(payload);
+        let status = r.read_u8()?;
+        let rssi = r.read_i8()?;
+        let link_quality = r.read_u8()?;
+        let seq_num = r.read_u8()?;
+        let src_addr_mode = r.read_u8()?;
+        let src_pan_id = r.read_u16()?;
+        let src_addr = r.read_array::<8>()?;
+        let dst_addr_mode = r.read_u8()?;
+        let dst_pan_id = r.read_u16()?;
+        let dst_addr = r.read_array::<8>()?;
+        let gp_mpdu_len = usize::from(r.read_u8()?);
+        let gp_mpdu = r.read_bytes(gp_mpdu_len)?;
+        Ok(Self {
+            status,
+            rssi,
+            link_quality,
+            seq_num,
+            src_addr_mode,
+            src_pan_id,
+            src_addr,
+            dst_addr_mode,
+            dst_pan_id,
+            dst_addr,
+            gp_mpdu,
+        })
+    }
+
+    /// Encode the `GP_DATA_IND` payload directly into `out`, returning bytes written.
+    pub fn encode_payload_into(&self, out: &mut [u8]) -> Result<usize, FrameError> {
+        let total = self.payload_len();
+        if total > MAX_PAYLOAD_LEN {
+            return Err(FrameError::PayloadTooLong(total));
+        }
+        if out.len() < total {
+            return Err(FrameError::BufferTooSmall {
+                required: total,
+                available: out.len(),
+            });
+        }
+        out[0] = self.status;
+        out[1] = self.rssi as u8;
+        out[2] = self.link_quality;
+        out[3] = self.seq_num;
+        out[4] = self.src_addr_mode;
+        out[5..7].copy_from_slice(&self.src_pan_id.to_le_bytes());
+        out[7..15].copy_from_slice(&self.src_addr);
+        out[15] = self.dst_addr_mode;
+        out[16..18].copy_from_slice(&self.dst_pan_id.to_le_bytes());
+        out[18..26].copy_from_slice(&self.dst_addr);
+        out[26] = self.gp_mpdu.len() as u8;
+        out[27..total].copy_from_slice(self.gp_mpdu);
+        Ok(total)
+    }
+
+    pub fn to_frame(&self) -> MtFrame {
+        let total = self.payload_len();
+        if total <= MAX_PAYLOAD_LEN {
+            let mut out = vec![0u8; total];
+            if let Ok(n) = self.encode_payload_into(&mut out) {
+                out.truncate(n);
+                return MtFrame::areq(MtSubsys::Gp, gp_cmd::DATA_IND, out);
+            }
+        }
+        let mut out = Vec::with_capacity(total);
+        out.push(self.status);
+        out.push(self.rssi as u8);
+        out.push(self.link_quality);
+        out.push(self.seq_num);
+        out.push(self.src_addr_mode);
+        out.extend_from_slice(&self.src_pan_id.to_le_bytes());
+        out.extend_from_slice(&self.src_addr);
+        out.push(self.dst_addr_mode);
+        out.extend_from_slice(&self.dst_pan_id.to_le_bytes());
+        out.extend_from_slice(&self.dst_addr);
+        out.push(self.gp_mpdu.len().min(255) as u8);
+        out.extend_from_slice(self.gp_mpdu);
+        MtFrame::areq(MtSubsys::Gp, gp_cmd::DATA_IND, out)
     }
 }
 

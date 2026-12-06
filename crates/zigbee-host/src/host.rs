@@ -50,11 +50,13 @@ use crate::aps_zcl::{
     ZIGBEE_ALLIANCE_09_KEY, ZIGBEE_ALLIANCE_09_KEY_LOAD_KEY, ZIGBEE_ALLIANCE_09_KEY_TRANSPORT_KEY,
 };
 use crate::fxhash::{insertion_sort_by_key, FxHashMap};
+use crate::green_power::{parse_gp_frame, GpError};
 use crate::nwk::{
     build_end_device_timeout_rsp_cmd, build_link_status_cmd, build_mtorr_cmd,
     build_rejoin_response_cmd, build_route_reply_cmd, decrypt_nwk_frame_into,
     encode_zigbee_beacon_payload, encrypt_nwk_frame_into, encrypt_nwk_frame_with_relays_parts_into,
-    end_device_timeout_secs, find_link_status_entry_for_addr, parse_end_device_timeout_req_cmd,
+    end_device_timeout_secs, find_link_status_entry_for_addr, is_green_power_nwk_fcf,
+    is_interpan_nwk_fcf, parse_end_device_timeout_req_cmd,
     parse_leave_cmd, parse_network_status_cmd, parse_rejoin_request_cmd,
     parse_route_record_cmd_into, parse_route_request_cmd, DeviceType, EndDeviceTimeoutRspCmd,
     LinkStatusEntry, NeighborEntry, NeighborTable, NwkAuxSecHeader, NwkError, NwkFrameControl,
@@ -65,7 +67,7 @@ use crate::nwk::{
     LINK_STATUS_PERIOD_US, MAX_END_DEVICE_CHILDREN, MAX_SOURCE_ROUTE_HOPS, NWK_BROADCAST_ROUTERS,
     NWK_BROADCAST_RX_ON_IDLE, NWK_CMD_END_DEVICE_TIMEOUT_REQ, NWK_CMD_LEAVE, NWK_CMD_LINK_STATUS,
     NWK_CMD_NETWORK_STATUS, NWK_CMD_REJOIN_REQUEST, NWK_CMD_ROUTE_RECORD, NWK_CMD_ROUTE_REQUEST,
-    NWK_STATUS_MANY_TO_ONE_ROUTE_FAILURE, NWK_STATUS_NO_ROUTE_AVAILABLE,
+    NWK_INTERPAN_FCF, NWK_STATUS_MANY_TO_ONE_ROUTE_FAILURE, NWK_STATUS_NO_ROUTE_AVAILABLE,
     NWK_STATUS_SOURCE_ROUTE_FAILURE,
 };
 use crate::persist::{CoordinatorSnapshot, DeviceSnapshotEntry};
@@ -463,6 +465,28 @@ pub enum HostEvent {
         src_ep: u8,
         cluster_id: u16,
         payload: Vec<u8>,
+    },
+    /// Received a Zigbee Inter-PAN / Touchlink (`13-0402` §10) frame.
+    InterPanFrame {
+        src_pan_id: u16,
+        src_ieee: Option<u64>,
+        src_short: Option<u16>,
+        cluster_id: u16,
+        profile_id: u16,
+        group_id: Option<u16>,
+        was_broadcast: bool,
+        payload: Vec<u8>,
+    },
+    /// Received a Zigbee Green Power (`14-0563`) stub-NWK GPDF frame.
+    GreenPowerFrame {
+        seq_num: u8,
+        src_pan_id: u16,
+        src_addr_mode: u8,
+        src_addr: [u8; 8],
+        dst_pan_id: u16,
+        dst_addr_mode: u8,
+        dst_addr: [u8; 8],
+        gp_mpdu: Vec<u8>,
     },
     /// MAC frame type ignored by the Zigbee coordinator (e.g., ACK or Beacon).
     IgnoredMacFrame(FrameType),
@@ -2080,6 +2104,98 @@ impl ZigbeeHost {
                 Ok((HostEvent::IgnoredMacFrame(FrameType::MacCommand), None))
             }
             FrameType::Data => {
+                // Inter-PAN / Touchlink (13-0402 §10) and Zigbee Green Power (14-0563) frames
+                // carry unencrypted stub NWK headers and may arrive on broadcast PAN 0xFFFF or
+                // the coordinator's own PAN. Handle them before normal NWK echo/decrypt paths.
+                if mac.prefix.dst_pan_id == Some(MAC_BROADCAST_ADDR)
+                    || mac.prefix.dst_pan_id == Some(self.config.pan_id)
+                {
+                    if is_interpan_nwk_fcf(mac.payload) {
+                        let (aps, aps_len) = ApsHeader::parse(&mac.payload[2..])?;
+                        if aps.frame_type != ApsFrameType::InterPan {
+                            return Err(HostError::ApsZcl(ApsZclError::InvalidFrameType(
+                                aps.frame_type as u8,
+                            )));
+                        }
+                        let src_pan_id = mac
+                            .prefix
+                            .src_pan_id
+                            .or(mac.prefix.dst_pan_id)
+                            .unwrap_or(MAC_BROADCAST_ADDR);
+                        let (src_ieee, src_short) = match mac.prefix.src_addr {
+                            Addr::Extended(e) => (Some(e), None),
+                            Addr::Short(s) => (None, Some(s)),
+                            Addr::None => (None, None),
+                        };
+                        let was_broadcast =
+                            matches!(mac.prefix.dst_addr, Addr::Short(MAC_BROADCAST_ADDR))
+                                || matches!(
+                                    aps.delivery_mode,
+                                    ApsDeliveryMode::Broadcast | ApsDeliveryMode::Group
+                                );
+                        return Ok((
+                            HostEvent::InterPanFrame {
+                                src_pan_id,
+                                src_ieee,
+                                src_short,
+                                cluster_id: aps.cluster_id.unwrap_or(0),
+                                profile_id: aps.profile_id.unwrap_or(0),
+                                group_id: aps.group_id,
+                                was_broadcast,
+                                payload: mac.payload[2 + aps_len..].to_vec(),
+                            },
+                            None,
+                        ));
+                    }
+                    if is_green_power_nwk_fcf(mac.payload) {
+                        let mac_src_ieee = match mac.prefix.src_addr {
+                            Addr::Extended(e) => Some(e),
+                            _ => None,
+                        };
+                        parse_gp_frame(mac.payload, mac_src_ieee).map_err(|e| match e {
+                            GpError::TooShort => HostError::Nwk(NwkError::TooShort),
+                            GpError::MissingMacSrcIeee => {
+                                HostError::Nwk(NwkError::MissingSourceIeee)
+                            }
+                            _ => HostError::Nwk(NwkError::InvalidFrameType(
+                                mac.payload.first().copied().unwrap_or(0),
+                            )),
+                        })?;
+                        let (src_addr_mode, src_addr) = match mac.prefix.src_addr {
+                            Addr::None => (0x00, [0u8; 8]),
+                            Addr::Short(s) => {
+                                let mut a = [0u8; 8];
+                                a[..2].copy_from_slice(&s.to_le_bytes());
+                                (0x02, a)
+                            }
+                            Addr::Extended(e) => (0x03, e.to_le_bytes()),
+                        };
+                        let (dst_addr_mode, dst_addr) = match mac.prefix.dst_addr {
+                            Addr::None => (0x00, [0u8; 8]),
+                            Addr::Short(s) => {
+                                let mut a = [0u8; 8];
+                                a[..2].copy_from_slice(&s.to_le_bytes());
+                                (0x02, a)
+                            }
+                            Addr::Extended(e) => (0x03, e.to_le_bytes()),
+                        };
+                        let dst_pan_id = mac.prefix.dst_pan_id.unwrap_or(MAC_BROADCAST_ADDR);
+                        let src_pan_id = mac.prefix.src_pan_id.unwrap_or(dst_pan_id);
+                        return Ok((
+                            HostEvent::GreenPowerFrame {
+                                seq_num: mac.prefix.seq_num.unwrap_or(0),
+                                src_pan_id,
+                                src_addr_mode,
+                                src_addr,
+                                dst_pan_id,
+                                dst_addr_mode,
+                                dst_addr,
+                                gp_mpdu: mac.payload.to_vec(),
+                            },
+                            None,
+                        ));
+                    }
+                }
                 // Fast pre-decrypt drop of echoed coordinator NWK broadcasts/frames:
                 // NWK FCF bit 9 = security enabled, bytes 4..6 = nwk_src_addr.
                 if mac.payload.len() >= 8 {
@@ -4165,6 +4281,108 @@ impl ZigbeeHost {
         let mut psdu = [0u8; MAX_PSDU_LEN];
         let len = build_frame(&builder, &mut psdu)?;
         Ok(self.encode_spinel_set(SpinelProp::StreamRaw, &psdu[..len]))
+    }
+
+    /// Encode an IEEE 802.15.4 Inter-PAN / Touchlink (`13-0402` §10.2.1) Data frame directly
+    /// into a Spinel `IID 1` `PropValueSet(StreamRaw)` slice `out`, returning total bytes written.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_interpan_spinel_into(
+        &mut self,
+        dst_pan_id: u16,
+        dst_addr_mode: u8,
+        dst_addr: [u8; 8],
+        cluster_id: u16,
+        profile_id: u16,
+        payload: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, HostError> {
+        if out.len() < 3 {
+            return Err(HostError::Frame(FrameError::BufferTooSmall));
+        }
+
+        let (mac_dst_mode, mac_dst_addr, ack_request, aps_delivery, group_id) = match dst_addr_mode
+        {
+            0x03 => (
+                AddrMode::Extended,
+                Addr::Extended(u64::from_le_bytes(dst_addr)),
+                true,
+                ApsDeliveryMode::Unicast,
+                None,
+            ),
+            0x02 => {
+                let short = u16::from_le_bytes([dst_addr[0], dst_addr[1]]);
+                let is_unicast = short < 0xFFF8;
+                (
+                    AddrMode::Short,
+                    Addr::Short(short),
+                    is_unicast,
+                    if is_unicast {
+                        ApsDeliveryMode::Unicast
+                    } else {
+                        ApsDeliveryMode::Broadcast
+                    },
+                    None,
+                )
+            }
+            0x01 => {
+                let gid = u16::from_le_bytes([dst_addr[0], dst_addr[1]]);
+                (
+                    AddrMode::Short,
+                    Addr::Short(MAC_BROADCAST_ADDR),
+                    false,
+                    ApsDeliveryMode::Group,
+                    Some(gid),
+                )
+            }
+            _ => (
+                AddrMode::Short,
+                Addr::Short(MAC_BROADCAST_ADDR),
+                false,
+                ApsDeliveryMode::Broadcast,
+                None,
+            ),
+        };
+
+        let aps = ApsHeader::interpan(aps_delivery, group_id, cluster_id, profile_id);
+        let aps_len = aps.encoded_len();
+        let mac_payload_len = NWK_INTERPAN_FCF.len() + aps_len + payload.len();
+        if mac_payload_len > MAX_PSDU_LEN {
+            return Err(HostError::Frame(FrameError::BufferTooSmall));
+        }
+        let mut mac_payload = [0u8; MAX_PSDU_LEN];
+        mac_payload[..2].copy_from_slice(&NWK_INTERPAN_FCF);
+        let written_aps = aps.try_encode_into(&mut mac_payload[2..])?;
+        mac_payload[2 + written_aps..2 + written_aps + payload.len()].copy_from_slice(payload);
+
+        let tid = self.alloc_spinel_tid();
+        let mac_seq = self.alloc_mac_seq();
+        let builder = FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::Data,
+                security_enabled: false,
+                frame_pending: false,
+                ack_request,
+                pan_id_compression: false,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: mac_dst_mode,
+                frame_version: FrameVersion::Ieee2003,
+                src_addr_mode: AddrMode::Extended,
+            },
+            seq_num: Some(mac_seq),
+            dst_pan_id: Some(dst_pan_id),
+            dst_addr: mac_dst_addr,
+            src_pan_id: Some(self.config.pan_id),
+            src_addr: Addr::Extended(self.config.ext_addr),
+            aux_security: None,
+            header_ies: &[],
+            payload: &mac_payload[..mac_payload_len],
+        };
+        let psdu_len = build_frame(&builder, &mut out[3..])?;
+        out[0] = SpinelHeader::new(Iid::Zigbee, tid).to_byte();
+        out[1] = SpinelCmd::PropValueSet as u8;
+        out[2] = SpinelProp::StreamRaw.to_u32() as u8;
+        Ok(3 + psdu_len)
     }
 
     /// Encode an IEEE 802.15.4 Data frame directly into a Spinel `IID 1` `PropValueSet(StreamRaw)`

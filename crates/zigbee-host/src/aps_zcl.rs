@@ -30,6 +30,12 @@ pub const ZIGBEE_ALLIANCE_09_KEY: [u8; 16] = *b"ZigBeeAlliance09";
 pub const PROFILE_ZDO: u16 = 0x0000;
 /// Zigbee Home Automation (HA) Profile ID (`0x0104`).
 pub const PROFILE_HA: u16 = 0x0104;
+/// Zigbee Green Power (GP) Profile ID (`0xA1E0`, ZGP `14-0563`).
+pub const PROFILE_GP: u16 = 0xA1E0;
+/// Zigbee Light Link (ZLL) / Touchlink Profile ID (`0xC05E`, BDB `13-0402` §10).
+pub const PROFILE_ZLL: u16 = 0xC05E;
+/// Zigbee Green Power reserved Endpoint (`242` / `0xF2`, ZGP `14-0563`).
+pub const ENDPOINT_GREEN_POWER: u8 = 242;
 
 /// APS Command ID: Transport-Key (`0x05`).
 pub const APS_CMD_TRANSPORT_KEY: u8 = 0x05;
@@ -120,8 +126,12 @@ pub const CLUSTER_GROUPS: u16 = 0x0004;
 pub const CLUSTER_ON_OFF: u16 = 0x0006;
 /// ZCL Cluster ID: Level Control (`0x0008`).
 pub const CLUSTER_LEVEL_CONTROL: u16 = 0x0008;
+/// ZCL Cluster ID: Green Power (`0x0021`, ZGP `14-0563`).
+pub const CLUSTER_GREEN_POWER: u16 = 0x0021;
 /// ZCL Cluster ID: Color Control (`0x0300`).
 pub const CLUSTER_COLOR_CONTROL: u16 = 0x0300;
+/// ZCL Cluster ID: Touchlink Commissioning (`0x1000`, BDB `13-0402` §10).
+pub const CLUSTER_TOUCHLINK: u16 = 0x1000;
 
 /// ZCL LevelControl (`0x0008`) Cluster Command: Move to Level (`0x00`).
 pub const ZCL_CMD_LEVEL_MOVE_TO_LEVEL: u8 = 0x00;
@@ -402,6 +412,35 @@ impl ApsHeader {
         }
     }
 
+    /// Create an Inter-PAN APS header (Zigbee PRO `05-3474-23` §2.2.5.1.1 / BDB `13-0402` §10.2.1).
+    ///
+    /// Wire layout: `[fc(1), (group_id(2 LE) if Group), cluster_id(2 LE), profile_id(2 LE)]`
+    /// with no endpoints and no `aps_counter`.
+    pub const fn interpan(
+        delivery_mode: ApsDeliveryMode,
+        group_id: Option<u16>,
+        cluster_id: u16,
+        profile_id: u16,
+    ) -> Self {
+        Self {
+            frame_type: ApsFrameType::InterPan,
+            delivery_mode,
+            ack_format: false,
+            security: false,
+            ack_request: false,
+            extended_header: false,
+            dst_endpoint: None,
+            group_id: match delivery_mode {
+                ApsDeliveryMode::Group => group_id,
+                _ => None,
+            },
+            cluster_id: Some(cluster_id),
+            profile_id: Some(profile_id),
+            src_endpoint: None,
+            aps_counter: 0,
+        }
+    }
+
     /// Encode the 1-byte APS Frame Control Field.
     pub const fn frame_control_byte(&self) -> u8 {
         (self.frame_type as u8)
@@ -412,7 +451,7 @@ impl ApsHeader {
             | ((self.extended_header as u8) << 7)
     }
 
-    /// Return the exact encoded byte length of this APS header (`2`, `8`, or `9`).
+    /// Return the exact encoded byte length of this APS header (`2`, `5`, `7`, `8`, or `9`).
     pub const fn encoded_len(&self) -> usize {
         match self.frame_type {
             ApsFrameType::Data => {
@@ -429,12 +468,20 @@ impl ApsHeader {
                     8
                 }
             }
-            ApsFrameType::Command | ApsFrameType::InterPan => 2,
+            ApsFrameType::Command => 2,
+            ApsFrameType::InterPan => {
+                if matches!(self.delivery_mode, ApsDeliveryMode::Group) {
+                    7
+                } else {
+                    5
+                }
+            }
         }
     }
 
     /// Fallibly encode the APS header into `buf` (needs 9 bytes for Groupcast, 8 for Unicast/Data-ACK,
-    /// 2 for Command/Command-ACK), returning bytes written or [`ApsZclError::BufferTooSmall`].
+    /// 7 for Inter-PAN Groupcast, 5 for Inter-PAN Unicast/Broadcast, 2 for Command/Command-ACK),
+    /// returning bytes written or [`ApsZclError::BufferTooSmall`].
     pub fn try_encode_into(&self, buf: &mut [u8]) -> Result<usize, ApsZclError> {
         let needed = self.encoded_len();
         if buf.len() < needed {
@@ -459,6 +506,8 @@ impl ApsHeader {
                 pos += 2;
                 buf[pos] = self.src_endpoint.unwrap_or(0);
                 pos += 1;
+                buf[pos] = self.aps_counter;
+                pos += 1;
             }
             ApsFrameType::Ack => {
                 if !self.ack_format {
@@ -472,12 +521,27 @@ impl ApsHeader {
                     buf[pos] = self.src_endpoint.unwrap_or(0);
                     pos += 1;
                 }
+                buf[pos] = self.aps_counter;
+                pos += 1;
             }
-            ApsFrameType::Command | ApsFrameType::InterPan => {}
+            ApsFrameType::Command => {
+                buf[pos] = self.aps_counter;
+                pos += 1;
+            }
+            ApsFrameType::InterPan => {
+                if self.delivery_mode == ApsDeliveryMode::Group {
+                    buf[pos..pos + 2].copy_from_slice(&self.group_id.unwrap_or(0).to_le_bytes());
+                    pos += 2;
+                }
+                buf[pos..pos + 2].copy_from_slice(&self.cluster_id.unwrap_or(0).to_le_bytes());
+                pos += 2;
+                buf[pos..pos + 2]
+                    .copy_from_slice(&self.profile_id.unwrap_or(PROFILE_ZLL).to_le_bytes());
+                pos += 2;
+                // Per Zigbee PRO §2.2.5.1.1 / BDB §10.2.1: Inter-PAN carries NO aps_counter.
+            }
         }
 
-        buf[pos] = self.aps_counter;
-        pos += 1;
         Ok(pos)
     }
 
@@ -521,6 +585,7 @@ impl ApsHeader {
         let mut cluster_id = None;
         let mut profile_id = None;
         let mut src_endpoint = None;
+        let aps_counter;
 
         match frame_type {
             ApsFrameType::Data => {
@@ -538,6 +603,9 @@ impl ApsHeader {
                 profile_id = Some(u16::from_le_bytes([fields[2], fields[3]]));
                 src_endpoint = Some(fields[4]);
                 cur = rest;
+                let (&cnt, rest) = cur.split_first().ok_or(ApsZclError::TooShort)?;
+                aps_counter = cnt;
+                cur = rest;
             }
             ApsFrameType::Ack => {
                 if !ack_format {
@@ -548,12 +616,30 @@ impl ApsHeader {
                     src_endpoint = Some(fields[5]);
                     cur = rest;
                 }
+                let (&cnt, rest) = cur.split_first().ok_or(ApsZclError::TooShort)?;
+                aps_counter = cnt;
+                cur = rest;
             }
-            ApsFrameType::Command | ApsFrameType::InterPan => {}
+            ApsFrameType::Command => {
+                let (&cnt, rest) = cur.split_first().ok_or(ApsZclError::TooShort)?;
+                aps_counter = cnt;
+                cur = rest;
+            }
+            ApsFrameType::InterPan => {
+                if delivery_mode == ApsDeliveryMode::Group {
+                    let (grp, rest) = cur.split_first_chunk::<2>().ok_or(ApsZclError::TooShort)?;
+                    group_id = Some(u16::from_le_bytes(*grp));
+                    cur = rest;
+                }
+                let (fields, rest) = cur.split_first_chunk::<4>().ok_or(ApsZclError::TooShort)?;
+                cluster_id = Some(u16::from_le_bytes([fields[0], fields[1]]));
+                profile_id = Some(u16::from_le_bytes([fields[2], fields[3]]));
+                cur = rest;
+                aps_counter = 0;
+            }
         }
 
-        let (&aps_counter, rest) = cur.split_first().ok_or(ApsZclError::TooShort)?;
-        let consumed = bytes.len() - rest.len();
+        let consumed = bytes.len() - cur.len();
 
         Ok((
             Self {
@@ -3862,5 +3948,82 @@ pub fn scan_zcl_read_attr_rsp_on_off(bytes: &[u8], mut on_bool: impl FnMut(bool)
             };
             cur = next;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nwk::{is_green_power_nwk_fcf, is_interpan_nwk_fcf, NWK_INTERPAN_FCF};
+
+    #[test]
+    fn interpan_aps_unicast_broadcast_groupcast_roundtrip() {
+        // 1. Unicast Inter-PAN (Touchlink Scan Response): fc = 0x03, len = 5, no aps_counter
+        let uni = ApsHeader::interpan(
+            ApsDeliveryMode::Unicast,
+            None,
+            CLUSTER_TOUCHLINK,
+            PROFILE_ZLL,
+        );
+        assert_eq!(uni.encoded_len(), 5);
+        assert_eq!(uni.frame_control_byte(), 0x03);
+        let mut buf = [0u8; 9];
+        let n = uni.try_encode_into(&mut buf).unwrap();
+        assert_eq!(n, 5);
+        assert_eq!(&buf[..n], &[0x03, 0x00, 0x10, 0x5E, 0xC0]);
+        let (parsed, consumed) = ApsHeader::parse(&buf[..n]).unwrap();
+        assert_eq!(consumed, 5);
+        assert_eq!(parsed, uni);
+
+        // 2. Broadcast Inter-PAN (Touchlink Scan Request): fc = 0x0B, len = 5, payload immediately follows
+        let bcast = ApsHeader::interpan(
+            ApsDeliveryMode::Broadcast,
+            None,
+            CLUSTER_TOUCHLINK,
+            PROFILE_ZLL,
+        );
+        assert_eq!(bcast.encoded_len(), 5);
+        assert_eq!(bcast.frame_control_byte(), 0x0B);
+        let mut frame = [0u8; 8];
+        let n = bcast.try_encode_into(&mut frame).unwrap();
+        frame[n..n + 3].copy_from_slice(&[0x11, 0x01, 0x00]); // trailing ZCL bytes
+        let (parsed, consumed) = ApsHeader::parse(&frame).unwrap();
+        assert_eq!(consumed, 5);
+        assert_eq!(parsed, bcast);
+        assert_eq!(&frame[consumed..], &[0x11, 0x01, 0x00]);
+
+        // 3. Groupcast Inter-PAN: fc = 0x0F, len = 7, group_id LE before cluster_id/profile_id
+        let grp = ApsHeader::interpan(
+            ApsDeliveryMode::Group,
+            Some(0x1234),
+            CLUSTER_TOUCHLINK,
+            PROFILE_ZLL,
+        );
+        assert_eq!(grp.encoded_len(), 7);
+        assert_eq!(grp.frame_control_byte(), 0x0F);
+        let enc = grp.encode();
+        assert_eq!(enc.as_slice(), &[0x0F, 0x34, 0x12, 0x00, 0x10, 0x5E, 0xC0]);
+        let (parsed, consumed) = ApsHeader::parse(&enc).unwrap();
+        assert_eq!(consumed, 7);
+        assert_eq!(parsed, grp);
+
+        // 4. Truncated Inter-PAN headers rejected
+        assert_eq!(ApsHeader::parse(&[0x03, 0x00, 0x10, 0x5E]), Err(ApsZclError::TooShort));
+        assert_eq!(
+            ApsHeader::parse(&[0x0F, 0x34, 0x12, 0x00, 0x10, 0x5E]),
+            Err(ApsZclError::TooShort)
+        );
+    }
+
+    #[test]
+    fn nwk_interpan_and_green_power_fcf_helpers() {
+        assert_eq!(NWK_INTERPAN_FCF, [0x0B, 0x00]);
+        assert!(is_interpan_nwk_fcf(&NWK_INTERPAN_FCF));
+        assert!(!is_interpan_nwk_fcf(&[0x0B]));
+        assert!(!is_interpan_nwk_fcf(&[0x0F, 0x00]));
+        assert!(is_green_power_nwk_fcf(&[0x0F]));
+        assert!(is_green_power_nwk_fcf(&[0x8F, 0x10]));
+        assert!(!is_green_power_nwk_fcf(&[]));
+        assert!(!is_green_power_nwk_fcf(&NWK_INTERPAN_FCF));
     }
 }
