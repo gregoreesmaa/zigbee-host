@@ -257,6 +257,7 @@ pub struct ZnpServer<N: NvStore> {
     use_external_addr_mgr: bool,
     assoc_devices: Vec<u16>,
     groups: Vec<(u8, u16, Vec<u8>)>,
+    deleted_virtual_nv: Vec<u64>,
 }
 
 impl<N: NvStore> ZnpServer<N> {
@@ -329,6 +330,7 @@ impl<N: NvStore> ZnpServer<N> {
             use_external_addr_mgr: false,
             assoc_devices: Vec::new(),
             groups: Vec::new(),
+            deleted_virtual_nv: Vec::new(),
         }
     }
 
@@ -473,20 +475,7 @@ impl<N: NvStore> ZnpServer<N> {
         self.set_osal_if_changed(NV_NIB, &nib);
 
         // Populate NV_NWK_ACTIVE_KEY_INFO (0x003A, 17 B) and NV_NWKKEY (0x0082, 21 B).
-        let active_key = self
-            .nv
-            .get_osal(NV_PRECFGKEY)
-            .and_then(|v| <[u8; 16]>::try_from(v.as_slice()).ok())
-            .or_else(|| {
-                self.nv.get_osal(NV_NWK_ACTIVE_KEY_INFO).and_then(|v| {
-                    if v.len() >= 17 {
-                        <[u8; 16]>::try_from(&v[1..17]).ok()
-                    } else {
-                        None
-                    }
-                })
-            })
-            .unwrap_or([0u8; 16]);
+        let active_key = self.read_configured_network_key().unwrap_or([0u8; 16]);
         let mut active_key_info = [0u8; 17];
         active_key_info[0] = 0x00; // keySeqNum
         active_key_info[1..17].copy_from_slice(&active_key);
@@ -750,7 +739,10 @@ impl<N: NvStore> ZnpServer<N> {
             }
             sys_cmd::OSAL_NV_ITEM_INIT => match SysOsalNvItemInitReq::decode(frame.payload) {
                 Ok(req) => {
-                    let status = if self.nv.exists(NV_SYS_ID_OSAL, req.id, NV_OSAL_SUB_ID) {
+                    let status = if self
+                        .nv_effective_len(NV_SYS_ID_OSAL, req.id, NV_OSAL_SUB_ID)
+                        .is_some()
+                    {
                         ZnpStatus::Success.as_u8()
                     } else {
                         let target_len = usize::from(req.item_len).max(req.init_data.len());
@@ -760,6 +752,11 @@ impl<N: NvStore> ZnpServer<N> {
                             let mut buf = vec![0u8; target_len];
                             let copy_len = req.init_data.len().min(target_len);
                             buf[..copy_len].copy_from_slice(&req.init_data[..copy_len]);
+                            self.clear_virtual_nv_tombstone(
+                                NV_SYS_ID_OSAL,
+                                req.id,
+                                NV_OSAL_SUB_ID,
+                            );
                             self.nv.set_osal(req.id, &buf);
                             self.sync_from_osal_nv(req.id, &buf);
                             ZnpStatus::NvItemUninit.as_u8()
@@ -826,7 +823,10 @@ impl<N: NvStore> ZnpServer<N> {
             }
             sys_cmd::OSAL_NV_DELETE => match SysOsalNvDeleteReq::decode(frame.payload) {
                 Ok(req) => {
-                    let status = if self.nv.delete_osal(req.id) {
+                    let deleted_stored = self.nv.delete_osal(req.id);
+                    let tombstoned =
+                        self.tombstone_virtual_nv(NV_SYS_ID_OSAL, req.id, NV_OSAL_SUB_ID);
+                    let status = if deleted_stored || tombstoned {
                         ZnpStatus::Success.as_u8()
                     } else {
                         ZnpStatus::NvOperFailed.as_u8()
@@ -954,9 +954,12 @@ impl<N: NvStore> ZnpServer<N> {
                 Ok(req) => {
                     let status = if self.nv.exists(req.sys_id, req.item_id, req.sub_id) {
                         ZnpStatus::Failure.as_u8()
+                    } else if req.length as usize > MAX_NV_ITEM_LEN {
+                        ZnpStatus::NvBadItemLen.as_u8()
                     } else {
-                        let len = (req.length as usize).min(MAX_NV_ITEM_LEN);
+                        let len = req.length as usize;
                         let zeros = vec![0u8; len];
+                        self.clear_virtual_nv_tombstone(req.sys_id, req.item_id, req.sub_id);
                         self.nv.set(req.sys_id, req.item_id, req.sub_id, &zeros);
                         ZnpStatus::Success.as_u8()
                     };
@@ -973,7 +976,10 @@ impl<N: NvStore> ZnpServer<N> {
             },
             sys_cmd::NV_DELETE => match SysNvKeyReq::decode(frame.payload) {
                 Ok(req) => {
-                    let status = if self.nv.delete(req.sys_id, req.item_id, req.sub_id) {
+                    let deleted_stored = self.nv.delete(req.sys_id, req.item_id, req.sub_id);
+                    let tombstoned =
+                        self.tombstone_virtual_nv(req.sys_id, req.item_id, req.sub_id);
+                    let status = if deleted_stored || tombstoned {
                         ZnpStatus::Success.as_u8()
                     } else {
                         ZnpStatus::NvOperFailed.as_u8()
@@ -1457,13 +1463,19 @@ impl<N: NvStore> ZnpServer<N> {
             | zdo_cmd::MGMT_LQI_REQ
             | zdo_cmd::MGMT_RTG_REQ
             | zdo_cmd::MGMT_BIND_REQ
-            | zdo_cmd::MGMT_LEAVE_REQ
-            | zdo_cmd::EXT_ROUTE_DISC
-            | zdo_cmd::EXT_ROUTE_CHECK => {
+            | zdo_cmd::MGMT_LEAVE_REQ => {
                 on_action(ZnpActionRef::SendZdo {
                     cluster_id: u16::from(frame.cmd1),
                     payload: frame.payload,
                 });
+                emit_status_srsp(
+                    MtSubsys::Zdo,
+                    frame.cmd1,
+                    ZnpStatus::Success.as_u8(),
+                    on_response,
+                );
+            }
+            zdo_cmd::EXT_ROUTE_DISC | zdo_cmd::EXT_ROUTE_CHECK => {
                 emit_status_srsp(
                     MtSubsys::Zdo,
                     frame.cmd1,
@@ -2079,10 +2091,48 @@ impl<N: NvStore> ZnpServer<N> {
     // -----------------------------------------------------------------------
 
     #[inline]
+    fn is_virtual_nv_deleted(&self, sys_id: u8, item_id: u16, sub_id: u16) -> bool {
+        let key = pack_key(sys_id, item_id, sub_id);
+        self.deleted_virtual_nv.contains(&key)
+    }
+
+    #[inline]
+    fn clear_virtual_nv_tombstone(&mut self, sys_id: u8, item_id: u16, sub_id: u16) {
+        if !self.deleted_virtual_nv.is_empty() {
+            let key = pack_key(sys_id, item_id, sub_id);
+            if let Some(pos) = self.deleted_virtual_nv.iter().position(|&k| k == key) {
+                self.deleted_virtual_nv.swap_remove(pos);
+            }
+        }
+    }
+
+    fn tombstone_virtual_nv(&mut self, sys_id: u8, item_id: u16, sub_id: u16) -> bool {
+        if nv_default_len(sys_id, item_id, sub_id).is_none() {
+            return false;
+        }
+        let key = pack_key(sys_id, item_id, sub_id);
+        if self.deleted_virtual_nv.contains(&key) {
+            false
+        } else {
+            self.deleted_virtual_nv.push(key);
+            true
+        }
+    }
+
+    #[inline]
+    fn nv_default_len_active(&self, sys_id: u8, item_id: u16, sub_id: u16) -> Option<usize> {
+        if self.is_virtual_nv_deleted(sys_id, item_id, sub_id) {
+            None
+        } else {
+            nv_default_len(sys_id, item_id, sub_id)
+        }
+    }
+
+    #[inline]
     fn nv_effective_len(&self, sys_id: u8, item_id: u16, sub_id: u16) -> Option<usize> {
         self.nv
             .len(sys_id, item_id, sub_id)
-            .or_else(|| nv_default_len(sys_id, item_id, sub_id))
+            .or_else(|| self.nv_default_len_active(sys_id, item_id, sub_id))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2099,7 +2149,7 @@ impl<N: NvStore> ZnpServer<N> {
     ) where
         FR: FnMut(MtFrameRef<'_>),
     {
-        let mut buf = [0u8; 2 + 256];
+        let mut buf = [0u8; 2 + 257];
         let total = self.read_nv_slice_into(sys_id, item_id, sub_id, offset, max_len, &mut buf);
         on_response(MtFrameRef::srsp(MtSubsys::Sys, cmd1, &buf[..total]));
     }
@@ -2114,12 +2164,15 @@ impl<N: NvStore> ZnpServer<N> {
         sub_id: u16,
         offset: usize,
         max_len: Option<usize>,
-        buf: &mut [u8; 2 + 256],
+        buf: &mut [u8; 2 + 257],
     ) -> usize {
         let fetched = self
             .nv
             .get_into(sys_id, item_id, sub_id, &mut buf[2..])
-            .or_else(|| fill_nv_default(sys_id, item_id, sub_id, &mut buf[2..]));
+            .or_else(|| {
+                self.nv_default_len_active(sys_id, item_id, sub_id)?;
+                fill_nv_default(sys_id, item_id, sub_id, &mut buf[2..])
+            });
 
         match fetched {
             Some(full_len) if full_len <= 256 => {
@@ -2166,8 +2219,9 @@ impl<N: NvStore> ZnpServer<N> {
     }
 
     fn set_nv_if_changed(&mut self, sys_id: u8, item_id: u16, sub_id: u16, value: &[u8]) {
+        self.clear_virtual_nv_tombstone(sys_id, item_id, sub_id);
         if value.len() <= 256 {
-            let mut buf = [0u8; 256];
+            let mut buf = [0u8; 257];
             if let Some(existing_len) = self.nv.get_into(sys_id, item_id, sub_id, &mut buf) {
                 if existing_len == value.len() && &buf[..existing_len] == value {
                     return;
@@ -2209,7 +2263,7 @@ impl<N: NvStore> ZnpServer<N> {
                 }
                 d
             }
-            None => match nv_default_len(sys_id, item_id, sub_id) {
+            None => match self.nv_default_len_active(sys_id, item_id, sub_id) {
                 Some(def_len) => {
                     let mut d = vec![0u8; def_len];
                     let _ = fill_nv_default(sys_id, item_id, sub_id, &mut d);
@@ -2222,6 +2276,7 @@ impl<N: NvStore> ZnpServer<N> {
             data.resize(end, 0);
         }
         data[offset..end].copy_from_slice(chunk);
+        self.clear_virtual_nv_tombstone(sys_id, item_id, sub_id);
         self.nv.set(sys_id, item_id, sub_id, &data);
         if sys_id == NV_SYS_ID_OSAL && sub_id == NV_OSAL_SUB_ID {
             self.sync_from_osal_nv(item_id, &data);
@@ -2251,31 +2306,37 @@ impl<N: NvStore> ZnpServer<N> {
         }
     }
 
-    fn build_form_network_action_ref(&self) -> ZnpActionRef<'static> {
+    fn read_configured_network_key(&self) -> Option<[u8; 16]> {
         let mut key_buf = [0u8; 16];
-        let network_key = match self.nv.get_into(
+        if let Some(16) = self.nv.get_into(
             NV_SYS_ID_OSAL,
             NV_PRECFGKEY,
             NV_OSAL_SUB_ID,
             &mut key_buf,
         ) {
-            Some(16) => Some(key_buf),
-            _ => {
-                let mut active_buf = [0u8; 17];
-                match self.nv.get_into(
-                    NV_SYS_ID_OSAL,
-                    NV_NWK_ACTIVE_KEY_INFO,
-                    NV_OSAL_SUB_ID,
-                    &mut active_buf,
-                ) {
-                    Some(len) if len >= 17 => {
-                        key_buf.copy_from_slice(&active_buf[1..17]);
-                        Some(key_buf)
-                    }
-                    _ => None,
+            if key_buf != [0u8; 16] {
+                return Some(key_buf);
+            }
+        }
+        let mut active_buf = [0u8; 17];
+        if let Some(len) = self.nv.get_into(
+            NV_SYS_ID_OSAL,
+            NV_NWK_ACTIVE_KEY_INFO,
+            NV_OSAL_SUB_ID,
+            &mut active_buf,
+        ) {
+            if len >= 17 {
+                key_buf.copy_from_slice(&active_buf[1..17]);
+                if key_buf != [0u8; 16] {
+                    return Some(key_buf);
                 }
             }
-        };
+        }
+        None
+    }
+
+    fn build_form_network_action_ref(&self) -> ZnpActionRef<'static> {
+        let network_key = self.read_configured_network_key();
         ZnpActionRef::FormNetwork {
             channel_mask: self.primary_channel_mask,
             pan_id: self.pan_id,

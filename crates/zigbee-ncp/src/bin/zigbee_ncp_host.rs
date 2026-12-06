@@ -12,6 +12,8 @@ use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process;
 #[cfg(unix)]
@@ -287,7 +289,16 @@ impl FileNvStore {
         }
         let encoded = encode_nv_file(&self.entries);
         let tmp_path = self.path.with_extension("bin.tmp");
-        match File::create(&tmp_path).and_then(|mut f| {
+        #[cfg(unix)]
+        let created = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp_path);
+        #[cfg(not(unix))]
+        let created = File::create(&tmp_path);
+        match created.and_then(|mut f| {
             f.write_all(&encoded)?;
             f.sync_all()
         }) {

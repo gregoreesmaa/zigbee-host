@@ -552,6 +552,7 @@ pub struct ZigbeeHost {
     short_to_ieee: FxHashMap<u16, u64>,
     devices: FxHashMap<u64, DeviceRecord>,
     addr_table_dirty: bool,
+    rx_fc_dirty: bool,
     indirect_tx_queue: FxHashMap<u64, VecDeque<IndirectTxEntry>>,
     aps_dup_table: ApsDupTable,
     end_device_timeouts: FxHashMap<u16, u8>,
@@ -620,6 +621,7 @@ impl ZigbeeHost {
             short_to_ieee: FxHashMap::default(),
             devices: FxHashMap::default(),
             addr_table_dirty: false,
+            rx_fc_dirty: false,
             indirect_tx_queue: FxHashMap::default(),
             aps_dup_table: ApsDupTable::new(APS_DUP_TTL_US),
             end_device_timeouts: FxHashMap::default(),
@@ -916,12 +918,13 @@ impl ZigbeeHost {
     }
 
     fn generate_tclk(&mut self, device_ieee: u64) -> Option<[u8; 16]> {
-        let seed = self.tclk_rng_seed?;
+        let seed = self.tclk_rng_seed.as_ref()?;
         self.tclk_rng_counter = self.tclk_rng_counter.wrapping_add(1);
-        let mut material = [0u8; 48];
-        material[0..32].copy_from_slice(&seed);
+        let mut material = [0u8; 52];
+        material[0..32].copy_from_slice(seed);
         material[32..40].copy_from_slice(&device_ieee.to_le_bytes());
         material[40..48].copy_from_slice(&self.tclk_rng_counter.to_le_bytes());
+        material[48..52].copy_from_slice(&self.aps_frame_counter.to_le_bytes());
         let key = aes_mmo_hash(&material);
         material.zeroize();
         Some(key)
@@ -1408,6 +1411,18 @@ impl ZigbeeHost {
     /// Return and clear whether the short<->IEEE address table changed since the last call.
     pub fn take_addr_table_dirty(&mut self) -> bool {
         core::mem::replace(&mut self.addr_table_dirty, false)
+    }
+
+    /// Return and clear whether per-device incoming NWK/APS frame counters crossed a persistence
+    /// boundary since the last call (every 64 incoming NWK frames or on any incoming APS FC advance).
+    pub fn take_rx_fc_dirty(&mut self) -> bool {
+        core::mem::replace(&mut self.rx_fc_dirty, false)
+    }
+
+    /// Allocate the next monotonic 8-bit APS counter from the single unified coordinator APS counter
+    /// (shared across unicast, broadcast, groupcast, and command frames per Zigbee PRO §2.2.8.4.2).
+    pub fn alloc_aps_counter(&mut self) -> u8 {
+        self.shaper.alloc_aps_counter()
     }
 
     /// Return `true` iff `mac_dst` has a known IEEE binding, we have received at least one
@@ -2245,6 +2260,9 @@ impl ZigbeeHost {
                 }
                 rec.incoming_nwk_fc = aux.frame_counter;
                 rec.flags |= DEV_FLAG_HAS_NWK_FC;
+                if (aux.frame_counter & 0x3F) == 0 {
+                    self.rx_fc_dirty = true;
+                }
 
                 let src_addr = nwk_header.src_addr;
                 // Drop NWK broadcast loopback echoed back by neighboring routers.
@@ -2661,6 +2679,7 @@ impl ZigbeeHost {
         }
         rec.incoming_aps_fc = aps_fc;
         rec.flags |= DEV_FLAG_HAS_APS_FC;
+        self.rx_fc_dirty = true;
         if (aps.ack_request || aps.delivery_mode != ApsDeliveryMode::Unicast)
             && self
                 .aps_dup_table
@@ -2736,6 +2755,7 @@ impl ZigbeeHost {
                 }
                 rec.incoming_aps_fc = aps_fc;
                 rec.flags |= DEV_FLAG_HAS_APS_FC;
+                self.rx_fc_dirty = true;
             }
             self.dispatch_aps_command_payload(
                 nwk_header,
@@ -2878,6 +2898,7 @@ impl ZigbeeHost {
                         let rec = self.devices.entry(verify.src_ieee).or_default();
                         rec.incoming_aps_fc = pending_fc;
                         rec.flags |= DEV_FLAG_HAS_APS_FC;
+                        self.rx_fc_dirty = true;
                     }
                 }
                 self.maybe_enqueue_aps_ack(src_addr, aps);

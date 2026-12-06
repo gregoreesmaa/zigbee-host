@@ -3789,7 +3789,10 @@ pub fn scan_zcl_report_on_off(bytes: &[u8], mut on_bool: impl FnMut(bool)) {
     let Ok((hdr, hdr_len)) = ZclHeader::parse(bytes) else {
         return;
     };
-    if hdr.frame_type != ZclFrameType::Global || hdr.cmd_id != ZCL_CMD_REPORT_ATTRIBUTES {
+    if hdr.frame_type != ZclFrameType::Global
+        || hdr.manufacturer_code.is_some()
+        || hdr.cmd_id != ZCL_CMD_REPORT_ATTRIBUTES
+    {
         return;
     }
     let mut cur = &bytes[hdr_len..];
@@ -3824,7 +3827,10 @@ pub fn scan_zcl_read_attr_rsp_on_off(bytes: &[u8], mut on_bool: impl FnMut(bool)
     let Ok((hdr, hdr_len)) = ZclHeader::parse(bytes) else {
         return;
     };
-    if hdr.frame_type != ZclFrameType::Global || hdr.cmd_id != ZCL_CMD_READ_ATTRIBUTES_RESPONSE {
+    if hdr.frame_type != ZclFrameType::Global
+        || hdr.manufacturer_code.is_some()
+        || hdr.cmd_id != ZCL_CMD_READ_ATTRIBUTES_RESPONSE
+    {
         return;
     }
     let mut cur = &bytes[hdr_len..];

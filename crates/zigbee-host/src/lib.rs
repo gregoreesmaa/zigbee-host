@@ -10881,4 +10881,139 @@ mod tests {
         assert_eq!(sp.header.iid, Iid::Zigbee);
         assert_eq!(sp.prop, Some(SpinelProp::StreamRaw));
     }
+
+    #[test]
+    fn review2_rx_fc_dirty_unified_aps_counter_mfr_zcl_guard_and_tclk_reboot_uniqueness() {
+        // 1. rx_fc_dirty: triggers on NWK FC % 64 == 0 and on any incoming APS FC advance.
+        let mut cfg = ZigbeeHostConfig::new(0x1A62, COORD_IEEE, TEST_NWK_KEY, 15);
+        cfg.tclk_rng_seed = Some([0x5Au8; 32]);
+        let mut host = ZigbeeHost::new(cfg);
+        assert!(!host.take_rx_fc_dirty());
+
+        let zcl_rep = build_zcl_report_attributes(
+            1,
+            &[AttributeReport {
+                attr_id: ZCL_ATTR_ON_OFF,
+                value: ZclValue::Bool(true),
+            }],
+        );
+        let mut aps_data = ApsHeader::unicast_ha(1, 1, CLUSTER_ON_OFF, 1, false).encode();
+        aps_data.extend_from_slice(&zcl_rep);
+
+        // NWK FC = 1 -> not a multiple of 64 -> rx_fc_dirty stays false.
+        let rx1 = wrap_device_spinel_data(
+            0x1A62,
+            0x5555,
+            DEVICE_IEEE,
+            &TEST_NWK_KEY,
+            1,
+            NwkFrameType::Data,
+            &aps_data,
+        );
+        host.handle_spinel_rx(&rx1, 1_000).unwrap();
+        assert!(!host.take_rx_fc_dirty());
+
+        // NWK FC = 63 -> still false.
+        let rx63 = wrap_device_spinel_data(
+            0x1A62,
+            0x5555,
+            DEVICE_IEEE,
+            &TEST_NWK_KEY,
+            63,
+            NwkFrameType::Data,
+            &aps_data,
+        );
+        host.handle_spinel_rx(&rx63, 2_000).unwrap();
+        assert!(!host.take_rx_fc_dirty());
+
+        // NWK FC = 64 ((64 & 0x3F) == 0) -> rx_fc_dirty becomes true, then clears.
+        let rx64 = wrap_device_spinel_data(
+            0x1A62,
+            0x5555,
+            DEVICE_IEEE,
+            &TEST_NWK_KEY,
+            64,
+            NwkFrameType::Data,
+            &aps_data,
+        );
+        host.handle_spinel_rx(&rx64, 3_000).unwrap();
+        assert!(host.take_rx_fc_dirty());
+        assert!(!host.take_rx_fc_dirty());
+
+        // Incoming APS-secured Request-Key (NWK FC = 65, not multiple of 64, APS FC = 1)
+        // -> APS FC advance sets rx_fc_dirty = true immediately!
+        let req_cmd = RequestKeyCommand::trust_center_link_key();
+        let req_aps = encrypt_aps_cmd_for_test(
+            2,
+            1,
+            DEVICE_IEEE,
+            true,
+            &ZIGBEE_ALLIANCE_09_KEY,
+            &req_cmd.encode(),
+        );
+        let rx_aps = wrap_device_spinel_data(
+            0x1A62,
+            0x5555,
+            DEVICE_IEEE,
+            &TEST_NWK_KEY,
+            65,
+            NwkFrameType::Data,
+            &req_aps,
+        );
+        host.handle_spinel_rx(&rx_aps, 4_000).unwrap();
+        assert!(host.take_rx_fc_dirty());
+        assert!(!host.take_rx_fc_dirty());
+
+        // Capture generated TCLK from host 1 (initial_aps_frame_counter = 1).
+        let tx1 = host.tick(4_000);
+        assert_eq!(tx1.len(), 1);
+        let mac1 = parse_frame(decode_spinel_frame(&tx1[0]).unwrap().payload).unwrap();
+        let dec1 = decrypt_nwk_frame(mac1.payload, &TEST_NWK_KEY, None).unwrap();
+        let (_, _, tk1) =
+            parse_transport_link_key_aps(&dec1.payload, &ZIGBEE_ALLIANCE_09_KEY, Some(COORD_IEEE))
+                .unwrap();
+
+        // 2. Unified APS counter: alloc_aps_counter() advances monotonically.
+        let c0 = host.alloc_aps_counter();
+        let c1 = host.alloc_aps_counter();
+        assert_eq!(c1, c0.wrapping_add(1));
+
+        // 3. Mfr-specific ZCL guard: manufacturer_code.is_some() must be ignored by OnOff scanners.
+        let mfr_report = [
+            0x1C, // Global(0) | MfrSpecific(1<<2) | ServerToClient(1<<3) | DisableDefaultRsp(1<<4)
+            0x5F, 0x11, // manufacturer code 0x115F (Xiaomi/Aqara)
+            0x01, // TSN
+            ZCL_CMD_REPORT_ATTRIBUTES,
+            0x00, 0x00, ZCL_TYPE_BOOL, 0x01,
+        ];
+        let mut seen = Vec::new();
+        scan_zcl_report_on_off(&mfr_report, |v| seen.push(v));
+        assert!(seen.is_empty());
+
+        let mfr_read_rsp = [
+            0x1C, // Global | MfrSpecific | ServerToClient | DisableDefaultRsp
+            0x5F, 0x11, // manufacturer code
+            0x02, // TSN
+            ZCL_CMD_READ_ATTRIBUTES_RESPONSE,
+            0x00, 0x00, ZCL_STATUS_SUCCESS, ZCL_TYPE_BOOL, 0x01,
+        ];
+        scan_zcl_read_attr_rsp_on_off(&mfr_read_rsp, |v| seen.push(v));
+        assert!(seen.is_empty());
+
+        // 4. TCLK reboot uniqueness: same seed + same device + tclk_rng_counter=0,
+        //    but post-reboot aps_frame_counter (+SNAPSHOT_FC_SAFETY_JUMP) yields a distinct TCLK.
+        let mut cfg2 = ZigbeeHostConfig::new(0x1A62, COORD_IEEE, TEST_NWK_KEY, 15);
+        cfg2.tclk_rng_seed = Some([0x5Au8; 32]);
+        cfg2.initial_aps_frame_counter = 1 + SNAPSHOT_FC_SAFETY_JUMP;
+        let mut host2 = ZigbeeHost::new(cfg2);
+        host2.handle_spinel_rx(&rx_aps, 4_000).unwrap();
+        let tx2 = host2.tick(4_000);
+        assert_eq!(tx2.len(), 1);
+        let mac2 = parse_frame(decode_spinel_frame(&tx2[0]).unwrap().payload).unwrap();
+        let dec2 = decrypt_nwk_frame(mac2.payload, &TEST_NWK_KEY, None).unwrap();
+        let (_, _, tk2) =
+            parse_transport_link_key_aps(&dec2.payload, &ZIGBEE_ALLIANCE_09_KEY, Some(COORD_IEEE))
+                .unwrap();
+        assert_ne!(tk1.link_key, tk2.link_key);
+    }
 }

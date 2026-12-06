@@ -249,10 +249,29 @@ impl NvStore for FfiNvStore {
             return None;
         }
         let n_usize = n as usize;
-        if n_usize < out.len() && n_usize <= MAX_CACHED_ITEM_BYTES {
-            self.cache
-                .borrow_mut()
-                .insert(key, CacheEntry::Present(out[..n_usize].to_vec()));
+        if n_usize < out.len() {
+            if n_usize <= MAX_CACHED_ITEM_BYTES {
+                self.cache
+                    .borrow_mut()
+                    .insert(key, CacheEntry::Present(out[..n_usize].to_vec()));
+            }
+            return Some(n_usize);
+        }
+        if let Some(len_fn) = self.vtable.len {
+            // SAFETY: Caller guarantees `vtable.len` and `vtable.ctx` are valid.
+            let full = unsafe { len_fn(self.vtable.ctx, sys_id, item_id, sub_id) };
+            if full >= 0 {
+                let full_usize = full as usize;
+                if full_usize == n_usize
+                    && n_usize <= out.len()
+                    && n_usize <= MAX_CACHED_ITEM_BYTES
+                {
+                    self.cache
+                        .borrow_mut()
+                        .insert(key, CacheEntry::Present(out[..n_usize].to_vec()));
+                }
+                return Some(full_usize.max(n_usize));
+            }
         }
         Some(n_usize)
     }

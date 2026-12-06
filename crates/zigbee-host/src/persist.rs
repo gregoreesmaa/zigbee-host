@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use subtle::ConstantTimeEq;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Magic header for versioned [`CoordinatorSnapshot`] TLV blobs (`"ZBHS"`).
 pub const SNAPSHOT_MAGIC: [u8; 4] = *b"ZBHS";
@@ -411,10 +411,10 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<CoordinatorSnapshot, NvError> {
     let mut ext_addr: Option<u64> = None;
     let mut channel: Option<u8> = None;
     let mut nwk_update_id: u8 = 0;
-    let mut network_key: Option<[u8; 16]> = None;
+    let mut network_key: Option<Zeroizing<[u8; 16]>> = None;
     let mut network_key_seq_num: u8 = 0;
     let mut outgoing_nwk_fc: Option<u32> = None;
-    let mut tc_link_key: Option<[u8; 16]> = None;
+    let mut tc_link_key: Option<Zeroizing<[u8; 16]>> = None;
     let mut outgoing_aps_fc: Option<u32> = None;
     // Pre-scan TLV headers to count device entries so `devices` never reallocates
     // (which would copy unzeroized TCLKs into freed heap buffers).
@@ -469,7 +469,7 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<CoordinatorSnapshot, NvError> {
                 nwk_update_id = val[0];
             }
             TAG_NWK_KEY if len == 16 => {
-                let mut k = [0u8; 16];
+                let mut k = Zeroizing::new([0u8; 16]);
                 k.copy_from_slice(val);
                 network_key = Some(k);
             }
@@ -480,7 +480,7 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<CoordinatorSnapshot, NvError> {
                 outgoing_nwk_fc = Some(u32::from_le_bytes([val[0], val[1], val[2], val[3]]));
             }
             TAG_TC_LINK_KEY if len == 16 => {
-                let mut k = [0u8; 16];
+                let mut k = Zeroizing::new([0u8; 16]);
                 k.copy_from_slice(val);
                 tc_link_key = Some(k);
             }
@@ -530,10 +530,10 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<CoordinatorSnapshot, NvError> {
         ext_addr: ext_addr.ok_or(NvError::BackendError)?,
         channel: channel.ok_or(NvError::BackendError)?,
         nwk_update_id,
-        network_key: network_key.ok_or(NvError::BackendError)?,
+        network_key: *network_key.ok_or(NvError::BackendError)?,
         network_key_seq_num,
         outgoing_nwk_fc: outgoing_nwk_fc.ok_or(NvError::BackendError)?,
-        tc_link_key: tc_link_key.ok_or(NvError::BackendError)?,
+        tc_link_key: *tc_link_key.ok_or(NvError::BackendError)?,
         outgoing_aps_fc: outgoing_aps_fc.ok_or(NvError::BackendError)?,
         devices,
     })

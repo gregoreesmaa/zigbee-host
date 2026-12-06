@@ -9,6 +9,7 @@ use ieee802154_core::spinel::{
     decode_spinel_frame, decode_stream_raw_rx, decode_uint21, encode_spinel_frame, Iid, SpinelCmd,
     SpinelFrame, SpinelHeader, SpinelProp,
 };
+use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 use zigbee_host::{
     decode_snapshot, encode_snapshot, ApsDeliveryMode, ApsFrameType, ApsHeader, CoalescedZclCmd,
@@ -19,7 +20,10 @@ use zigbee_host::{
     ZCL_CMD_COLOR_MOVE_TO_HUE_AND_SATURATION, ZCL_CMD_LEVEL_MOVE_TO_LEVEL,
     ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF,
 };
-use zigbee_znp::nv::{EX_NWK_SEC_MATERIAL_TABLE, NV_SYS_ID_ZSTACK};
+use zigbee_znp::nv::{
+    EX_NWK_SEC_MATERIAL_TABLE, NV_NWK_ACTIVE_KEY_INFO, NV_OSAL_SUB_ID, NV_PRECFGKEY,
+    NV_SYS_ID_OSAL, NV_SYS_ID_ZSTACK,
+};
 use zigbee_znp::{
     af_cmd, app_cnf_cmd, bdb_mode, sys_cmd, zdo_cmd, AfIncomingMsgRef, AfSendRequestRef, MtFrame,
     MtFrameDecoder, MtFrameRef, MtSubsys, NvStore, SysNvReadReq, ZdoLeaveInd, ZdoMsgCbIncomingRef,
@@ -595,6 +599,13 @@ impl<N: NvStore> ZigbeeNcp<N> {
 
         // Translate `HostEvent` into ZNP AREQ indications + Trust Center actions.
         self.handle_host_event(&event, now_us, rx_lqi, aps_meta);
+        if let Some(host) = self.host.as_mut() {
+            let addr_dirty = host.take_addr_table_dirty();
+            let rx_fc_dirty = host.take_rx_fc_dirty();
+            if addr_dirty || rx_fc_dirty {
+                self.snapshot_dirty = true;
+            }
+        }
         self.maybe_persist_host_fc();
 
         Ok(Some(event))
@@ -786,9 +797,12 @@ impl<N: NvStore> ZigbeeNcp<N> {
             }
         };
 
-        let key = network_key.unwrap_or_else(|| {
+        let key = network_key.filter(|k| *k != [0u8; 16]).unwrap_or_else(|| {
             if let Some(ref snap) = persisted_snap {
-                if snap.ext_addr == coord_ieee && snap.pan_id == pan_id {
+                if snap.ext_addr == coord_ieee
+                    && snap.pan_id == pan_id
+                    && snap.network_key != [0u8; 16]
+                {
                     return snap.network_key;
                 }
             }
@@ -823,7 +837,10 @@ impl<N: NvStore> ZigbeeNcp<N> {
         let mut restored = false;
         let mut channel_changed = false;
         if let Some(mut snap) = persisted_snap {
-            if snap.ext_addr == coord_ieee && snap.pan_id == pan_id && snap.network_key == key {
+            if snap.ext_addr == coord_ieee
+                && snap.pan_id == pan_id
+                && bool::from(snap.network_key.ct_eq(&key))
+            {
                 channel_changed = snap.channel != channel;
                 snap.channel = channel;
                 snap.outgoing_nwk_fc = snap
@@ -834,6 +851,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 snap.outgoing_aps_fc = snap.outgoing_aps_fc.max(fc_aps).max(self.init_aps_fc);
                 host.restore_snapshot(&snap);
                 let _ = host.take_addr_table_dirty();
+                let _ = host.take_rx_fc_dirty();
                 for dev in &snap.devices {
                     if dev.short_addr != COORD_SHORT_ADDR && dev.short_addr < 0xFFF8 {
                         self.server
@@ -871,6 +889,40 @@ impl<N: NvStore> ZigbeeNcp<N> {
         self.permit_join_was_open = false;
         if !restored || channel_changed {
             self.save_snapshot_now(now_us);
+        }
+
+        // Ensure NV_NWK_ACTIVE_KEY_INFO holds the active key when neither NV_PRECFGKEY
+        // nor NV_NWK_ACTIVE_KEY_INFO[1..17] has a non-zero key, so ZNP backup exports
+        // (NV_NWK_ACTIVE_KEY_INFO / NV_NWKKEY) and subsequent boots always observe
+        // the real active key rather than `[0u8; 16]`.
+        let has_precfg_key = {
+            let mut buf = Zeroizing::new([0u8; 16]);
+            self.server
+                .nv()
+                .get_into(NV_SYS_ID_OSAL, NV_PRECFGKEY, NV_OSAL_SUB_ID, &mut buf[..])
+                == Some(16)
+                && *buf != [0u8; 16]
+        };
+        let has_active_key = {
+            let mut buf = Zeroizing::new([0u8; 17]);
+            self.server
+                .nv()
+                .get_into(
+                    NV_SYS_ID_OSAL,
+                    NV_NWK_ACTIVE_KEY_INFO,
+                    NV_OSAL_SUB_ID,
+                    &mut buf[..],
+                )
+                .is_some_and(|n| n >= 17)
+                && buf[1..17] != [0u8; 16]
+        };
+        if !has_precfg_key && !has_active_key {
+            let mut active_key_info = Zeroizing::new([0u8; 17]);
+            active_key_info[0] = 0x00;
+            active_key_info[1..17].copy_from_slice(&key);
+            self.server
+                .nv_mut()
+                .set_osal(NV_NWK_ACTIVE_KEY_INFO, &active_key_info[..]);
         }
 
         // Notify ZnpServer -> emits ZDO_STATE_CHANGE_IND(0x09) +
@@ -1392,7 +1444,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
     }
 
     fn derive_default_network_key(&self) -> [u8; 16] {
-        if let Some(seed) = self.tclk_seed {
+        if let Some(ref seed) = self.tclk_seed {
             let mut key = [0u8; 16];
             let ieee = self.coordinator_ieee.to_le_bytes();
             for i in 0..16 {
@@ -1589,8 +1641,9 @@ fn handle_send_af_data(
     let tx_ok = match req.dst_addr_mode {
         // Groupcast
         0x01 => {
+            let aps_counter = host.alloc_aps_counter();
             let mut aps =
-                ApsHeader::groupcast_ha(dst_short, req.src_endpoint, req.cluster_id, req.trans_id);
+                ApsHeader::groupcast_ha(dst_short, req.src_endpoint, req.cluster_id, aps_counter);
             aps.profile_id = Some(profile_id);
             let mut aps_buf = [0u8; MAX_PSDU_LEN];
             let hdr_len = aps.encode_into(&mut aps_buf);
@@ -1615,6 +1668,7 @@ fn handle_send_af_data(
             } else {
                 NWK_BROADCAST_RX_ON_IDLE
             };
+            let aps_counter = host.alloc_aps_counter();
             let aps = ApsHeader {
                 frame_type: ApsFrameType::Data,
                 delivery_mode: ApsDeliveryMode::Broadcast,
@@ -1627,7 +1681,7 @@ fn handle_send_af_data(
                 cluster_id: Some(req.cluster_id),
                 profile_id: Some(profile_id),
                 src_endpoint: Some(req.src_endpoint),
-                aps_counter: req.trans_id,
+                aps_counter,
             };
             let mut aps_buf = [0u8; MAX_PSDU_LEN];
             let hdr_len = aps.encode_into(&mut aps_buf);
@@ -1644,6 +1698,7 @@ fn handle_send_af_data(
         // Short unicast (or broadcast if dst_short >= 0xFFF8) or IEEE unicast (0x03)
         _ => {
             if dst_short >= 0xFFF8 && req.dst_addr_mode == 0x02 {
+                let aps_counter = host.alloc_aps_counter();
                 let aps = ApsHeader {
                     frame_type: ApsFrameType::Data,
                     delivery_mode: ApsDeliveryMode::Broadcast,
@@ -1656,7 +1711,7 @@ fn handle_send_af_data(
                     cluster_id: Some(req.cluster_id),
                     profile_id: Some(profile_id),
                     src_endpoint: Some(req.src_endpoint),
-                    aps_counter: req.trans_id,
+                    aps_counter,
                 };
                 let mut aps_buf = [0u8; MAX_PSDU_LEN];
                 let hdr_len = aps.encode_into(&mut aps_buf);
@@ -1754,16 +1809,47 @@ fn handle_send_zdo(
     let Some(host) = host else {
         return;
     };
-    let (dst_short, body) = if payload.len() >= 2 {
-        (u16::from_le_bytes([payload[0], payload[1]]), &payload[2..])
-    } else {
-        (NWK_BROADCAST_ROUTERS, &[][..])
+    let (dst_short, body): (u16, &[u8]) = match cluster_id {
+        // ZDO_NWK_ADDR_REQ (0x0000): MT payload is [IEEE(8), ReqType(1), StartIndex(1)]
+        // with no leading DstAddr; broadcast to all rx-on-when-idle devices (0xFFFD).
+        0x0000 => (NWK_BROADCAST_RX_ON_IDLE, payload),
+        // ZDO_IEEE_ADDR_REQ (0x0001): MT payload starts with ShortAddr(2) which is
+        // both the destination address and the first field of the OTA ZDO body.
+        0x0001 => {
+            if payload.len() < 2 {
+                return;
+            }
+            (u16::from_le_bytes([payload[0], payload[1]]), payload)
+        }
+        // ZDO_BIND_REQ (0x0021) / ZDO_UNBIND_REQ (0x0022): ZNP MT pads DstAddress to
+        // 8 B + DstEndpoint (1 B), whereas Zigbee PRO §2.4.3.2.2 group mode
+        // (DstAddrMode == 0x01 at body[11]) carries only 2-byte GroupId (14 B total).
+        0x0021 | 0x0022 => {
+            if payload.len() >= 2 {
+                let dst = u16::from_le_bytes([payload[0], payload[1]]);
+                let mut body = &payload[2..];
+                if body.len() >= 14 && body[11] == 0x01 {
+                    body = &body[..14];
+                }
+                (dst, body)
+            } else {
+                (NWK_BROADCAST_ROUTERS, &[][..])
+            }
+        }
+        _ => {
+            if payload.len() >= 2 {
+                (u16::from_le_bytes([payload[0], payload[1]]), &payload[2..])
+            } else {
+                (NWK_BROADCAST_ROUTERS, &[][..])
+            }
+        }
     };
     let tsn = *zdo_tsn;
     *zdo_tsn = zdo_tsn.wrapping_add(1);
 
     if dst_short >= 0xFFF8 {
-        let aps = ApsHeader::zdo(ApsDeliveryMode::Broadcast, cluster_id, tsn, false);
+        let aps_counter = host.alloc_aps_counter();
+        let aps = ApsHeader::zdo(ApsDeliveryMode::Broadcast, cluster_id, aps_counter, false);
         let mut aps_buf = [0u8; MAX_PSDU_LEN];
         let hdr_len = aps.encode_into(&mut aps_buf);
         let total = hdr_len + 1 + body.len();

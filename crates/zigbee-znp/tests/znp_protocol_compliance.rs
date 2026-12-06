@@ -1856,7 +1856,7 @@ fn zdo_ext_groups_sys_stack_tune_zdo_reqs_and_install_code_key_flag() {
     );
     assert_eq!(out.responses[0].payload, vec![ZnpStatus::Success.as_u8()]);
 
-    // All 13 ZDO request SREQs return Status(0x00) + emit ZnpAction::SendZdo
+    // All 11 over-the-air ZDO request SREQs return Status(0x00) + emit ZnpAction::SendZdo
     let zdo_cmds = [
         zdo_cmd::NWK_ADDR_REQ,
         zdo_cmd::IEEE_ADDR_REQ,
@@ -1869,8 +1869,6 @@ fn zdo_ext_groups_sys_stack_tune_zdo_reqs_and_install_code_key_flag() {
         zdo_cmd::MGMT_RTG_REQ,
         zdo_cmd::MGMT_BIND_REQ,
         zdo_cmd::MGMT_LEAVE_REQ,
-        zdo_cmd::EXT_ROUTE_DISC,
-        zdo_cmd::EXT_ROUTE_CHECK,
     ];
     for cmd1 in zdo_cmds {
         let payload = vec![0x34, 0x12, 0x00];
@@ -1886,6 +1884,16 @@ fn zdo_ext_groups_sys_stack_tune_zdo_reqs_and_install_code_key_flag() {
                 payload,
             }]
         );
+    }
+
+    // Local-only ZDO route helpers return Status(0x00) without emitting SendZdo
+    for cmd1 in [zdo_cmd::EXT_ROUTE_DISC, zdo_cmd::EXT_ROUTE_CHECK] {
+        let out = wire_dispatch(
+            &mut server,
+            MtFrame::sreq(MtSubsys::Zdo, cmd1, vec![0x34, 0x12, 0x00]),
+        );
+        assert_eq!(out.responses[0].payload, vec![ZnpStatus::Success.as_u8()]);
+        assert!(out.actions.is_empty());
     }
 }
 
@@ -2094,5 +2102,219 @@ fn review1_virtual_backup_restore_nv_table_defaults_and_key_fallback() {
             assert_eq!(*network_key, Some(restored_key));
         }
         other => panic!("unexpected action: {other:?}"),
+    }
+}
+
+#[test]
+fn review2_all_zero_key_rejected_in_form_network_and_set_network_formed() {
+    let mut server = new_server();
+
+    // Case 1: All-zero NV_PRECFGKEY alone must yield network_key = None.
+    server.nv_mut().set_osal(NV_PRECFGKEY, &[0u8; 16]);
+    let out = wire_dispatch(
+        &mut server,
+        ZdoStartupFromAppReq { start_delay: 0 }.to_frame(),
+    );
+    match &out.actions[0] {
+        ZnpAction::FormNetwork { network_key, .. } => assert_eq!(*network_key, None),
+        other => panic!("unexpected action: {other:?}"),
+    }
+
+    // Case 2: All-zero NV_NWK_ACTIVE_KEY_INFO alone must also yield network_key = None.
+    server.nv_mut().delete_osal(NV_PRECFGKEY);
+    server.nv_mut().set_osal(NV_NWK_ACTIVE_KEY_INFO, &[0u8; 17]);
+    let out = wire_dispatch(
+        &mut server,
+        ZdoStartupFromAppReq { start_delay: 0 }.to_frame(),
+    );
+    match &out.actions[0] {
+        ZnpAction::FormNetwork { network_key, .. } => assert_eq!(*network_key, None),
+        other => panic!("unexpected action: {other:?}"),
+    }
+
+    // Case 3: All-zero NV_PRECFGKEY must NOT override a valid non-zero NV_NWK_ACTIVE_KEY_INFO
+    // in either build_form_network_action_ref or set_network_formed.
+    let real_key = [
+        0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xA0, 0xB0, 0xC0, 0xD0, 0xE0, 0xF0,
+        0x01,
+    ];
+    let mut active_info = vec![0x00u8];
+    active_info.extend_from_slice(&real_key);
+    server.nv_mut().set_osal(NV_PRECFGKEY, &[0u8; 16]);
+    server
+        .nv_mut()
+        .set_osal(NV_NWK_ACTIVE_KEY_INFO, &active_info);
+
+    let out = wire_dispatch(
+        &mut server,
+        ZdoStartupFromAppReq { start_delay: 0 }.to_frame(),
+    );
+    match &out.actions[0] {
+        ZnpAction::FormNetwork { network_key, .. } => assert_eq!(*network_key, Some(real_key)),
+        other => panic!("unexpected action: {other:?}"),
+    }
+
+    let _ = server.set_network_formed(0x1A62, [0xBB; 8], 15);
+    assert_eq!(
+        &server.nv().get_osal(NV_NWK_ACTIVE_KEY_INFO).unwrap()[1..17],
+        &real_key
+    );
+    assert_eq!(&server.nv().get_osal(NV_NWKKEY).unwrap()[1..17], &real_key);
+}
+
+#[test]
+fn review2_virtual_nv_tombstone_and_osal_nv_item_init_preserves_default() {
+    let mut server = new_server();
+    let aps_id = zigbee_znp::nv::NV_APS_LINK_KEY_TABLE;
+    let initial_entries = server.nv().entry_count();
+
+    // OSAL_NV_ITEM_INIT on virtual NV_APS_LINK_KEY_TABLE returns Success and must NOT overwrite
+    // the [16, 0, 0xFE, 0xFF, ...] default table with zeros.
+    let out = wire_dispatch(
+        &mut server,
+        SysOsalNvItemInitReq {
+            id: aps_id,
+            item_len: 82,
+            init_data: vec![0u8; 82],
+        }
+        .to_frame(),
+    );
+    assert_eq!(out.responses[0].payload, vec![ZnpStatus::Success.as_u8()]);
+    assert_eq!(server.nv().entry_count(), initial_entries);
+
+    let out = wire_dispatch(
+        &mut server,
+        SysOsalNvReadReq {
+            id: aps_id,
+            offset: 0,
+        }
+        .to_frame(),
+    );
+    let rd = SysNvReadRsp::decode(&out.responses[0].payload).unwrap();
+    assert_eq!(rd.status, ZnpStatus::Success.as_u8());
+    assert_eq!(&rd.value[0..7], &[16, 0, 0xFE, 0xFF, 0x00, 0x00, 0x00]);
+
+    // Deleting a virtual OSAL NV item tombstones it: first delete -> Success, second -> NvOperFailed.
+    let out = wire_dispatch(
+        &mut server,
+        SysOsalNvDeleteReq {
+            id: aps_id,
+            item_len: 82,
+        }
+        .to_frame(),
+    );
+    assert_eq!(out.responses[0].payload, vec![ZnpStatus::Success.as_u8()]);
+
+    let out = wire_dispatch(
+        &mut server,
+        SysOsalNvDeleteReq {
+            id: aps_id,
+            item_len: 82,
+        }
+        .to_frame(),
+    );
+    assert_eq!(
+        out.responses[0].payload,
+        vec![ZnpStatus::NvOperFailed.as_u8()]
+    );
+
+    // Tombstoned virtual item reports length 0 and NvOperFailed on read.
+    let out = wire_dispatch(&mut server, SysOsalNvLengthReq { id: aps_id }.to_frame());
+    assert_eq!(out.responses[0].payload, 0u16.to_le_bytes());
+
+    let out = wire_dispatch(
+        &mut server,
+        SysOsalNvReadReq {
+            id: aps_id,
+            offset: 0,
+        }
+        .to_frame(),
+    );
+    let rd = SysNvReadRsp::decode(&out.responses[0].payload).unwrap();
+    assert_eq!(rd.status, ZnpStatus::NvOperFailed.as_u8());
+
+    // Re-initializing after delete clears the tombstone and creates the item (NvItemUninit).
+    let out = wire_dispatch(
+        &mut server,
+        SysOsalNvItemInitReq {
+            id: aps_id,
+            item_len: 4,
+            init_data: vec![0xAA, 0xBB, 0xCC, 0xDD],
+        }
+        .to_frame(),
+    );
+    assert_eq!(
+        out.responses[0].payload,
+        vec![ZnpStatus::NvItemUninit.as_u8()]
+    );
+    let out = wire_dispatch(&mut server, SysOsalNvLengthReq { id: aps_id }.to_frame());
+    assert_eq!(out.responses[0].payload, 4u16.to_le_bytes());
+
+    // Extended virtual NV tombstone lifecycle (EX_TCLK_TABLE sub_id 0).
+    let ext_key = SysNvKeyReq {
+        sys_id: NV_SYS_ID_ZSTACK,
+        item_id: EX_TCLK_TABLE,
+        sub_id: 0,
+    };
+    let out = wire_dispatch(&mut server, ext_key.to_frame(sys_cmd::NV_DELETE));
+    assert_eq!(out.responses[0].payload, vec![ZnpStatus::Success.as_u8()]);
+    let out = wire_dispatch(&mut server, ext_key.to_frame(sys_cmd::NV_DELETE));
+    assert_eq!(
+        out.responses[0].payload,
+        vec![ZnpStatus::NvOperFailed.as_u8()]
+    );
+    let out = wire_dispatch(&mut server, ext_key.to_frame(sys_cmd::NV_LENGTH));
+    assert_eq!(out.responses[0].payload, 0u32.to_le_bytes());
+
+    // Recreate clears tombstone.
+    let out = wire_dispatch(
+        &mut server,
+        SysNvCreateReq {
+            sys_id: ext_key.sys_id,
+            item_id: ext_key.item_id,
+            sub_id: ext_key.sub_id,
+            length: 19,
+        }
+        .to_frame(),
+    );
+    assert_eq!(out.responses[0].payload, vec![ZnpStatus::Success.as_u8()]);
+    let out = wire_dispatch(&mut server, ext_key.to_frame(sys_cmd::NV_LENGTH));
+    assert_eq!(out.responses[0].payload, 19u32.to_le_bytes());
+}
+
+#[test]
+fn review2_sys_nv_create_rejects_oversized_and_ext_route_cmds_local_only() {
+    let mut server = new_server();
+
+    // SYS_NV_CREATE rejects length > MAX_NV_ITEM_LEN (4096) with NvBadItemLen instead of clamping.
+    let out = wire_dispatch(
+        &mut server,
+        SysNvCreateReq {
+            sys_id: NV_SYS_ID_ZSTACK,
+            item_id: EX_TCLK_IC_TABLE,
+            sub_id: 7,
+            length: 4097,
+        }
+        .to_frame(),
+    );
+    assert_eq!(
+        out.responses[0].payload,
+        vec![ZnpStatus::NvBadItemLen.as_u8()]
+    );
+    assert_eq!(
+        server.nv().len(NV_SYS_ID_ZSTACK, EX_TCLK_IC_TABLE, 7),
+        None
+    );
+
+    // ZDO_EXT_ROUTE_DISC and ZDO_EXT_ROUTE_CHECK reply locally with Success and emit no SendZdo.
+    for cmd1 in [zdo_cmd::EXT_ROUTE_DISC, zdo_cmd::EXT_ROUTE_CHECK] {
+        let out = wire_dispatch(
+            &mut server,
+            MtFrame::sreq(MtSubsys::Zdo, cmd1, vec![0x34, 0x12, 0x00, 0x05]),
+        );
+        assert_eq!(out.responses.len(), 1);
+        assert_eq!(out.responses[0].cmd1, cmd1);
+        assert_eq!(out.responses[0].payload, vec![ZnpStatus::Success.as_u8()]);
+        assert!(out.actions.is_empty());
     }
 }
