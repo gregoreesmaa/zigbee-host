@@ -1,0 +1,23 @@
+[workspace]
+
+[package]
+name = "esp32s3-zigbee-ncp-shim"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+description = "no_std ESP32-S3 ESP-IDF staticlib shim for the onboard Rust zigbee-ncp"
+
+[lib]
+name = "zigbee_ncp"
+crate-type = ["staticlib"]
+
+[dependencies]
+zigbee-ncp = { path = "../../crates/zigbee-ncp", features = ["ffi"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+debug = false
+panic = "abort"

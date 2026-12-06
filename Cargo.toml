@@ -1,0 +1,26 @@
+﻿[workspace]
+resolver = "2"
+members = [
+    "crates/ieee802154-core",
+    "crates/zigbee-host",
+    "crates/zigbee-znp",
+    "crates/zigbee-ncp",
+]
+exclude = [
+    "firmware/esp32s3-zigbee-ncp-shim",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/gregoreesmaa/zigbee-host"
+authors = ["Gregor Eesmaa"]
+keywords = ["zigbee", "zigbee3", "znp", "no-std", "embedded"]
+categories = ["embedded", "no-std", "network-programming"]
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = "s"

@@ -1,0 +1,30 @@
+[package]
+name = "zigbee-ncp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Clean-room no_std+alloc Zigbee 3.0 Network Co-Processor wiring Z-Stack 3.x.0 ZNP (zigbee-znp) to OpenThread Multi-IID Spinel IID 1 (zigbee-host) with C FFI"
+keywords = ["zigbee", "znp", "ncp", "spinel", "no-std"]
+categories = ["embedded", "no-std", "network-programming"]
+
+[lib]
+crate-type = ["rlib"]
+
+[features]
+default = ["ffi"]
+ffi = []
+std = []
+
+[[bin]]
+name = "zigbee-ncp-host"
+path = "src/bin/zigbee_ncp_host.rs"
+required-features = ["std"]
+
+[dependencies]
+ieee802154-core = { version = "0.1.0", path = "../ieee802154-core" }
+zigbee-host = { version = "0.1.0", path = "../zigbee-host" }
+zigbee-znp = { version = "0.1.0", path = "../zigbee-znp" }
+zeroize = { version = "1.8", default-features = false }

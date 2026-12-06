@@ -1,0 +1,528 @@
+//! Monitor & Test (MT) serial wire framing for Zigbee Network Processor (ZNP).
+//!
+//! Wire format:
+//! `SOF (0xFE) | LEN (0..=250) | CMD0 (Type[7:5] | Subsys[4:0]) | CMD1 | PAYLOAD[LEN] | FCS`
+//!
+//! Where `FCS` is the bitwise XOR of `LEN`, `CMD0`, `CMD1`, and all `PAYLOAD` bytes.
+
+use alloc::vec::Vec;
+
+/// Start-of-frame delimiter byte.
+pub const SOF: u8 = 0xFE;
+
+/// Maximum MT frame payload length in bytes.
+pub const MAX_PAYLOAD_LEN: usize = 250;
+
+/// Minimum encoded frame length (`SOF + LEN + CMD0 + CMD1 + FCS`).
+pub const MIN_FRAME_LEN: usize = 5;
+
+/// Maximum encoded frame length (`MIN_FRAME_LEN + MAX_PAYLOAD_LEN`).
+pub const MAX_FRAME_LEN: usize = MIN_FRAME_LEN + MAX_PAYLOAD_LEN;
+
+/// Framing encode/decode errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameError {
+    /// Payload exceeds [`MAX_PAYLOAD_LEN`] (250 bytes).
+    PayloadTooLong(usize),
+    /// Destination buffer is too small for the encoded frame.
+    BufferTooSmall { required: usize, available: usize },
+}
+
+/// MT command type encoded in bits `[7:5]` of `CMD0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum MtCmdType {
+    /// Poll frame (`0x00`).
+    Poll = 0x00,
+    /// Synchronous request (`0x20`).
+    Sreq = 0x20,
+    /// Asynchronous request or indication (`0x40`).
+    Areq = 0x40,
+    /// Synchronous response (`0x60`).
+    Srsp = 0x60,
+}
+
+impl MtCmdType {
+    /// Decode command type from `CMD0` byte.
+    #[inline]
+    pub const fn from_cmd0(cmd0: u8) -> Option<Self> {
+        match cmd0 & 0xE0 {
+            0x00 => Some(Self::Poll),
+            0x20 => Some(Self::Sreq),
+            0x40 => Some(Self::Areq),
+            0x60 => Some(Self::Srsp),
+            _ => None,
+        }
+    }
+
+    /// Return the shifted bits `[7:5]` representation.
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+/// MT subsystem encoded in bits `[4:0]` of `CMD0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MtSubsys {
+    /// RPC error interface (`0x00`).
+    RpcError,
+    /// System interface (`0x01`).
+    Sys,
+    /// MAC interface (`0x02`).
+    Mac,
+    /// NWK interface (`0x03`).
+    Nwk,
+    /// Application Framework (`0x04`).
+    Af,
+    /// Zigbee Device Object (`0x05`).
+    Zdo,
+    /// Simple API (`0x06`).
+    Sapi,
+    /// Utility interface (`0x07`).
+    Util,
+    /// Application Configuration / BDB (`0x0F`).
+    AppCnf,
+    /// Any other 5-bit subsystem identifier.
+    Unknown(u8),
+}
+
+impl MtSubsys {
+    /// Decode subsystem from the lower 5 bits of `CMD0`.
+    #[inline]
+    pub const fn from_cmd0(cmd0: u8) -> Self {
+        Self::from_u8(cmd0 & 0x1F)
+    }
+
+    /// Decode subsystem from a raw 5-bit value.
+    #[inline]
+    pub const fn from_u8(raw: u8) -> Self {
+        match raw & 0x1F {
+            0x00 => Self::RpcError,
+            0x01 => Self::Sys,
+            0x02 => Self::Mac,
+            0x03 => Self::Nwk,
+            0x04 => Self::Af,
+            0x05 => Self::Zdo,
+            0x06 => Self::Sapi,
+            0x07 => Self::Util,
+            0x0F => Self::AppCnf,
+            other => Self::Unknown(other),
+        }
+    }
+
+    /// Encode subsystem as its 5-bit integer value.
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::RpcError => 0x00,
+            Self::Sys => 0x01,
+            Self::Mac => 0x02,
+            Self::Nwk => 0x03,
+            Self::Af => 0x04,
+            Self::Zdo => 0x05,
+            Self::Sapi => 0x06,
+            Self::Util => 0x07,
+            Self::AppCnf => 0x0F,
+            Self::Unknown(v) => v & 0x1F,
+        }
+    }
+}
+
+/// Decoded or outgoing MT serial frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MtFrame {
+    pub cmd_type: MtCmdType,
+    pub subsys: MtSubsys,
+    pub cmd1: u8,
+    pub payload: Vec<u8>,
+}
+
+impl MtFrame {
+    /// Construct a new MT frame.
+    #[inline]
+    pub fn new(cmd_type: MtCmdType, subsys: MtSubsys, cmd1: u8, payload: Vec<u8>) -> Self {
+        Self {
+            cmd_type,
+            subsys,
+            cmd1,
+            payload,
+        }
+    }
+
+    /// Construct a synchronous request frame (`SREQ`).
+    #[inline]
+    pub fn sreq(subsys: MtSubsys, cmd1: u8, payload: Vec<u8>) -> Self {
+        Self::new(MtCmdType::Sreq, subsys, cmd1, payload)
+    }
+
+    /// Construct a synchronous response frame (`SRSP`).
+    #[inline]
+    pub fn srsp(subsys: MtSubsys, cmd1: u8, payload: Vec<u8>) -> Self {
+        Self::new(MtCmdType::Srsp, subsys, cmd1, payload)
+    }
+
+    /// Construct an asynchronous request or indication frame (`AREQ`).
+    #[inline]
+    pub fn areq(subsys: MtSubsys, cmd1: u8, payload: Vec<u8>) -> Self {
+        Self::new(MtCmdType::Areq, subsys, cmd1, payload)
+    }
+
+    /// Compute the `CMD0` header byte.
+    #[inline]
+    pub const fn cmd0(&self) -> u8 {
+        self.cmd_type.as_u8() | self.subsys.as_u8()
+    }
+
+    /// Return total wire-encoded frame length in bytes.
+    #[inline]
+    pub fn encoded_len(&self) -> usize {
+        self.payload.len().saturating_add(MIN_FRAME_LEN)
+    }
+
+    /// Encode this frame into `out`, returning the number of bytes written.
+    pub fn encode_into(&self, out: &mut [u8]) -> Result<usize, FrameError> {
+        let payload_len = self.payload.len();
+        if payload_len > MAX_PAYLOAD_LEN {
+            return Err(FrameError::PayloadTooLong(payload_len));
+        }
+        let total = payload_len + MIN_FRAME_LEN;
+        if out.len() < total {
+            return Err(FrameError::BufferTooSmall {
+                required: total,
+                available: out.len(),
+            });
+        }
+
+        let len_u8 = payload_len as u8;
+        let cmd0 = self.cmd0();
+        let mut fcs = len_u8 ^ cmd0 ^ self.cmd1;
+        for &b in &self.payload {
+            fcs ^= b;
+        }
+
+        out[0] = SOF;
+        out[1] = len_u8;
+        out[2] = cmd0;
+        out[3] = self.cmd1;
+        out[4..4 + payload_len].copy_from_slice(&self.payload);
+        out[4 + payload_len] = fcs;
+
+        Ok(total)
+    }
+
+    /// Fallible allocation-backed frame encoding.
+    pub fn try_encode(&self) -> Result<Vec<u8>, FrameError> {
+        let payload_len = self.payload.len();
+        if payload_len > MAX_PAYLOAD_LEN {
+            return Err(FrameError::PayloadTooLong(payload_len));
+        }
+        let mut buf = alloc::vec![0u8; payload_len + MIN_FRAME_LEN];
+        self.encode_into(&mut buf)?;
+        Ok(buf)
+    }
+
+    /// Infallible wire encoding into a freshly allocated `Vec<u8>`.
+    ///
+    /// If `self.payload.len() > MAX_PAYLOAD_LEN`, the payload is truncated to
+    /// [`MAX_PAYLOAD_LEN`] bytes so this method never panics.
+    pub fn encode(&self) -> Vec<u8> {
+        let payload_len = self.payload.len().min(MAX_PAYLOAD_LEN);
+        let len_u8 = payload_len as u8;
+        let cmd0 = self.cmd0();
+        let mut fcs = len_u8 ^ cmd0 ^ self.cmd1;
+
+        let mut buf = Vec::with_capacity(payload_len + MIN_FRAME_LEN);
+        buf.push(SOF);
+        buf.push(len_u8);
+        buf.push(cmd0);
+        buf.push(self.cmd1);
+        for &b in &self.payload[..payload_len] {
+            fcs ^= b;
+            buf.push(b);
+        }
+        buf.push(fcs);
+        buf
+    }
+}
+
+/// Compute XOR frame check sequence over `len`, `cmd0`, `cmd1`, and `payload`.
+#[inline]
+pub fn compute_fcs(len: u8, cmd0: u8, cmd1: u8, payload: &[u8]) -> u8 {
+    let mut fcs = len ^ cmd0 ^ cmd1;
+    for &b in payload {
+        fcs ^= b;
+    }
+    fcs
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DecoderState {
+    WaitSof,
+    ReadLen,
+    ReadCmd0,
+    ReadCmd1,
+    ReadPayload,
+    ReadFcs,
+}
+
+/// Zero-panic streaming MT frame decoder with automatic resynchronization.
+///
+/// Accepts arbitrary byte chunks or single bytes. On invalid length, invalid
+/// `CMD0` type, or FCS mismatch, the decoder searches the buffered bytes for
+/// an embedded `SOF` (`0xFE`) and replays from there so a valid frame closely
+/// following corrupted data is not lost.
+#[derive(Debug, Clone)]
+pub struct MtFrameDecoder {
+    state: DecoderState,
+    expected_len: usize,
+    cmd0: u8,
+    cmd1: u8,
+    fcs: u8,
+    payload: Vec<u8>,
+    /// Raw bytes accumulated since the current SOF (excluding the leading SOF)
+    /// for lossless resynchronization on error.
+    raw_since_sof: Vec<u8>,
+    bad_fcs_count: u64,
+    resync_count: u64,
+}
+
+impl Default for MtFrameDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MtFrameDecoder {
+    /// Create a new streaming decoder.
+    pub fn new() -> Self {
+        Self {
+            state: DecoderState::WaitSof,
+            expected_len: 0,
+            cmd0: 0,
+            cmd1: 0,
+            fcs: 0,
+            payload: Vec::new(),
+            raw_since_sof: Vec::new(),
+            bad_fcs_count: 0,
+            resync_count: 0,
+        }
+    }
+
+    /// Reset parser state, discarding any partial frame.
+    pub fn reset(&mut self) {
+        self.state = DecoderState::WaitSof;
+        self.expected_len = 0;
+        self.cmd0 = 0;
+        self.cmd1 = 0;
+        self.fcs = 0;
+        self.payload.clear();
+        self.raw_since_sof.clear();
+    }
+
+    /// Number of frames rejected due to an invalid FCS.
+    #[inline]
+    pub const fn bad_fcs_count(&self) -> u64 {
+        self.bad_fcs_count
+    }
+
+    /// Number of resynchronization events triggered by invalid headers or bad FCS.
+    #[inline]
+    pub const fn resync_count(&self) -> u64 {
+        self.resync_count
+    }
+
+    /// Feed a single byte into the decoder.
+    pub fn push_byte(&mut self, byte: u8) -> Option<MtFrame> {
+        let mut out = Vec::new();
+        self.feed_byte_into(byte, &mut out);
+        out.into_iter().next()
+    }
+
+    /// Feed a slice of bytes into the decoder, returning all complete valid frames.
+    pub fn feed(&mut self, bytes: &[u8]) -> Vec<MtFrame> {
+        let mut frames = Vec::new();
+        for &b in bytes {
+            self.feed_byte_into(b, &mut frames);
+        }
+        frames
+    }
+
+    fn feed_byte_into(&mut self, byte: u8, out: &mut Vec<MtFrame>) {
+        match self.state {
+            DecoderState::WaitSof => {
+                if byte == SOF {
+                    self.raw_since_sof.clear();
+                    self.state = DecoderState::ReadLen;
+                }
+            }
+            DecoderState::ReadLen => {
+                if usize::from(byte) > MAX_PAYLOAD_LEN {
+                    self.resync_count = self.resync_count.saturating_add(1);
+                    if byte == SOF {
+                        // Treat this byte as a fresh SOF.
+                        self.raw_since_sof.clear();
+                        self.state = DecoderState::ReadLen;
+                    } else {
+                        self.reset();
+                    }
+                } else {
+                    self.raw_since_sof.push(byte);
+                    self.expected_len = usize::from(byte);
+                    self.fcs = byte;
+                    self.state = DecoderState::ReadCmd0;
+                }
+            }
+            DecoderState::ReadCmd0 => {
+                self.raw_since_sof.push(byte);
+                if MtCmdType::from_cmd0(byte).is_none() {
+                    self.resync_count = self.resync_count.saturating_add(1);
+                    self.resync_from_buffer(out);
+                } else {
+                    self.cmd0 = byte;
+                    self.fcs ^= byte;
+                    self.state = DecoderState::ReadCmd1;
+                }
+            }
+            DecoderState::ReadCmd1 => {
+                self.raw_since_sof.push(byte);
+                self.cmd1 = byte;
+                self.fcs ^= byte;
+                self.payload.clear();
+                if self.expected_len == 0 {
+                    self.state = DecoderState::ReadFcs;
+                } else {
+                    self.payload.reserve(self.expected_len);
+                    self.state = DecoderState::ReadPayload;
+                }
+            }
+            DecoderState::ReadPayload => {
+                self.raw_since_sof.push(byte);
+                self.fcs ^= byte;
+                self.payload.push(byte);
+                if self.payload.len() >= self.expected_len {
+                    self.state = DecoderState::ReadFcs;
+                }
+            }
+            DecoderState::ReadFcs => {
+                self.raw_since_sof.push(byte);
+                if byte == self.fcs {
+                    if let Some(cmd_type) = MtCmdType::from_cmd0(self.cmd0) {
+                        let subsys = MtSubsys::from_cmd0(self.cmd0);
+                        let payload = core::mem::take(&mut self.payload);
+                        let frame = MtFrame::new(cmd_type, subsys, self.cmd1, payload);
+                        self.reset();
+                        out.push(frame);
+                        return;
+                    }
+                }
+                self.bad_fcs_count = self.bad_fcs_count.saturating_add(1);
+                self.resync_count = self.resync_count.saturating_add(1);
+                self.resync_from_buffer(out);
+            }
+        }
+    }
+
+    /// Search `raw_since_sof` for an embedded `SOF` and replay any trailing bytes.
+    fn resync_from_buffer(&mut self, out: &mut Vec<MtFrame>) {
+        let mut replay = core::mem::take(&mut self.raw_since_sof);
+        self.reset();
+        if let Some(pos) = replay.iter().position(|&b| b == SOF) {
+            let tail: Vec<u8> = replay.drain(pos..).collect();
+            for b in tail {
+                self.feed_byte_into(b, out);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn roundtrip_encode_decode_empty_payload() {
+        let frame = MtFrame::sreq(MtSubsys::Sys, 0x01, Vec::new());
+        let encoded = frame.encode();
+        assert_eq!(encoded, vec![0xFE, 0x00, 0x21, 0x01, 0x20]);
+
+        let mut dec = MtFrameDecoder::new();
+        let decoded = dec.feed(&encoded);
+        assert_eq!(decoded, vec![frame]);
+        assert_eq!(dec.bad_fcs_count(), 0);
+        assert_eq!(dec.resync_count(), 0);
+    }
+
+    #[test]
+    fn roundtrip_max_250_byte_payload() {
+        let payload: Vec<u8> = (0..MAX_PAYLOAD_LEN)
+            .map(|i| (i as u8).wrapping_mul(3))
+            .collect();
+        let frame = MtFrame::areq(MtSubsys::Af, 0x81, payload);
+        let mut buf = [0u8; MAX_FRAME_LEN];
+        let written = frame.encode_into(&mut buf).expect("max payload fits");
+        assert_eq!(written, MAX_FRAME_LEN);
+
+        // Byte-by-byte fragmented feed.
+        let mut dec = MtFrameDecoder::new();
+        let mut got = None;
+        for (idx, &b) in buf[..written].iter().enumerate() {
+            let res = dec.push_byte(b);
+            if idx + 1 < written {
+                assert!(res.is_none());
+            } else {
+                got = res;
+            }
+        }
+        assert_eq!(got, Some(frame));
+    }
+
+    #[test]
+    fn reject_oversized_payload_in_encode_into() {
+        let frame = MtFrame::sreq(MtSubsys::Af, 0x01, vec![0xAA; MAX_PAYLOAD_LEN + 1]);
+        let mut buf = [0u8; 300];
+        assert_eq!(
+            frame.encode_into(&mut buf),
+            Err(FrameError::PayloadTooLong(MAX_PAYLOAD_LEN + 1))
+        );
+    }
+
+    #[test]
+    fn resync_on_garbage_and_bad_fcs() {
+        let good1 = MtFrame::sreq(MtSubsys::Sys, 0x02, Vec::new());
+        let good2 = MtFrame::srsp(MtSubsys::Sys, 0x01, vec![0x79, 0x01]);
+
+        let mut bad = good1.encode();
+        // Flip FCS byte.
+        *bad.last_mut().unwrap() ^= 0xFF;
+
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&[0x00, 0x55, 0xAA, 0xFE, 0xFF]); // garbage + bad len (0xFF > 250)
+        stream.extend_from_slice(&bad); // bad FCS frame
+        stream.extend_from_slice(&good1.encode());
+        stream.extend_from_slice(&[0x12, 0x34]); // inter-frame noise
+        stream.extend_from_slice(&good2.encode());
+
+        let mut dec = MtFrameDecoder::new();
+        let frames = dec.feed(&stream);
+        assert_eq!(frames, vec![good1, good2]);
+        assert_eq!(dec.bad_fcs_count(), 1);
+        assert!(dec.resync_count() >= 2);
+    }
+
+    #[test]
+    fn resync_recovers_frame_embedded_after_truncated_header() {
+        let valid = MtFrame::sreq(MtSubsys::Sys, 0x01, Vec::new());
+        // Start a fake frame with LEN=10, then immediately embed a real valid frame.
+        let mut stream = vec![SOF, 0x0A, 0x21, 0x01];
+        stream.extend_from_slice(&valid.encode());
+        // Pad enough bytes so the fake 10-byte frame finishes and fails FCS, triggering replay.
+        stream.extend_from_slice(&[0x00; 8]);
+
+        let mut dec = MtFrameDecoder::new();
+        let frames = dec.feed(&stream);
+        assert_eq!(frames, vec![valid]);
+        assert_eq!(dec.bad_fcs_count(), 1);
+    }
+}

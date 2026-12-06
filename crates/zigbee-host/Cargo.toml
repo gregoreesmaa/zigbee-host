@@ -1,0 +1,21 @@
+[package]
+name = "zigbee-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+readme = "../../README.md"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["ieee802154", "thread", "zigbee", "spinel", "no-std"]
+categories = ["embedded", "no-std", "network-programming", "hardware-support"]
+description = "Pure-Rust no_std+alloc Zigbee PRO Coordinator Host speaking OpenThread Multi-IID Spinel (IID 1) with NWK/APS CCM* security and Multi-PAN Storm Shaper"
+
+[features]
+default = []
+std = []
+
+[dependencies]
+ieee802154-core = { version = "0.1.0", path = "../ieee802154-core" }
+subtle = { version = "2.6", default-features = false }
+zeroize = { version = "1.8", default-features = false }
