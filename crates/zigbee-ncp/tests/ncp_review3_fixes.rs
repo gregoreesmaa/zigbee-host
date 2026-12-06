@@ -155,7 +155,11 @@ fn unicast_permit_join_to_router_sends_ota_0x0036_without_fabricating_coord_rsp(
     assert_eq!(aps.delivery_mode, ApsDeliveryMode::Unicast);
     assert_eq!(aps.profile_id, Some(PROFILE_ZDO));
     assert_eq!(aps.cluster_id, Some(0x0036));
-    assert_eq!(zdo.len(), 3, "ZDO Mgmt_Permit_Joining_req is [tsn, dur, tc_sig]");
+    assert_eq!(
+        zdo.len(),
+        3,
+        "ZDO Mgmt_Permit_Joining_req is [tsn, dur, tc_sig]"
+    );
     assert_eq!(zdo[1], 120);
     assert_eq!(zdo[2], 0x01);
 
@@ -239,12 +243,7 @@ fn ffi_nv_store_strict_esp_idf_invalid_length_fallback() {
         }
     }
 
-    unsafe extern "C" fn mock_len(
-        ctx: *mut c_void,
-        sys_id: u8,
-        item_id: u16,
-        sub_id: u16,
-    ) -> i32 {
+    unsafe extern "C" fn mock_len(ctx: *mut c_void, sys_id: u8, item_id: u16, sub_id: u16) -> i32 {
         let nv = unsafe { &mut *(ctx as *mut StrictEspNv) };
         nv.len_calls += 1;
         match nv.items.get(&(sys_id, item_id, sub_id)) {
@@ -296,7 +295,11 @@ fn ffi_nv_store_strict_esp_idf_invalid_length_fallback() {
     let rsp_frames0 = decode_znp_frames(ncp.drain_znp_tx());
     let srsp0 = rsp_frames0
         .iter()
-        .find(|f| f.cmd_type == MtCmdType::Srsp && f.subsys == MtSubsys::Sys && f.cmd1 == sys_cmd::OSAL_NV_READ)
+        .find(|f| {
+            f.cmd_type == MtCmdType::Srsp
+                && f.subsys == MtSubsys::Sys
+                && f.cmd1 == sys_cmd::OSAL_NV_READ
+        })
         .expect("expected SRSP SYS_OSAL_NV_READ (offset 0)");
     assert_eq!(srsp0.payload[0], ZnpStatus::Success.as_u8());
     let len0 = srsp0.payload[1] as usize;
@@ -311,10 +314,17 @@ fn ffi_nv_store_strict_esp_idf_invalid_length_fallback() {
     let rsp_frames200 = decode_znp_frames(ncp.drain_znp_tx());
     let srsp200 = rsp_frames200
         .iter()
-        .find(|f| f.cmd_type == MtCmdType::Srsp && f.subsys == MtSubsys::Sys && f.cmd1 == sys_cmd::OSAL_NV_READ)
+        .find(|f| {
+            f.cmd_type == MtCmdType::Srsp
+                && f.subsys == MtSubsys::Sys
+                && f.cmd1 == sys_cmd::OSAL_NV_READ
+        })
         .expect("expected SRSP SYS_OSAL_NV_READ (offset 200)");
     assert_eq!(srsp200.payload[0], ZnpStatus::Success.as_u8());
     let len200 = srsp200.payload[1] as usize;
-    assert_eq!(len200, 100, "remaining 100 bytes from offset 200 of 300 B item");
+    assert_eq!(
+        len200, 100,
+        "remaining 100 bytes from offset 200 of 300 B item"
+    );
     assert_eq!(&srsp200.payload[2..2 + len200], &large_osal[200..300]);
 }

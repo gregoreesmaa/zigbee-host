@@ -46,7 +46,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Run workspace test suite
-        run: cargo test --workspace
+        run: cargo test --workspace --all-features
 
   no_std:
     name: no_std & ARMv8-M Cross-Check
@@ -60,9 +60,11 @@ jobs:
       - name: Check host no_std (no default features)
         run: |
           cargo check --no-default-features -p ieee802154-core
+          cargo check --no-default-features --features small-crc -p ieee802154-core
           cargo check --no-default-features -p zigbee-host
           cargo check --no-default-features -p zigbee-znp
           cargo check --no-default-features -p zigbee-ncp
+          cargo check --no-default-features --features ffi -p zigbee-ncp
       - name: Cross-check thumbv8m.main-none-eabihf (no_std)
         run: |
           cargo check --target thumbv8m.main-none-eabihf --no-default-features \

@@ -41,15 +41,14 @@ pub mod nwk_layer {
         build_link_status_cmd, build_mtorr_cmd, build_network_status_cmd, build_rejoin_request_cmd,
         build_rejoin_response_cmd, build_route_reply_cmd, build_route_request_cmd,
         encode_zigbee_beacon_payload, end_device_timeout_secs, is_green_power_nwk_fcf,
-        is_interpan_nwk_fcf, parse_end_device_timeout_req_cmd,
-        parse_end_device_timeout_rsp_cmd, parse_leave_cmd, parse_link_status_cmd,
-        parse_network_status_cmd, parse_rejoin_request_cmd, parse_rejoin_response_cmd,
-        parse_route_reply_cmd, parse_route_request_cmd, parse_zigbee_beacon_payload, DeviceType,
-        EndDeviceTimeoutReqCmd, EndDeviceTimeoutRspCmd, LeaveCmd, LinkStatusEntry, NeighborEntry,
-        NeighborTable, NetworkStatusCmd, NwkDiscoverRoute, NwkError, NwkFrameControl, NwkFrameType,
-        NwkHeader, RejoinRequestCmd, RejoinResponseCmd, RouteReplyCmd, RouteRequestCmd,
-        SourceRouteCache, SourceRouteSubframe, ZigbeeBeaconPayload,
-        ED_TIMEOUT_PARENT_END_DEVICE_TIMEOUT_REQ_KEEPALIVE,
+        is_interpan_nwk_fcf, parse_end_device_timeout_req_cmd, parse_end_device_timeout_rsp_cmd,
+        parse_leave_cmd, parse_link_status_cmd, parse_network_status_cmd, parse_rejoin_request_cmd,
+        parse_rejoin_response_cmd, parse_route_reply_cmd, parse_route_request_cmd,
+        parse_zigbee_beacon_payload, DeviceType, EndDeviceTimeoutReqCmd, EndDeviceTimeoutRspCmd,
+        LeaveCmd, LinkStatusEntry, NeighborEntry, NeighborTable, NetworkStatusCmd,
+        NwkDiscoverRoute, NwkError, NwkFrameControl, NwkFrameType, NwkHeader, RejoinRequestCmd,
+        RejoinResponseCmd, RouteReplyCmd, RouteRequestCmd, SourceRouteCache, SourceRouteSubframe,
+        ZigbeeBeaconPayload, ED_TIMEOUT_PARENT_END_DEVICE_TIMEOUT_REQ_KEEPALIVE,
         ED_TIMEOUT_PARENT_MAC_DATA_POLL_KEEPALIVE, ED_TIMEOUT_STATUS_INCORRECT_VALUE,
         ED_TIMEOUT_STATUS_SUCCESS, LINK_STATUS_MAX_ENTRIES, LINK_STATUS_MAX_MISSED,
         LINK_STATUS_PERIOD_US, MAX_END_DEVICE_CHILDREN, MAX_SOURCE_ROUTES_PER_DEST,
@@ -67,17 +66,17 @@ pub mod aps {
     pub use crate::aps_zcl::{
         build_aps_ack_into, build_aps_tunnel_data, build_zcl_read_attributes,
         build_zcl_read_attributes_response, parse_aps_tunnel_data, parse_zcl_read_attributes,
-        parse_zcl_read_attributes_response, scan_zcl_read_attr_rsp_on_off, scan_zcl_report_on_off, ApsDeliveryMode, ApsDupTable, ApsFrameType, ApsHeader,
-        ApsTunnelData, ApsZclError, AttributeReport, MoveToLevelWithOnOff, OnOffCmd,
-        ReadAttributeStatusRecord, ReportingConfig, ZclDirection, ZclFrameType, ZclHeader,
-        ZclValue, APS_CMD_TUNNEL_DATA, APS_DUP_TTL_US, APS_STATUS_SECURITY_FAIL,
-        APS_STATUS_SUCCESS, CLUSTER_COLOR_CONTROL, CLUSTER_GREEN_POWER, CLUSTER_GROUPS,
-        CLUSTER_LEVEL_CONTROL, CLUSTER_ON_OFF, CLUSTER_TOUCHLINK, ENDPOINT_GREEN_POWER, PROFILE_GP,
-        PROFILE_HA, PROFILE_ZDO, PROFILE_ZLL, REPORTING_DISABLED_INTERVAL, ZCL_ATTR_ON_OFF,
-        ZCL_CMD_COLOR_MOVE_TO_COLOR, ZCL_CMD_COLOR_MOVE_TO_COLOR_TEMPERATURE,
-        ZCL_CMD_COLOR_MOVE_TO_HUE_AND_SATURATION, ZCL_CMD_LEVEL_MOVE_TO_LEVEL,
-        ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF, ZCL_CMD_READ_ATTRIBUTES,
-        ZCL_CMD_READ_ATTRIBUTES_RESPONSE, ZCL_STATUS_SUCCESS,
+        parse_zcl_read_attributes_response, scan_zcl_read_attr_rsp_on_off, scan_zcl_report_on_off,
+        ApsDeliveryMode, ApsDupTable, ApsFrameType, ApsHeader, ApsTunnelData, ApsZclError,
+        AttributeReport, MoveToLevelWithOnOff, OnOffCmd, ReadAttributeStatusRecord,
+        ReportingConfig, ZclDirection, ZclFrameType, ZclHeader, ZclValue, APS_CMD_TUNNEL_DATA,
+        APS_DUP_TTL_US, APS_STATUS_SECURITY_FAIL, APS_STATUS_SUCCESS, CLUSTER_COLOR_CONTROL,
+        CLUSTER_GREEN_POWER, CLUSTER_GROUPS, CLUSTER_LEVEL_CONTROL, CLUSTER_ON_OFF,
+        CLUSTER_TOUCHLINK, ENDPOINT_GREEN_POWER, PROFILE_GP, PROFILE_HA, PROFILE_ZDO, PROFILE_ZLL,
+        REPORTING_DISABLED_INTERVAL, ZCL_ATTR_ON_OFF, ZCL_CMD_COLOR_MOVE_TO_COLOR,
+        ZCL_CMD_COLOR_MOVE_TO_COLOR_TEMPERATURE, ZCL_CMD_COLOR_MOVE_TO_HUE_AND_SATURATION,
+        ZCL_CMD_LEVEL_MOVE_TO_LEVEL, ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF,
+        ZCL_CMD_READ_ATTRIBUTES, ZCL_CMD_READ_ATTRIBUTES_RESPONSE, ZCL_STATUS_SUCCESS,
     };
 }
 
@@ -108,17 +107,17 @@ pub mod zdo {
     pub use crate::aps_zcl::{
         build_mgmt_lqi_req, build_mgmt_rtg_req, build_node_desc_req, build_power_desc_req,
         build_zdo_mgmt_permit_joining_req, parse_match_desc_req_header, parse_mgmt_lqi_req,
-        parse_mgmt_rtg_req,
-        parse_node_desc_req, parse_power_desc_req, parse_zdo_mgmt_permit_joining_req, ActiveEpRsp,
-        AddrRsp, DeviceAnnce, IeeeAddrReq, MatchDescReq, MatchDescRsp, MgmtLqiNeighborEntry,
-        MgmtLqiRsp, MgmtRtgEntry, MgmtRtgRsp, NodeDescRsp, NodeDescriptor, NwkAddrReq,
-        PowerDescRsp, SimpleDescRsp, SimpleDescriptor, COORDINATOR_POWER_DESC,
-        MGMT_LQI_MAX_ENTRIES_PER_RSP, MGMT_RTG_MAX_ENTRIES_PER_RSP, PROFILE_ZDO, ZDO_ACTIVE_EP_REQ,
-        ZDO_ACTIVE_EP_RSP, ZDO_CLUSTER_MGMT_PERMIT_JOINING_REQ, ZDO_IEEE_ADDR_REQ,
-        ZDO_IEEE_ADDR_RSP, ZDO_MATCH_DESC_REQ, ZDO_MATCH_DESC_RSP, ZDO_MGMT_LQI_REQ,
-        ZDO_MGMT_LQI_RSP, ZDO_MGMT_RTG_REQ, ZDO_MGMT_RTG_RSP, ZDO_NODE_DESC_REQ, ZDO_NODE_DESC_RSP,
-        ZDO_NWK_ADDR_REQ, ZDO_NWK_ADDR_RSP, ZDO_POWER_DESC_REQ, ZDO_POWER_DESC_RSP,
-        ZDO_SIMPLE_DESC_REQ, ZDO_SIMPLE_DESC_RSP, ZDO_STATUS_INVALID_EP, ZDO_STATUS_SUCCESS,
+        parse_mgmt_rtg_req, parse_node_desc_req, parse_power_desc_req,
+        parse_zdo_mgmt_permit_joining_req, ActiveEpRsp, AddrRsp, DeviceAnnce, IeeeAddrReq,
+        MatchDescReq, MatchDescRsp, MgmtLqiNeighborEntry, MgmtLqiRsp, MgmtRtgEntry, MgmtRtgRsp,
+        NodeDescRsp, NodeDescriptor, NwkAddrReq, PowerDescRsp, SimpleDescRsp, SimpleDescriptor,
+        COORDINATOR_POWER_DESC, MGMT_LQI_MAX_ENTRIES_PER_RSP, MGMT_RTG_MAX_ENTRIES_PER_RSP,
+        PROFILE_ZDO, ZDO_ACTIVE_EP_REQ, ZDO_ACTIVE_EP_RSP, ZDO_CLUSTER_MGMT_PERMIT_JOINING_REQ,
+        ZDO_IEEE_ADDR_REQ, ZDO_IEEE_ADDR_RSP, ZDO_MATCH_DESC_REQ, ZDO_MATCH_DESC_RSP,
+        ZDO_MGMT_LQI_REQ, ZDO_MGMT_LQI_RSP, ZDO_MGMT_RTG_REQ, ZDO_MGMT_RTG_RSP, ZDO_NODE_DESC_REQ,
+        ZDO_NODE_DESC_RSP, ZDO_NWK_ADDR_REQ, ZDO_NWK_ADDR_RSP, ZDO_POWER_DESC_REQ,
+        ZDO_POWER_DESC_RSP, ZDO_SIMPLE_DESC_REQ, ZDO_SIMPLE_DESC_RSP, ZDO_STATUS_INVALID_EP,
+        ZDO_STATUS_SUCCESS,
     };
 }
 
@@ -145,17 +144,17 @@ pub use aps_zcl::{
     CLUSTER_COLOR_CONTROL, CLUSTER_GROUPS, CLUSTER_LEVEL_CONTROL, CLUSTER_ON_OFF,
     CLUSTER_TOUCHLINK, COORDINATOR_POWER_DESC, MGMT_LQI_MAX_ENTRIES_PER_RSP,
     MGMT_RTG_MAX_ENTRIES_PER_RSP, PROFILE_HA, PROFILE_ZDO, PROFILE_ZLL,
-    REPORTING_DISABLED_INTERVAL, REQUEST_KEY_TYPE_TC_LINK_KEY,
-    TRANSPORT_KEY_TYPE_TC_LINK_KEY, ZCL_ATTR_ON_OFF, ZCL_CMD_COLOR_MOVE_TO_COLOR,
-    ZCL_CMD_COLOR_MOVE_TO_COLOR_TEMPERATURE, ZCL_CMD_COLOR_MOVE_TO_HUE_AND_SATURATION,
-    ZCL_CMD_LEVEL_MOVE_TO_LEVEL, ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF, ZCL_CMD_READ_ATTRIBUTES,
-    ZCL_CMD_READ_ATTRIBUTES_RESPONSE, ZCL_STATUS_SUCCESS,
-    ZDO_ACTIVE_EP_REQ, ZDO_ACTIVE_EP_RSP, ZDO_CLUSTER_MGMT_PERMIT_JOINING_REQ, ZDO_IEEE_ADDR_REQ,
-    ZDO_IEEE_ADDR_RSP, ZDO_MATCH_DESC_REQ, ZDO_MATCH_DESC_RSP, ZDO_MGMT_LQI_REQ, ZDO_MGMT_LQI_RSP,
-    ZDO_MGMT_RTG_REQ, ZDO_MGMT_RTG_RSP, ZDO_NODE_DESC_REQ, ZDO_NODE_DESC_RSP, ZDO_NWK_ADDR_REQ,
-    ZDO_NWK_ADDR_RSP, ZDO_POWER_DESC_REQ, ZDO_POWER_DESC_RSP, ZDO_SIMPLE_DESC_REQ,
-    ZDO_SIMPLE_DESC_RSP, ZDO_STATUS_INVALID_EP, ZDO_STATUS_SUCCESS, ZIGBEE_ALLIANCE_09_KEY,
-    ZIGBEE_ALLIANCE_09_KEY_LOAD_KEY, ZIGBEE_ALLIANCE_09_KEY_TRANSPORT_KEY,
+    REPORTING_DISABLED_INTERVAL, REQUEST_KEY_TYPE_TC_LINK_KEY, TRANSPORT_KEY_TYPE_TC_LINK_KEY,
+    ZCL_ATTR_ON_OFF, ZCL_CMD_COLOR_MOVE_TO_COLOR, ZCL_CMD_COLOR_MOVE_TO_COLOR_TEMPERATURE,
+    ZCL_CMD_COLOR_MOVE_TO_HUE_AND_SATURATION, ZCL_CMD_LEVEL_MOVE_TO_LEVEL,
+    ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF, ZCL_CMD_READ_ATTRIBUTES,
+    ZCL_CMD_READ_ATTRIBUTES_RESPONSE, ZCL_STATUS_SUCCESS, ZDO_ACTIVE_EP_REQ, ZDO_ACTIVE_EP_RSP,
+    ZDO_CLUSTER_MGMT_PERMIT_JOINING_REQ, ZDO_IEEE_ADDR_REQ, ZDO_IEEE_ADDR_RSP, ZDO_MATCH_DESC_REQ,
+    ZDO_MATCH_DESC_RSP, ZDO_MGMT_LQI_REQ, ZDO_MGMT_LQI_RSP, ZDO_MGMT_RTG_REQ, ZDO_MGMT_RTG_RSP,
+    ZDO_NODE_DESC_REQ, ZDO_NODE_DESC_RSP, ZDO_NWK_ADDR_REQ, ZDO_NWK_ADDR_RSP, ZDO_POWER_DESC_REQ,
+    ZDO_POWER_DESC_RSP, ZDO_SIMPLE_DESC_REQ, ZDO_SIMPLE_DESC_RSP, ZDO_STATUS_INVALID_EP,
+    ZDO_STATUS_SUCCESS, ZIGBEE_ALLIANCE_09_KEY, ZIGBEE_ALLIANCE_09_KEY_LOAD_KEY,
+    ZIGBEE_ALLIANCE_09_KEY_TRANSPORT_KEY,
 };
 pub use green_power::{
     build_gp_nonce, decrypt_gp_frame_into, encode_gp_frame_into, encrypt_gp_frame_into,
@@ -178,22 +177,21 @@ pub use nwk::{
     decrypt_nwk_frame, decrypt_nwk_frame_into, decrypt_nwk_frame_with_cipher,
     encode_zigbee_beacon_payload, encrypt_nwk_frame, encrypt_nwk_frame_into,
     encrypt_nwk_frame_with_cipher, end_device_timeout_secs, is_green_power_nwk_fcf,
-    is_interpan_nwk_fcf, parse_end_device_timeout_req_cmd,
-    parse_end_device_timeout_rsp_cmd, parse_leave_cmd, parse_link_status_cmd,
-    parse_network_status_cmd, parse_rejoin_request_cmd, parse_rejoin_response_cmd,
-    parse_route_reply_cmd, parse_route_request_cmd, parse_zigbee_beacon_payload, DeviceType,
-    EndDeviceTimeoutReqCmd, EndDeviceTimeoutRspCmd, LeaveCmd, LinkStatusEntry, NeighborEntry,
-    NeighborTable, NetworkStatusCmd, NwkAuxSecHeader, NwkDiscoverRoute, NwkError, NwkFrameControl,
-    NwkFrameType, NwkHeader, RejoinRequestCmd, RejoinResponseCmd, RouteReplyCmd, RouteRequestCmd,
-    SourceRouteCache, SourceRouteSubframe, ZigbeeBeaconPayload, ZigbeeKeyType,
-    ED_TIMEOUT_PARENT_END_DEVICE_TIMEOUT_REQ_KEEPALIVE, ED_TIMEOUT_PARENT_MAC_DATA_POLL_KEEPALIVE,
-    ED_TIMEOUT_STATUS_INCORRECT_VALUE, ED_TIMEOUT_STATUS_SUCCESS, LINK_STATUS_MAX_ENTRIES,
-    LINK_STATUS_MAX_MISSED, LINK_STATUS_PERIOD_US, MAX_END_DEVICE_CHILDREN,
-    MAX_SOURCE_ROUTES_PER_DEST, MAX_SOURCE_ROUTE_HOPS, NWK_CMD_END_DEVICE_TIMEOUT_REQ,
-    NWK_CMD_END_DEVICE_TIMEOUT_RSP, NWK_CMD_LEAVE, NWK_CMD_LINK_STATUS, NWK_CMD_NETWORK_STATUS,
-    NWK_CMD_REJOIN_REQUEST, NWK_CMD_REJOIN_RESPONSE, NWK_CMD_ROUTE_RECORD, NWK_CMD_ROUTE_REPLY,
-    NWK_CMD_ROUTE_REQUEST, NWK_INTERPAN_FCF, NWK_STATUS_MANY_TO_ONE_ROUTE_FAILURE,
-    NWK_STATUS_NO_ROUTE_AVAILABLE,
+    is_interpan_nwk_fcf, parse_end_device_timeout_req_cmd, parse_end_device_timeout_rsp_cmd,
+    parse_leave_cmd, parse_link_status_cmd, parse_network_status_cmd, parse_rejoin_request_cmd,
+    parse_rejoin_response_cmd, parse_route_reply_cmd, parse_route_request_cmd,
+    parse_zigbee_beacon_payload, DeviceType, EndDeviceTimeoutReqCmd, EndDeviceTimeoutRspCmd,
+    LeaveCmd, LinkStatusEntry, NeighborEntry, NeighborTable, NetworkStatusCmd, NwkAuxSecHeader,
+    NwkDiscoverRoute, NwkError, NwkFrameControl, NwkFrameType, NwkHeader, RejoinRequestCmd,
+    RejoinResponseCmd, RouteReplyCmd, RouteRequestCmd, SourceRouteCache, SourceRouteSubframe,
+    ZigbeeBeaconPayload, ZigbeeKeyType, ED_TIMEOUT_PARENT_END_DEVICE_TIMEOUT_REQ_KEEPALIVE,
+    ED_TIMEOUT_PARENT_MAC_DATA_POLL_KEEPALIVE, ED_TIMEOUT_STATUS_INCORRECT_VALUE,
+    ED_TIMEOUT_STATUS_SUCCESS, LINK_STATUS_MAX_ENTRIES, LINK_STATUS_MAX_MISSED,
+    LINK_STATUS_PERIOD_US, MAX_END_DEVICE_CHILDREN, MAX_SOURCE_ROUTES_PER_DEST,
+    MAX_SOURCE_ROUTE_HOPS, NWK_CMD_END_DEVICE_TIMEOUT_REQ, NWK_CMD_END_DEVICE_TIMEOUT_RSP,
+    NWK_CMD_LEAVE, NWK_CMD_LINK_STATUS, NWK_CMD_NETWORK_STATUS, NWK_CMD_REJOIN_REQUEST,
+    NWK_CMD_REJOIN_RESPONSE, NWK_CMD_ROUTE_RECORD, NWK_CMD_ROUTE_REPLY, NWK_CMD_ROUTE_REQUEST,
+    NWK_INTERPAN_FCF, NWK_STATUS_MANY_TO_ONE_ROUTE_FAILURE, NWK_STATUS_NO_ROUTE_AVAILABLE,
     NWK_STATUS_SOURCE_ROUTE_FAILURE,
 };
 pub use persist::{
@@ -10265,7 +10263,10 @@ mod tests {
             0xBA, 0x98,
         ];
         for (tag, got) in [
-            (0x00u8, crate::aps_zcl::derive_key_transport_key(&custom_key)),
+            (
+                0x00u8,
+                crate::aps_zcl::derive_key_transport_key(&custom_key),
+            ),
             (0x02u8, derive_key_load_key(&custom_key)),
             (0x03u8, derive_key_verify_hash(&custom_key)),
         ] {
@@ -10296,8 +10297,8 @@ mod tests {
         );
 
         let mut buf = [0u8; 64];
-        let n = ActiveEpRsp::encode_slice_into(7, ZDO_STATUS_SUCCESS, 0x0000, &[1], &mut buf)
-            .unwrap();
+        let n =
+            ActiveEpRsp::encode_slice_into(7, ZDO_STATUS_SUCCESS, 0x0000, &[1], &mut buf).unwrap();
         assert_eq!(
             &buf[..n],
             ActiveEpRsp {
@@ -10358,15 +10359,9 @@ mod tests {
             depth: 1,
             lqi: 240,
         };
-        let n = MgmtLqiRsp::encode_entries_into(
-            10,
-            ZDO_STATUS_SUCCESS,
-            3,
-            0,
-            &[lqi_entry],
-            &mut buf,
-        )
-        .unwrap();
+        let n =
+            MgmtLqiRsp::encode_entries_into(10, ZDO_STATUS_SUCCESS, 3, 0, &[lqi_entry], &mut buf)
+                .unwrap();
         assert_eq!(
             &buf[..n],
             MgmtLqiRsp {
@@ -10385,15 +10380,9 @@ mod tests {
             status_and_flags: 0x00,
             next_hop_addr: 0x1234,
         };
-        let n = MgmtRtgRsp::encode_entries_into(
-            11,
-            ZDO_STATUS_SUCCESS,
-            1,
-            0,
-            &[rtg_entry],
-            &mut buf,
-        )
-        .unwrap();
+        let n =
+            MgmtRtgRsp::encode_entries_into(11, ZDO_STATUS_SUCCESS, 1, 0, &[rtg_entry], &mut buf)
+                .unwrap();
         assert_eq!(
             &buf[..n],
             MgmtRtgRsp {
@@ -10680,7 +10669,9 @@ mod tests {
             &aps_rep,
         );
         let psdu0 = decode_spinel_frame(&rx0).unwrap().payload;
-        let (ev0, meta0) = host.handle_mac_psdu_rx_raw(psdu0, Some(220), 1_000).unwrap();
+        let (ev0, meta0) = host
+            .handle_mac_psdu_rx_raw(psdu0, Some(220), 1_000)
+            .unwrap();
         // Raw RX returns ZclFrame (no Vec<AttributeReport>) and empty meta.raw_zcl (no double alloc),
         // while updating StormShaper On/Off state via zero-alloc scanner!
         assert!(matches!(
@@ -10721,12 +10712,8 @@ mod tests {
         assert_eq!(snap.devices[0].short_addr, 0x4001);
         let mut snap_fc1 = snap;
         snap_fc1.devices[0].incoming_nwk_fc = 1;
-        let mut restored = ZigbeeHost::new(ZigbeeHostConfig::new(
-            0x1A62,
-            COORD_IEEE,
-            TEST_NWK_KEY,
-            15,
-        ));
+        let mut restored =
+            ZigbeeHost::new(ZigbeeHostConfig::new(0x1A62, COORD_IEEE, TEST_NWK_KEY, 15));
         restored.restore_snapshot(&snap_fc1);
         assert!(restored.is_established_next_hop(0x4001));
 
@@ -10748,25 +10735,75 @@ mod tests {
             0x01, // TSN
             ZCL_CMD_REPORT_ATTRIBUTES,
             // Attr 0x0001: LongCharString (0x44), len = 4 ("test")
-            0x01, 0x00, 0x44, 0x04, 0x00, b't', b'e', b's', b't',
+            0x01,
+            0x00,
+            0x44,
+            0x04,
+            0x00,
+            b't',
+            b'e',
+            b's',
+            b't',
             // Attr 0x0002: Struct (0x4C), count = 5
-            0x02, 0x00, 0x4C, 0x05, 0x00,
+            0x02,
+            0x00,
+            0x4C,
+            0x05,
+            0x00,
             //   elem 0: UTCTime (0xE2) = 4 bytes
-            0xE2, 1, 2, 3, 4,
+            0xE2,
+            1,
+            2,
+            3,
+            4,
             //   elem 1: Array (0x48) of uint16 (0x21), count = 2
-            0x48, 0x21, 0x02, 0x00, 0xAA, 0xBB, 0xCC, 0xDD,
+            0x48,
+            0x21,
+            0x02,
+            0x00,
+            0xAA,
+            0xBB,
+            0xCC,
+            0xDD,
             //   elem 2: NoData (0x00) = 0 bytes
             0x00,
             //   elem 3: LongOctetString (0x43) invalid sentinel (0xFFFF => 0 bytes)
-            0x43, 0xFF, 0xFF,
+            0x43,
+            0xFF,
+            0xFF,
             //   elem 4: 128-bit SecurityKey (0xF1) = 16 bytes
-            0xF1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+            0xF1,
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
             // Attr 0x0000 (OnOff): Bool (0x10) = 0xFF (ZCL invalid sentinel -> MUST be ignored!)
-            0x00, 0x00, ZCL_TYPE_BOOL, 0xFF,
+            0x00,
+            0x00,
+            ZCL_TYPE_BOOL,
+            0xFF,
             // Attr 0x0000 (OnOff): Bool (0x10) = 0x01 (true)
-            0x00, 0x00, ZCL_TYPE_BOOL, 0x01,
+            0x00,
+            0x00,
+            ZCL_TYPE_BOOL,
+            0x01,
             // Attr 0x0000 (OnOff): Bool (0x10) = 0x00 (false)
-            0x00, 0x00, ZCL_TYPE_BOOL, 0x00,
+            0x00,
+            0x00,
+            ZCL_TYPE_BOOL,
+            0x00,
         ];
         let mut seen = Vec::new();
         scan_zcl_report_on_off(&report, |v| seen.push(v));
@@ -10778,20 +10815,58 @@ mod tests {
             0x02,
             ZCL_CMD_READ_ATTRIBUTES_RESPONSE,
             // Attr 0x0001: status=SUCCESS, LongCharString (0x44), len=2 ("ok")
-            0x01, 0x00, ZCL_STATUS_SUCCESS, 0x44, 0x02, 0x00, b'o', b'k',
+            0x01,
+            0x00,
+            ZCL_STATUS_SUCCESS,
+            0x44,
+            0x02,
+            0x00,
+            b'o',
+            b'k',
             // Attr 0x0002: status=SUCCESS, Struct (0x4C), count=1 (DoubleFloat 0x3A = 8 bytes)
-            0x02, 0x00, ZCL_STATUS_SUCCESS, 0x4C, 0x01, 0x00, 0x3A, 0, 1, 2, 3, 4, 5, 6, 7,
+            0x02,
+            0x00,
+            ZCL_STATUS_SUCCESS,
+            0x4C,
+            0x01,
+            0x00,
+            0x3A,
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
             // Attr 0x0000: status=SUCCESS, Bool = 0xFF (ignored)
-            0x00, 0x00, ZCL_STATUS_SUCCESS, ZCL_TYPE_BOOL, 0xFF,
+            0x00,
+            0x00,
+            ZCL_STATUS_SUCCESS,
+            ZCL_TYPE_BOOL,
+            0xFF,
             // Attr 0x0000: status=SUCCESS, Bool = 0x01 (true)
-            0x00, 0x00, ZCL_STATUS_SUCCESS, ZCL_TYPE_BOOL, 0x01,
+            0x00,
+            0x00,
+            ZCL_STATUS_SUCCESS,
+            ZCL_TYPE_BOOL,
+            0x01,
         ];
         let mut rsp_seen = Vec::new();
         scan_zcl_read_attr_rsp_on_off(&read_rsp, |v| rsp_seen.push(v));
         assert_eq!(rsp_seen, vec![true]);
 
         // Ensure non-0x00/0x01 sentinel (e.g. 0x02) is also ignored without dropping trailing record.
-        report.extend_from_slice(&[0x00, 0x00, ZCL_TYPE_BOOL, 0x02, 0x00, 0x00, ZCL_TYPE_BOOL, 0x01]);
+        report.extend_from_slice(&[
+            0x00,
+            0x00,
+            ZCL_TYPE_BOOL,
+            0x02,
+            0x00,
+            0x00,
+            ZCL_TYPE_BOOL,
+            0x01,
+        ]);
         seen.clear();
         scan_zcl_report_on_off(&report, |v| seen.push(v));
         assert_eq!(seen, vec![true, false, true]);
@@ -10994,10 +11069,14 @@ mod tests {
         // 3. Mfr-specific ZCL guard: manufacturer_code.is_some() must be ignored by OnOff scanners.
         let mfr_report = [
             0x1C, // Global(0) | MfrSpecific(1<<2) | ServerToClient(1<<3) | DisableDefaultRsp(1<<4)
-            0x5F, 0x11, // manufacturer code 0x115F (Xiaomi/Aqara)
+            0x5F,
+            0x11, // manufacturer code 0x115F (Xiaomi/Aqara)
             0x01, // TSN
             ZCL_CMD_REPORT_ATTRIBUTES,
-            0x00, 0x00, ZCL_TYPE_BOOL, 0x01,
+            0x00,
+            0x00,
+            ZCL_TYPE_BOOL,
+            0x01,
         ];
         let mut seen = Vec::new();
         scan_zcl_report_on_off(&mfr_report, |v| seen.push(v));
@@ -11005,10 +11084,15 @@ mod tests {
 
         let mfr_read_rsp = [
             0x1C, // Global | MfrSpecific | ServerToClient | DisableDefaultRsp
-            0x5F, 0x11, // manufacturer code
+            0x5F,
+            0x11, // manufacturer code
             0x02, // TSN
             ZCL_CMD_READ_ATTRIBUTES_RESPONSE,
-            0x00, 0x00, ZCL_STATUS_SUCCESS, ZCL_TYPE_BOOL, 0x01,
+            0x00,
+            0x00,
+            ZCL_STATUS_SUCCESS,
+            ZCL_TYPE_BOOL,
+            0x01,
         ];
         scan_zcl_read_attr_rsp_on_off(&mfr_read_rsp, |v| seen.push(v));
         assert!(seen.is_empty());

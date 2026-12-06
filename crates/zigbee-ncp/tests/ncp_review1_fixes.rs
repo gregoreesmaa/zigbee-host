@@ -14,9 +14,7 @@ use std::ffi::c_void;
 
 use ieee802154_core::frame::parse_frame;
 use ieee802154_core::spinel::{decode_spinel_frame, SpinelProp};
-use zigbee_host::{
-    decrypt_nwk_frame, ApsHeader, PROFILE_ZDO, SNAPSHOT_FC_SAFETY_JUMP,
-};
+use zigbee_host::{decrypt_nwk_frame, ApsHeader, PROFILE_ZDO, SNAPSHOT_FC_SAFETY_JUMP};
 #[cfg(feature = "ffi")]
 use zigbee_ncp::ffi::{FfiNvStore, ZigbeeNcpNvVtable};
 use zigbee_ncp::ncp::NV_ITEM_HOST_FC;
@@ -90,7 +88,12 @@ fn form_network_applies_safety_jump_to_host_fc_when_snapshot_absent_or_corrupt()
 
     // Case 1: NV_ITEM_HOST_SNAPSHOT is completely absent, NV_ITEM_HOST_FC is present.
     let mut nv_absent = InMemoryNvStore::new();
-    nv_absent.set(NV_SYS_ID_INTERNAL, NV_ITEM_HOST_FC, NV_SUB_HOST_FC, &fc_bytes);
+    nv_absent.set(
+        NV_SYS_ID_INTERNAL,
+        NV_ITEM_HOST_FC,
+        NV_SUB_HOST_FC,
+        &fc_bytes,
+    );
     let mut ncp_absent = ZigbeeNcp::new(nv_absent, COORD_IEEE, Some(TEST_TCLK_SEED));
     form_network(&mut ncp_absent, 1_000);
 
@@ -114,7 +117,12 @@ fn form_network_applies_safety_jump_to_host_fc_when_snapshot_absent_or_corrupt()
         NV_SUB_HOST_SNAPSHOT,
         b"CORRUPT_SNAPSHOT_BYTES",
     );
-    nv_corrupt.set(NV_SYS_ID_INTERNAL, NV_ITEM_HOST_FC, NV_SUB_HOST_FC, &fc_bytes);
+    nv_corrupt.set(
+        NV_SYS_ID_INTERNAL,
+        NV_ITEM_HOST_FC,
+        NV_SUB_HOST_FC,
+        &fc_bytes,
+    );
     let mut ncp_corrupt = ZigbeeNcp::new(nv_corrupt, COORD_IEEE, Some(TEST_TCLK_SEED));
     form_network(&mut ncp_corrupt, 2_000);
 

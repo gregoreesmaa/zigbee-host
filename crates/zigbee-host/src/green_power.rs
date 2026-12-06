@@ -138,7 +138,9 @@ impl core::fmt::Display for GpError {
             Self::InvalidNwkFrameControl(v) => write!(f, "invalid GP NWK FCF: 0x{v:02x}"),
             Self::InvalidAppId(v) => write!(f, "invalid GP AppID: {v}"),
             Self::InvalidSecurityLevel(v) => write!(f, "invalid GP security level: {v}"),
-            Self::MissingMacSrcIeee => f.write_str("missing MAC source IEEE address for GP AppID 2"),
+            Self::MissingMacSrcIeee => {
+                f.write_str("missing MAC source IEEE address for GP AppID 2")
+            }
             Self::MissingSrcId => f.write_str("missing GP SrcID for AppID 0"),
             Self::MissingSecurityFrameCounter => {
                 f.write_str("missing GP security frame counter for secured frame")
@@ -337,7 +339,14 @@ pub fn parse_gp_frame<'a>(
                 }
             };
 
-            (src_id, src_ieee, endpoint, sec_frame_counter, mic, payload_slice)
+            (
+                src_id,
+                src_ieee,
+                endpoint,
+                sec_frame_counter,
+                mic,
+                payload_slice,
+            )
         }
     };
 
@@ -1016,7 +1025,10 @@ mod tests {
 
             let parsed = parse_gp_frame(&wire[..len], None).unwrap();
             assert_eq!(parsed.direction, direction);
-            assert_eq!(parsed.security_level, GpSecurityLevel::Encrypted4ByteFc4ByteMic);
+            assert_eq!(
+                parsed.security_level,
+                GpSecurityLevel::Encrypted4ByteFc4ByteMic
+            );
 
             let mut pt = [0u8; 32];
             let pt_len =
@@ -1119,7 +1131,10 @@ mod tests {
 
         // Fill beyond GP_REPLAY_CAP: table remains strictly bounded at GP_REPLAY_CAP
         for i in 0..(GP_REPLAY_CAP as u64 + 10) {
-            assert_eq!(table.check_and_update(GpAppId::SrcId, 0x2000 + i, 1), Ok(()));
+            assert_eq!(
+                table.check_and_update(GpAppId::SrcId, 0x2000 + i, 1),
+                Ok(())
+            );
         }
         assert_eq!(table.len(), GP_REPLAY_CAP);
     }

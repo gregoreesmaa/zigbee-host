@@ -410,12 +410,8 @@ fn decode_nv_entries(body: &[u8]) -> Option<BTreeMap<(u8, u16, u16), Vec<u8>>> {
         let sys_id = body[pos];
         let item_id = u16::from_le_bytes([body[pos + 1], body[pos + 2]]);
         let sub_id = u16::from_le_bytes([body[pos + 3], body[pos + 4]]);
-        let len = u32::from_le_bytes([
-            body[pos + 5],
-            body[pos + 6],
-            body[pos + 7],
-            body[pos + 8],
-        ]) as usize;
+        let len = u32::from_le_bytes([body[pos + 5], body[pos + 6], body[pos + 7], body[pos + 8]])
+            as usize;
         pos += 9;
         if body.len().saturating_sub(pos) < len {
             return None;
@@ -736,21 +732,17 @@ fn main() {
 
     let (event_tx, event_rx) = mpsc::sync_channel::<DaemonEvent>(EVENT_CHANNEL_CAP);
 
-    let mut spinel_writer = match open_spinel_transport(
-        &cfg.spinel,
-        cfg.baud,
-        cfg.spinel_wire_iid,
-        event_tx.clone(),
-    ) {
-        Ok(writer) => writer,
-        Err(err) => {
-            eprintln!(
-                "zigbee-ncp-host: failed to open Spinel transport {}: {err}",
-                cfg.spinel
-            );
-            process::exit(1);
-        }
-    };
+    let mut spinel_writer =
+        match open_spinel_transport(&cfg.spinel, cfg.baud, cfg.spinel_wire_iid, event_tx.clone()) {
+            Ok(writer) => writer,
+            Err(err) => {
+                eprintln!(
+                    "zigbee-ncp-host: failed to open Spinel transport {}: {err}",
+                    cfg.spinel
+                );
+                process::exit(1);
+            }
+        };
 
     let listener = match TcpListener::bind(&cfg.listen) {
         Ok(l) => l,
@@ -1044,7 +1036,10 @@ mod tests {
             );
         }
         for _ in 0..3 {
-            assert_eq!(limiter.check("nwk", t0 + Duration::from_secs(10)), RateLimitDecision::Suppress);
+            assert_eq!(
+                limiter.check("nwk", t0 + Duration::from_secs(10)),
+                RateLimitDecision::Suppress
+            );
         }
 
         // Independent category still gets its own burst allowance.

@@ -1,0 +1,29 @@
+# Zigbee2MQTT configuration.yaml snippet — In-Firmware Mode (ZBT-2 ESP32-S3 Onboard NCP)
+#
+# Use this when the Nabu Casa ZBT-2 ESP32-S3 is flashed with open-multipan +
+# CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP=y (linking libzigbee_ncp.a directly in silicon).
+#
+# Zero host daemon required:
+#   - if00 (USB CDC 0) -> OpenThread Border Router (Thread, Spinel IID 0)
+#   - if02 (USB CDC 1) -> Stock Zigbee2MQTT / ZHA (Z-Stack 3.x.0 ZNP directly over USB)
+#
+# Find your exact by-id path on the host with:
+#   ls -l /dev/serial/by-id/*ZBT-2*
+
+serial:
+  # Replace <SERIAL> with your ZBT-2's USB serial number (e.g. DCB4D90CC4DC).
+  port: /dev/serial/by-id/usb-Open-MultiPAN_ZBT-2_Open-MultiPAN_<SERIAL>-if02
+  adapter: zstack
+  baudrate: 460800
+  rtscts: false
+
+advanced:
+  # MUST match your OpenThread Border Router's 802.15.4 channel (e.g. channel 15).
+  channel: 15
+  # Replace with your own 16-byte network key or leave as GENERATE for a fresh network.
+  network_key: GENERATE
+  # Replace with your own PAN ID or leave as GENERATE for a fresh network.
+  pan_id: GENERATE
+  # Replace with your own 8-byte Extended PAN ID or leave as GENERATE for a fresh network.
+  ext_pan_id: GENERATE
+  transmit_power: 20

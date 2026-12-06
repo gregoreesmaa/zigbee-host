@@ -6,16 +6,15 @@ use zigbee_znp::{
     af_cmd, app_cnf_cmd, bdb_mode, compute_fcs, gp_cmd, mt_cap, rpc_err, sapi_cmd, sys_cmd,
     util_cmd, zdo_cmd, AfDataConfirm, AfDataRequest, AfDataRequestExt, AfDataRequestSrcRtg,
     AfDeleteReq, AfIncomingMsg, AfIncomingMsgExt, AfIncomingMsgExtRef, AfInterPanCtlReq,
-    AfRegisterReq,
-    AppCnfBdbAddInstallCodeReq, AppCnfBdbCommissioningNotification, AppCnfBdbSetChannelReq,
-    AppCnfBdbSetJoinUsesInstallCodeKeyReq, AppCnfBdbSetTcRequireKeyExchangeReq,
-    AppCnfBdbStartCommissioningReq, FrameError, GpDataIndRef, InMemoryNvStore, InterPanCtlCmd,
-    MtCmdType, MtFrame, MtFrameDecoder, MtSubsys, NvStore, SapiReadConfigurationReq,
-    SapiReadConfigurationRsp, SapiWriteConfigurationReq, SysGetExtAddrRsp, SysNvCreateReq,
-    SysNvKeyReq, SysNvReadReq, SysNvReadRsp, SysNvUpdateReq, SysNvWriteReq, SysOsalNvDeleteReq,
-    SysOsalNvItemInitReq, SysOsalNvLengthReq, SysOsalNvReadExtReq, SysOsalNvReadReq,
-    SysOsalNvWriteExtReq, SysOsalNvWriteReq, SysPingRsp, SysResetInd, SysResetReq,
-    SysSetExtAddrReq, SysSetTxPowerReq, SysStackTuneReq, SysVersionRsp,
+    AfRegisterReq, AppCnfBdbAddInstallCodeReq, AppCnfBdbCommissioningNotification,
+    AppCnfBdbSetChannelReq, AppCnfBdbSetJoinUsesInstallCodeKeyReq,
+    AppCnfBdbSetTcRequireKeyExchangeReq, AppCnfBdbStartCommissioningReq, FrameError, GpDataIndRef,
+    InMemoryNvStore, InterPanCtlCmd, MtCmdType, MtFrame, MtFrameDecoder, MtSubsys, NvStore,
+    SapiReadConfigurationReq, SapiReadConfigurationRsp, SapiWriteConfigurationReq,
+    SysGetExtAddrRsp, SysNvCreateReq, SysNvKeyReq, SysNvReadReq, SysNvReadRsp, SysNvUpdateReq,
+    SysNvWriteReq, SysOsalNvDeleteReq, SysOsalNvItemInitReq, SysOsalNvLengthReq,
+    SysOsalNvReadExtReq, SysOsalNvReadReq, SysOsalNvWriteExtReq, SysOsalNvWriteReq, SysPingRsp,
+    SysResetInd, SysResetReq, SysSetExtAddrReq, SysSetTxPowerReq, SysStackTuneReq, SysVersionRsp,
     UtilAddrMgrExtAddrLookupReq, UtilAssocFindDeviceReq, UtilAssocFindDeviceRsp,
     UtilGetDeviceInfoRsp, UtilGetNvInfoRsp, UtilLedControlReq, ZdoDeviceState,
     ZdoEndDeviceAnnceInd, ZdoExtAddGroupReq, ZdoExtFindGroupReq, ZdoExtFindGroupRsp,
@@ -2304,10 +2303,7 @@ fn review2_sys_nv_create_rejects_oversized_and_ext_route_cmds_local_only() {
         out.responses[0].payload,
         vec![ZnpStatus::NvBadItemLen.as_u8()]
     );
-    assert_eq!(
-        server.nv().len(NV_SYS_ID_ZSTACK, EX_TCLK_IC_TABLE, 7),
-        None
-    );
+    assert_eq!(server.nv().len(NV_SYS_ID_ZSTACK, EX_TCLK_IC_TABLE, 7), None);
 
     // ZDO_EXT_ROUTE_DISC and ZDO_EXT_ROUTE_CHECK reply locally with Success and emit no SendZdo.
     for cmd1 in [zdo_cmd::EXT_ROUTE_DISC, zdo_cmd::EXT_ROUTE_CHECK] {
@@ -2661,10 +2657,7 @@ fn gp_subsystem_sreq_and_gp_data_ind_wire_encoding() {
     }
 
     // Unknown GP SREQ command returns RPC_ERROR(COMMAND_ID_NOT_SUPPORTED)
-    let out = wire_dispatch(
-        &mut server,
-        MtFrame::sreq(MtSubsys::Gp, 0x99, vec![]),
-    );
+    let out = wire_dispatch(&mut server, MtFrame::sreq(MtSubsys::Gp, 0x99, vec![]));
     assert_eq!(out.responses[0].subsys, MtSubsys::RpcError);
     assert_eq!(
         out.responses[0].payload,

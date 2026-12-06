@@ -474,7 +474,10 @@ fn green_power_stub_nwk_rx_emits_ep242_zcl_gp_notification() {
     let ev_comm = ncp
         .feed_spinel_frame(&wrap_spinel_rx_psdu(&raw_rx[..raw_rx_len]), 200_000)
         .unwrap();
-    assert!(matches!(ev_comm, Some(HostEvent::GreenPowerFrame { seq_num: 0x77, .. })));
+    assert!(matches!(
+        ev_comm,
+        Some(HostEvent::GreenPowerFrame { seq_num: 0x77, .. })
+    ));
 
     let comm_inds = decode_znp_frames(&ncp.drain_znp_tx());
     assert_eq!(comm_inds.len(), 1);

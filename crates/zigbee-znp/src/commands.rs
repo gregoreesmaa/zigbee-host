@@ -372,7 +372,11 @@ impl SysResetInd {
     }
 
     pub fn to_frame(&self) -> MtFrame {
-        MtFrame::areq(MtSubsys::Sys, sys_cmd::RESET_IND, self.to_payload().to_vec())
+        MtFrame::areq(
+            MtSubsys::Sys,
+            sys_cmd::RESET_IND,
+            self.to_payload().to_vec(),
+        )
     }
 }
 
@@ -1891,7 +1895,11 @@ impl ZdoExtNwkInfoRsp {
     }
 
     pub fn to_frame(&self) -> MtFrame {
-        MtFrame::srsp(MtSubsys::Zdo, zdo_cmd::EXT_NWK_INFO, self.to_payload().to_vec())
+        MtFrame::srsp(
+            MtSubsys::Zdo,
+            zdo_cmd::EXT_NWK_INFO,
+            self.to_payload().to_vec(),
+        )
     }
 }
 
@@ -2437,7 +2445,11 @@ impl UtilGetNvInfoRsp {
     }
 
     pub fn to_frame(&self) -> MtFrame {
-        MtFrame::srsp(MtSubsys::Util, util_cmd::GET_NV_INFO, self.to_payload().to_vec())
+        MtFrame::srsp(
+            MtSubsys::Util,
+            util_cmd::GET_NV_INFO,
+            self.to_payload().to_vec(),
+        )
     }
 }
 

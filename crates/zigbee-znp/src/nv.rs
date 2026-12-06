@@ -191,7 +191,9 @@ impl InMemoryNvStore {
 
 impl NvStore for InMemoryNvStore {
     fn get(&self, sys_id: u8, item_id: u16, sub_id: u16) -> Option<Vec<u8>> {
-        self.entries.get(&pack_key(sys_id, item_id, sub_id)).cloned()
+        self.entries
+            .get(&pack_key(sys_id, item_id, sub_id))
+            .cloned()
     }
 
     fn get_into(&self, sys_id: u8, item_id: u16, sub_id: u16, out: &mut [u8]) -> Option<usize> {

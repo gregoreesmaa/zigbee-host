@@ -715,10 +715,12 @@ impl<N: NvStore> ZnpServer<N> {
 
                 // Honor NV_STARTUP_OPTION clear-state / clear-config bits if set.
                 let mut opt_buf = [0u8; 1];
-                if let Some(len) =
-                    self.nv
-                        .get_into(NV_SYS_ID_OSAL, NV_STARTUP_OPTION, NV_OSAL_SUB_ID, &mut opt_buf)
-                {
+                if let Some(len) = self.nv.get_into(
+                    NV_SYS_ID_OSAL,
+                    NV_STARTUP_OPTION,
+                    NV_OSAL_SUB_ID,
+                    &mut opt_buf,
+                ) {
                     if len >= 1 && (opt_buf[0] & 0x03) != 0 {
                         self.nv.delete_osal(NV_BDBNODEISONANETWORK);
                         self.nv.set_osal(NV_STARTUP_OPTION, &[0x00]);
@@ -778,11 +780,7 @@ impl<N: NvStore> ZnpServer<N> {
             },
             sys_cmd::GET_EXTADDR => {
                 let addr = self.ieee_addr;
-                on_response(MtFrameRef::srsp(
-                    MtSubsys::Sys,
-                    sys_cmd::GET_EXTADDR,
-                    &addr,
-                ));
+                on_response(MtFrameRef::srsp(MtSubsys::Sys, sys_cmd::GET_EXTADDR, &addr));
             }
             sys_cmd::OSAL_NV_ITEM_INIT => match SysOsalNvItemInitReq::decode(frame.payload) {
                 Ok(req) => {
@@ -799,17 +797,18 @@ impl<N: NvStore> ZnpServer<N> {
                             let mut buf = vec![0u8; target_len];
                             let copy_len = req.init_data.len().min(target_len);
                             buf[..copy_len].copy_from_slice(&req.init_data[..copy_len]);
-                            self.clear_virtual_nv_tombstone(
-                                NV_SYS_ID_OSAL,
-                                req.id,
-                                NV_OSAL_SUB_ID,
-                            );
+                            self.clear_virtual_nv_tombstone(NV_SYS_ID_OSAL, req.id, NV_OSAL_SUB_ID);
                             self.nv.set_osal(req.id, &buf);
                             self.sync_from_osal_nv(req.id, &buf);
                             ZnpStatus::NvItemUninit.as_u8()
                         }
                     };
-                    emit_status_srsp(MtSubsys::Sys, sys_cmd::OSAL_NV_ITEM_INIT, status, on_response);
+                    emit_status_srsp(
+                        MtSubsys::Sys,
+                        sys_cmd::OSAL_NV_ITEM_INIT,
+                        status,
+                        on_response,
+                    );
                 }
                 Err(_) => {
                     emit_status_srsp(
@@ -935,7 +934,8 @@ impl<N: NvStore> ZnpServer<N> {
             sys_cmd::OSAL_NV_WRITE_EXT => {
                 if frame.payload.len() >= 6 {
                     let id = u16::from_le_bytes([frame.payload[0], frame.payload[1]]);
-                    let offset = usize::from(u16::from_le_bytes([frame.payload[2], frame.payload[3]]));
+                    let offset =
+                        usize::from(u16::from_le_bytes([frame.payload[2], frame.payload[3]]));
                     let len = usize::from(u16::from_le_bytes([frame.payload[4], frame.payload[5]]));
                     if let Some(value) = frame.payload.get(6..6 + len) {
                         let status =
@@ -1024,8 +1024,7 @@ impl<N: NvStore> ZnpServer<N> {
             sys_cmd::NV_DELETE => match SysNvKeyReq::decode(frame.payload) {
                 Ok(req) => {
                     let deleted_stored = self.nv.delete(req.sys_id, req.item_id, req.sub_id);
-                    let tombstoned =
-                        self.tombstone_virtual_nv(req.sys_id, req.item_id, req.sub_id);
+                    let tombstoned = self.tombstone_virtual_nv(req.sys_id, req.item_id, req.sub_id);
                     let status = if deleted_stored || tombstoned {
                         ZnpStatus::Success.as_u8()
                     } else {
@@ -1077,7 +1076,8 @@ impl<N: NvStore> ZnpServer<N> {
                     let sys_id = frame.payload[0];
                     let item_id = u16::from_le_bytes([frame.payload[1], frame.payload[2]]);
                     let sub_id = u16::from_le_bytes([frame.payload[3], frame.payload[4]]);
-                    let offset = usize::from(u16::from_le_bytes([frame.payload[5], frame.payload[6]]));
+                    let offset =
+                        usize::from(u16::from_le_bytes([frame.payload[5], frame.payload[6]]));
                     let len = usize::from(frame.payload[7]);
                     if let Some(value) = frame.payload.get(8..8 + len) {
                         let status = self.write_nv_slice(sys_id, item_id, sub_id, offset, value);
@@ -1416,7 +1416,12 @@ impl<N: NvStore> ZnpServer<N> {
                     on_action(self.build_form_network_action_ref());
                     // 0x00 = RestoredNetworkState, 0x01 = NewNetworkState.
                     let status = if restored { 0x00 } else { 0x01 };
-                    emit_status_srsp(MtSubsys::Zdo, zdo_cmd::STARTUP_FROM_APP, status, on_response);
+                    emit_status_srsp(
+                        MtSubsys::Zdo,
+                        zdo_cmd::STARTUP_FROM_APP,
+                        status,
+                        on_response,
+                    );
                 }
                 Err(_) => {
                     emit_status_srsp(
@@ -2132,47 +2137,45 @@ impl<N: NvStore> ZnpServer<N> {
         FR: FnMut(MtFrameRef<'_>),
     {
         match frame.cmd1 {
-            sapi_cmd::READ_CONFIGURATION => {
-                match SapiReadConfigurationReq::decode(frame.payload) {
-                    Ok(req) => {
-                        let mut buf = [0u8; MAX_PAYLOAD_LEN];
-                        match self.nv.get_into(
-                            NV_SYS_ID_OSAL,
-                            u16::from(req.config_id),
-                            NV_OSAL_SUB_ID,
-                            &mut buf[3..],
-                        ) {
-                            Some(full_len) => {
-                                let take = full_len.min(MAX_PAYLOAD_LEN - 3);
-                                buf[0] = ZnpStatus::Success.as_u8();
-                                buf[1] = req.config_id;
-                                buf[2] = take as u8;
-                                on_response(MtFrameRef::srsp(
-                                    MtSubsys::Sapi,
-                                    sapi_cmd::READ_CONFIGURATION,
-                                    &buf[..3 + take],
-                                ));
-                            }
-                            None => {
-                                let err_buf = [ZnpStatus::NvOperFailed.as_u8(), req.config_id, 0];
-                                on_response(MtFrameRef::srsp(
-                                    MtSubsys::Sapi,
-                                    sapi_cmd::READ_CONFIGURATION,
-                                    &err_buf,
-                                ));
-                            }
+            sapi_cmd::READ_CONFIGURATION => match SapiReadConfigurationReq::decode(frame.payload) {
+                Ok(req) => {
+                    let mut buf = [0u8; MAX_PAYLOAD_LEN];
+                    match self.nv.get_into(
+                        NV_SYS_ID_OSAL,
+                        u16::from(req.config_id),
+                        NV_OSAL_SUB_ID,
+                        &mut buf[3..],
+                    ) {
+                        Some(full_len) => {
+                            let take = full_len.min(MAX_PAYLOAD_LEN - 3);
+                            buf[0] = ZnpStatus::Success.as_u8();
+                            buf[1] = req.config_id;
+                            buf[2] = take as u8;
+                            on_response(MtFrameRef::srsp(
+                                MtSubsys::Sapi,
+                                sapi_cmd::READ_CONFIGURATION,
+                                &buf[..3 + take],
+                            ));
+                        }
+                        None => {
+                            let err_buf = [ZnpStatus::NvOperFailed.as_u8(), req.config_id, 0];
+                            on_response(MtFrameRef::srsp(
+                                MtSubsys::Sapi,
+                                sapi_cmd::READ_CONFIGURATION,
+                                &err_buf,
+                            ));
                         }
                     }
-                    Err(_) => {
-                        let err_buf = [ZnpStatus::InvalidParam.as_u8(), 0, 0];
-                        on_response(MtFrameRef::srsp(
-                            MtSubsys::Sapi,
-                            sapi_cmd::READ_CONFIGURATION,
-                            &err_buf,
-                        ));
-                    }
                 }
-            }
+                Err(_) => {
+                    let err_buf = [ZnpStatus::InvalidParam.as_u8(), 0, 0];
+                    on_response(MtFrameRef::srsp(
+                        MtSubsys::Sapi,
+                        sapi_cmd::READ_CONFIGURATION,
+                        &err_buf,
+                    ));
+                }
+            },
             sapi_cmd::WRITE_CONFIGURATION => {
                 if frame.payload.len() >= 2 {
                     let config_id = frame.payload[0];
@@ -2461,12 +2464,10 @@ impl<N: NvStore> ZnpServer<N> {
 
     fn read_configured_network_key(&self) -> Option<[u8; 16]> {
         let mut key_buf = [0u8; 16];
-        if let Some(16) = self.nv.get_into(
-            NV_SYS_ID_OSAL,
-            NV_PRECFGKEY,
-            NV_OSAL_SUB_ID,
-            &mut key_buf,
-        ) {
+        if let Some(16) =
+            self.nv
+                .get_into(NV_SYS_ID_OSAL, NV_PRECFGKEY, NV_OSAL_SUB_ID, &mut key_buf)
+        {
             if key_buf != [0u8; 16] {
                 return Some(key_buf);
             }

@@ -18,8 +18,8 @@ pub use commands::{
     af_cmd, app_cnf_cmd, bdb_mode, gp_cmd, mt_cap, rpc_err, sapi_cmd, sys_cmd, util_cmd, zdo_cmd,
     AfDataConfirm, AfDataRequest, AfDataRequestExt, AfDataRequestExtRef, AfDataRequestRef,
     AfDataRequestSrcRtg, AfDataRequestSrcRtgRef, AfDeleteReq, AfIncomingMsg, AfIncomingMsgExt,
-    AfIncomingMsgExtRef, AfIncomingMsgRef, AfInterPanCtlReq, AfRegisterReq, AppCnfBdbAddInstallCodeReq,
-    AppCnfBdbCommissioningNotification, AppCnfBdbSetChannelReq,
+    AfIncomingMsgExtRef, AfIncomingMsgRef, AfInterPanCtlReq, AfRegisterReq,
+    AppCnfBdbAddInstallCodeReq, AppCnfBdbCommissioningNotification, AppCnfBdbSetChannelReq,
     AppCnfBdbSetJoinUsesInstallCodeKeyReq, AppCnfBdbSetTcRequireKeyExchangeReq,
     AppCnfBdbStartCommissioningReq, CodecError, GpDataIndRef, InterPanCtlCmd,
     SapiReadConfigurationReq, SapiReadConfigurationRsp, SapiWriteConfigurationReq,
@@ -472,7 +472,10 @@ mod tests {
     fn zero_alloc_ref_pipeline_and_external_addr_lookup() {
         // pack_key is pub const fn
         const PACKED: u64 = pack_key(NV_SYS_ID_ZSTACK, EX_TCLK_TABLE, 0x0007);
-        assert_eq!(PACKED, ((NV_SYS_ID_ZSTACK as u64) << 32) | ((EX_TCLK_TABLE as u64) << 16) | 7);
+        assert_eq!(
+            PACKED,
+            ((NV_SYS_ID_ZSTACK as u64) << 32) | ((EX_TCLK_TABLE as u64) << 16) | 7
+        );
 
         let coord_ieee = [0xAA, 0xBB, 0xCC, 0xDD, 0x01, 0x02, 0x03, 0x04];
         let dev_ieee = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80];
@@ -496,7 +499,13 @@ mod tests {
 
         // With external lookup callback, both UTIL_ADDRMGR_EXT_ADDR_LOOKUP and
         // UTIL_ASSOC_GET_WITH_ADDRESS resolve via the callback.
-        let ext_lookup = |ieee: u64| if ieee == dev_ieee_u64 { Some(0x4567) } else { None };
+        let ext_lookup = |ieee: u64| {
+            if ieee == dev_ieee_u64 {
+                Some(0x4567)
+            } else {
+                None
+            }
+        };
         server.handle_frame_ref_with_addr_lookup(
             lookup_frame.as_ref(),
             |rsp| {

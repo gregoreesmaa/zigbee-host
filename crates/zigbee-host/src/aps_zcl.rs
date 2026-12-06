@@ -609,7 +609,8 @@ impl ApsHeader {
             }
             ApsFrameType::Ack => {
                 if !ack_format {
-                    let (fields, rest) = cur.split_first_chunk::<6>().ok_or(ApsZclError::TooShort)?;
+                    let (fields, rest) =
+                        cur.split_first_chunk::<6>().ok_or(ApsZclError::TooShort)?;
                     dst_endpoint = Some(fields[0]);
                     cluster_id = Some(u16::from_le_bytes([fields[1], fields[2]]));
                     profile_id = Some(u16::from_le_bytes([fields[3], fields[4]]));
@@ -2125,7 +2126,9 @@ impl MatchDescReq {
 /// Zero-allocation header parser for ZDO `Match_Desc_req` (`0x0006`), validating the full
 /// cluster-list framing and returning `(tsn, nwk_addr_of_interest, profile_id)`.
 pub fn parse_match_desc_req_header(bytes: &[u8]) -> Result<(u8, u16, u16), ApsZclError> {
-    let (hdr, cur) = bytes.split_first_chunk::<6>().ok_or(ApsZclError::TooShort)?;
+    let (hdr, cur) = bytes
+        .split_first_chunk::<6>()
+        .ok_or(ApsZclError::TooShort)?;
     let tsn = hdr[0];
     let nwk_addr_of_interest = u16::from_le_bytes([hdr[1], hdr[2]]);
     let profile_id = u16::from_le_bytes([hdr[3], hdr[4]]);
@@ -4008,7 +4011,10 @@ mod tests {
         assert_eq!(parsed, grp);
 
         // 4. Truncated Inter-PAN headers rejected
-        assert_eq!(ApsHeader::parse(&[0x03, 0x00, 0x10, 0x5E]), Err(ApsZclError::TooShort));
+        assert_eq!(
+            ApsHeader::parse(&[0x03, 0x00, 0x10, 0x5E]),
+            Err(ApsZclError::TooShort)
+        );
         assert_eq!(
             ApsHeader::parse(&[0x0F, 0x34, 0x12, 0x00, 0x10, 0x5E]),
             Err(ApsZclError::TooShort)

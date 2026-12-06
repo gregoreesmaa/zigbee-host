@@ -121,6 +121,7 @@ name = "zigbee-ncp"
 version = "0.1.0"
 dependencies = [
  "ieee802154-core",
+ "subtle",
  "zeroize",
  "zigbee-host",
  "zigbee-znp",

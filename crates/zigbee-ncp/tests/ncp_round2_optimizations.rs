@@ -218,17 +218,43 @@ fn storm_shaper_coalesces_level_and_color_group_commands() {
         // Color::MoveToColorTemperature (0x0A, len 7)
         (
             CLUSTER_COLOR_CONTROL,
-            &[0x01, 3, ZCL_CMD_COLOR_MOVE_TO_COLOR_TEMPERATURE, 0xFA, 0x00, 10, 0],
+            &[
+                0x01,
+                3,
+                ZCL_CMD_COLOR_MOVE_TO_COLOR_TEMPERATURE,
+                0xFA,
+                0x00,
+                10,
+                0,
+            ],
         ),
         // Color::MoveToHueAndSaturation (0x06, len 7)
         (
             CLUSTER_COLOR_CONTROL,
-            &[0x01, 4, ZCL_CMD_COLOR_MOVE_TO_HUE_AND_SATURATION, 100, 200, 10, 0],
+            &[
+                0x01,
+                4,
+                ZCL_CMD_COLOR_MOVE_TO_HUE_AND_SATURATION,
+                100,
+                200,
+                10,
+                0,
+            ],
         ),
         // Color::MoveToColor (0x07, len 9)
         (
             CLUSTER_COLOR_CONTROL,
-            &[0x01, 5, ZCL_CMD_COLOR_MOVE_TO_COLOR, 0x00, 0x50, 0x00, 0x60, 10, 0],
+            &[
+                0x01,
+                5,
+                ZCL_CMD_COLOR_MOVE_TO_COLOR,
+                0x00,
+                0x50,
+                0x00,
+                0x60,
+                10,
+                0,
+            ],
         ),
     ];
 
@@ -348,9 +374,7 @@ impl NvStore for DetailedCountingNvStore {
     fn set(&mut self, sys_id: u8, item_id: u16, sub_id: u16, value: &[u8]) {
         if sys_id == 0xFE && item_id == NV_ITEM_HOST_FC && sub_id == 0 {
             self.host_fc_writes += 1;
-        } else if sys_id == NV_SYS_ID_ZSTACK
-            && item_id == EX_NWK_SEC_MATERIAL_TABLE
-            && sub_id == 0
+        } else if sys_id == NV_SYS_ID_ZSTACK && item_id == EX_NWK_SEC_MATERIAL_TABLE && sub_id == 0
         {
             self.sec_mat_writes += 1;
         }
@@ -428,9 +452,7 @@ fn halved_nvs_wear_and_live_sys_nv_read_fc_overlay() {
     let nv_rsp = rsp_frames
         .iter()
         .find(|f| {
-            f.cmd_type == MtCmdType::Srsp
-                && f.subsys == MtSubsys::Sys
-                && f.cmd1 == sys_cmd::NV_READ
+            f.cmd_type == MtCmdType::Srsp && f.subsys == MtSubsys::Sys && f.cmd1 == sys_cmd::NV_READ
         })
         .expect("missing SYS_NV_READ SRSP");
     let decoded = SysNvReadRsp::decode(&nv_rsp.payload).unwrap();
@@ -460,17 +482,16 @@ fn halved_nvs_wear_and_live_sys_nv_read_fc_overlay() {
     );
     let mut stored_sec = [0u8; 12];
     assert_eq!(
-        ncp.server()
-            .nv()
-            .get_into(NV_SYS_ID_ZSTACK, EX_NWK_SEC_MATERIAL_TABLE, 0, &mut stored_sec),
+        ncp.server().nv().get_into(
+            NV_SYS_ID_ZSTACK,
+            EX_NWK_SEC_MATERIAL_TABLE,
+            0,
+            &mut stored_sec
+        ),
         Some(12)
     );
-    let mirrored_fc = u32::from_le_bytes([
-        stored_sec[0],
-        stored_sec[1],
-        stored_sec[2],
-        stored_sec[3],
-    ]);
+    let mirrored_fc =
+        u32::from_le_bytes([stored_sec[0], stored_sec[1], stored_sec[2], stored_sec[3]]);
     assert_eq!(mirrored_fc, live_fc);
 }
 
@@ -644,13 +665,23 @@ fn ffi_nv_store_cache_read_through_write_dedup_and_negative_cache() {
     .encode();
     let sets_before = mock.set_calls;
     unsafe {
-        zigbee_ncp_feed_znp_bytes(handle, write_key_frame.as_ptr(), write_key_frame.len(), 1_000);
+        zigbee_ncp_feed_znp_bytes(
+            handle,
+            write_key_frame.as_ptr(),
+            write_key_frame.len(),
+            1_000,
+        );
     }
     let sets_after_first = mock.set_calls;
     assert_eq!(sets_after_first, sets_before + 1);
 
     unsafe {
-        zigbee_ncp_feed_znp_bytes(handle, write_key_frame.as_ptr(), write_key_frame.len(), 2_000);
+        zigbee_ncp_feed_znp_bytes(
+            handle,
+            write_key_frame.as_ptr(),
+            write_key_frame.len(),
+            2_000,
+        );
     }
     assert_eq!(
         mock.set_calls, sets_after_first,

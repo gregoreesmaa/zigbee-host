@@ -1,0 +1,34 @@
+# Zigbee2MQTT configuration.yaml snippet — On-Host Mode (zigbee-ncp-host over TCP)
+#
+# Use this when running `zigbee-ncp-host` on the same host (or another LAN host)
+# bridging an OpenThread/MultiPAN Spinel RCP to a Z-Stack 3.x.0 ZNP TCP socket.
+#
+# Prerequisites:
+#   1. Start `zigbee-ncp-host` (see examples/zigbee-ncp-host.service) listening on
+#      127.0.0.1:6638 (or <host-ip>:6638 if Zigbee2MQTT runs in another container/host).
+#   2. For MultiPAN (Thread + Zigbee on one 802.15.4 radio), set `advanced.channel`
+#      to the exact IEEE 802.15.4 channel used by your OpenThread Border Router
+#      (e.g. channel 15).
+
+serial:
+  # Use tcp://127.0.0.1:6638 when Z2M shares the host network namespace, or
+  # tcp://<host-ip>:6638 from a separate Docker container / machine.
+  port: tcp://127.0.0.1:6638
+  adapter: zstack
+
+advanced:
+  # MUST match your OpenThread Border Router's 802.15.4 channel when sharing a MultiPAN radio.
+  channel: 15
+  # Replace with your own 16-byte network key or leave as GENERATE for a fresh network.
+  network_key: GENERATE
+  # Replace with your own PAN ID or leave as GENERATE for a fresh network.
+  pan_id: GENERATE
+  # Replace with your own 8-byte Extended PAN ID or leave as GENERATE for a fresh network.
+  ext_pan_id: GENERATE
+  # Recommended: keep Zigbee2MQTT's network backup enabled for easy recovery/migration.
+  # coordinator_backup.json is automatically written next to configuration.yaml.
+  transmit_power: 20
+
+# Optional: disable coordinator LED control (not applicable to zigbee-ncp-host).
+# frontend:
+#   enabled: true

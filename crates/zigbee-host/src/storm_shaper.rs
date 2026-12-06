@@ -210,13 +210,19 @@ pub enum ScheduledTx {
 /// `(dst_addr, aps_counter)` key instead of cloning `UnicastTx::payload`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum HostScheduledTx {
-    GroupcastOnOff { group_id: u16, on: bool },
+    GroupcastOnOff {
+        group_id: u16,
+        on: bool,
+    },
     GroupcastZcl {
         group_id: u16,
         src_ep: u8,
         cmd: CoalescedZclCmd,
     },
-    InFlightUnicast { dst_addr: u16, aps_counter: u8 },
+    InFlightUnicast {
+        dst_addr: u16,
+        aps_counter: u8,
+    },
     Broadcast(BroadcastTx),
     /// Trigger source-route failover for `dst_addr` (on APS retry >= 2 or TX exhaustion).
     RouteFailover(u16),
@@ -646,9 +652,7 @@ fn group_safe_two_pointer(
                 return false;
             }
             if in_flight.range((m, 0)..=(m, u8::MAX)).any(|(_, tx)| {
-                tx.cluster_id == CLUSTER_ON_OFF
-                    && tx.dst_ep == 1
-                    && tx.last_tx_us >= updated_at_us
+                tx.cluster_id == CLUSTER_ON_OFF && tx.dst_ep == 1 && tx.last_tx_us >= updated_at_us
             }) {
                 return false;
             }
@@ -898,8 +902,10 @@ impl StormShaper {
                     min_due = v.due_at_us;
                 }
             } else if v.probe_aps_counter.is_none() {
-                min_expiry = min_expiry
-                    .min(v.probe_sent_at_us.saturating_add(DEFAULT_VERIFICATION_TIMEOUT_US));
+                min_expiry = min_expiry.min(
+                    v.probe_sent_at_us
+                        .saturating_add(DEFAULT_VERIFICATION_TIMEOUT_US),
+                );
             }
         }
         self.unsent_verifications = unsent;
@@ -1161,9 +1167,7 @@ impl StormShaper {
                 dst_addr,
                 |tx| tx.dst_ep == dst_ep && tx.cluster_id == cluster_id,
             );
-            if cluster_id == CLUSTER_ON_OFF
-                && dst_ep == 1
-                && !self.pending_verifications.is_empty()
+            if cluster_id == CLUSTER_ON_OFF && dst_ep == 1 && !self.pending_verifications.is_empty()
             {
                 let before = self.pending_verifications.len();
                 self.pending_verifications
@@ -1210,7 +1214,10 @@ impl StormShaper {
             Some(NWK_CMD_LINK_STATUS) => Some(NWK_CMD_LINK_STATUS),
             // Coalesce MTORR (`many_to_one != 0`), NOT targeted unicast Route Request (`many_to_one == 0`).
             Some(NWK_CMD_ROUTE_REQUEST)
-                if tx.payload.get(1).is_some_and(|&opts| ((opts >> 3) & 0x03) != 0) =>
+                if tx
+                    .payload
+                    .get(1)
+                    .is_some_and(|&opts| ((opts >> 3) & 0x03) != 0) =>
             {
                 Some(NWK_CMD_ROUTE_REQUEST)
             }
@@ -1301,8 +1308,10 @@ impl StormShaper {
                     {
                         return false;
                     }
-                    next_expiry = next_expiry
-                        .min(v.probe_sent_at_us.saturating_add(DEFAULT_VERIFICATION_TIMEOUT_US));
+                    next_expiry = next_expiry.min(
+                        v.probe_sent_at_us
+                            .saturating_add(DEFAULT_VERIFICATION_TIMEOUT_US),
+                    );
                 }
                 true
             });
@@ -1403,76 +1412,74 @@ impl StormShaper {
             self.unsent_verifications > 0 && now_us >= self.next_verification_due_us;
         if can_send_unicast && (!self.unicast_queue.is_empty() || has_due_verification) {
             if let Some(mut tx) = self.unicast_queue.pop_front() {
-                    if tx.cluster_id == CLUSTER_ON_OFF
-                        && tx.dst_ep == 1
-                        && tx.payload.len() == 3
-                        && (tx.payload[0] & 0x03) == 0x01
-                        && (tx.payload[2] == 0x00 || tx.payload[2] == 0x01)
-                    {
-                        let target_on = tx.payload[2] == 0x01;
-                        if matches!(
-                            self.known_light_states.get(&tx.dst_addr),
-                            Some(&(st, _)) if st != target_on
-                        ) {
-                            self.known_light_states.remove(&tx.dst_addr);
+                if tx.cluster_id == CLUSTER_ON_OFF
+                    && tx.dst_ep == 1
+                    && tx.payload.len() == 3
+                    && (tx.payload[0] & 0x03) == 0x01
+                    && (tx.payload[2] == 0x00 || tx.payload[2] == 0x01)
+                {
+                    let target_on = tx.payload[2] == 0x01;
+                    if matches!(
+                        self.known_light_states.get(&tx.dst_addr),
+                        Some(&(st, _)) if st != target_on
+                    ) {
+                        self.known_light_states.remove(&tx.dst_addr);
+                    }
+                }
+                tx.last_tx_us = now_us;
+                self.last_unicast_tx_us = Some(now_us);
+                self.stats.unicasts_sent += 1;
+                self.next_in_flight_timeout_us = self
+                    .next_in_flight_timeout_us
+                    .min(now_us.saturating_add(self.config.aps_ack_timeout_us));
+                out.insert_and_push_unicast(&mut self.in_flight, tx);
+            } else if has_due_verification {
+                let mut best_idx: Option<usize> = None;
+                for (i, v) in self.pending_verifications.iter().enumerate() {
+                    if !v.probe_sent && now_us >= v.due_at_us {
+                        match best_idx {
+                            None => best_idx = Some(i),
+                            Some(bi) if v.due_at_us < self.pending_verifications[bi].due_at_us => {
+                                best_idx = Some(i);
+                            }
+                            _ => {}
                         }
                     }
-                    tx.last_tx_us = now_us;
+                }
+                if let Some(idx) = best_idx {
+                    let dst_addr = self.pending_verifications[idx].dst_addr;
+                    let tsn = self.alloc_zcl_tsn();
+                    let aps_counter = self.alloc_aps_counter();
+                    self.pending_verifications[idx].probe_sent = true;
+                    self.pending_verifications[idx].probe_sent_at_us = now_us;
+                    self.pending_verifications[idx].probe_aps_counter = Some(aps_counter);
+                    self.unsent_verifications = self.unsent_verifications.saturating_sub(1);
+                    if self.unsent_verifications == 0 {
+                        self.next_verification_due_us = u64::MAX;
+                    } else {
+                        self.refresh_verification_wakeup();
+                    }
+                    let payload = build_zcl_read_attributes(tsn, &[ZCL_ATTR_ON_OFF]);
+                    let tx = UnicastTx {
+                        dst_addr,
+                        dst_ep: 1,
+                        src_ep: 1,
+                        cluster_id: CLUSTER_ON_OFF,
+                        profile_id: PROFILE_HA,
+                        aps_counter,
+                        payload,
+                        retries: 0,
+                        last_tx_us: now_us,
+                    };
                     self.last_unicast_tx_us = Some(now_us);
                     self.stats.unicasts_sent += 1;
+                    self.stats.verification_probes_sent += 1;
                     self.next_in_flight_timeout_us = self
                         .next_in_flight_timeout_us
                         .min(now_us.saturating_add(self.config.aps_ack_timeout_us));
                     out.insert_and_push_unicast(&mut self.in_flight, tx);
-                } else if has_due_verification {
-                    let mut best_idx: Option<usize> = None;
-                    for (i, v) in self.pending_verifications.iter().enumerate() {
-                        if !v.probe_sent && now_us >= v.due_at_us {
-                            match best_idx {
-                                None => best_idx = Some(i),
-                                Some(bi)
-                                    if v.due_at_us < self.pending_verifications[bi].due_at_us =>
-                                {
-                                    best_idx = Some(i);
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    if let Some(idx) = best_idx {
-                        let dst_addr = self.pending_verifications[idx].dst_addr;
-                        let tsn = self.alloc_zcl_tsn();
-                        let aps_counter = self.alloc_aps_counter();
-                        self.pending_verifications[idx].probe_sent = true;
-                        self.pending_verifications[idx].probe_sent_at_us = now_us;
-                        self.pending_verifications[idx].probe_aps_counter = Some(aps_counter);
-                        self.unsent_verifications = self.unsent_verifications.saturating_sub(1);
-                        if self.unsent_verifications == 0 {
-                            self.next_verification_due_us = u64::MAX;
-                        } else {
-                            self.refresh_verification_wakeup();
-                        }
-                        let payload = build_zcl_read_attributes(tsn, &[ZCL_ATTR_ON_OFF]);
-                        let tx = UnicastTx {
-                            dst_addr,
-                            dst_ep: 1,
-                            src_ep: 1,
-                            cluster_id: CLUSTER_ON_OFF,
-                            profile_id: PROFILE_HA,
-                            aps_counter,
-                            payload,
-                            retries: 0,
-                            last_tx_us: now_us,
-                        };
-                        self.last_unicast_tx_us = Some(now_us);
-                        self.stats.unicasts_sent += 1;
-                        self.stats.verification_probes_sent += 1;
-                        self.next_in_flight_timeout_us = self
-                            .next_in_flight_timeout_us
-                            .min(now_us.saturating_add(self.config.aps_ack_timeout_us));
-                        out.insert_and_push_unicast(&mut self.in_flight, tx);
-                    }
                 }
+            }
         }
     }
 
@@ -1675,8 +1682,7 @@ impl StormShaper {
                 }
                 for &addr in bucket_targets.iter() {
                     let zcl = self.encode_coalesced_zcl(&cmd);
-                    let _ =
-                        self.enqueue_unicast(addr, 1, src_ep, cmd.cluster_id, PROFILE_HA, zcl);
+                    let _ = self.enqueue_unicast(addr, 1, src_ep, cmd.cluster_id, PROFILE_HA, zcl);
                 }
             }
         }

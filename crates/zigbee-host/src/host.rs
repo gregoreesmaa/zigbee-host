@@ -43,9 +43,9 @@ use crate::aps_zcl::{
     PROFILE_HA, PROFILE_ZDO, REQUEST_KEY_TYPE_TC_LINK_KEY, ZCL_ATTR_ON_OFF,
     ZCL_CMD_READ_ATTRIBUTES_RESPONSE, ZCL_CMD_REPORT_ATTRIBUTES, ZCL_STATUS_SUCCESS,
     ZDO_ACTIVE_EP_REQ, ZDO_ACTIVE_EP_RSP, ZDO_CLUSTER_MGMT_PERMIT_JOINING_REQ, ZDO_DEVICE_ANNCE,
-    ZDO_IEEE_ADDR_REQ, ZDO_IEEE_ADDR_RSP, ZDO_MATCH_DESC_REQ, ZDO_MATCH_DESC_RSP,
-    ZDO_MGMT_LQI_REQ, ZDO_MGMT_LQI_RSP, ZDO_MGMT_RTG_REQ, ZDO_MGMT_RTG_RSP, ZDO_NODE_DESC_REQ,
-    ZDO_NODE_DESC_RSP, ZDO_NWK_ADDR_REQ, ZDO_NWK_ADDR_RSP, ZDO_POWER_DESC_REQ, ZDO_POWER_DESC_RSP,
+    ZDO_IEEE_ADDR_REQ, ZDO_IEEE_ADDR_RSP, ZDO_MATCH_DESC_REQ, ZDO_MATCH_DESC_RSP, ZDO_MGMT_LQI_REQ,
+    ZDO_MGMT_LQI_RSP, ZDO_MGMT_RTG_REQ, ZDO_MGMT_RTG_RSP, ZDO_NODE_DESC_REQ, ZDO_NODE_DESC_RSP,
+    ZDO_NWK_ADDR_REQ, ZDO_NWK_ADDR_RSP, ZDO_POWER_DESC_REQ, ZDO_POWER_DESC_RSP,
     ZDO_SIMPLE_DESC_REQ, ZDO_SIMPLE_DESC_RSP, ZDO_STATUS_INVALID_EP, ZDO_STATUS_SUCCESS,
     ZIGBEE_ALLIANCE_09_KEY, ZIGBEE_ALLIANCE_09_KEY_LOAD_KEY, ZIGBEE_ALLIANCE_09_KEY_TRANSPORT_KEY,
 };
@@ -56,24 +56,22 @@ use crate::nwk::{
     build_rejoin_response_cmd, build_route_reply_cmd, decrypt_nwk_frame_into,
     encode_zigbee_beacon_payload, encrypt_nwk_frame_into, encrypt_nwk_frame_with_relays_parts_into,
     end_device_timeout_secs, find_link_status_entry_for_addr, is_green_power_nwk_fcf,
-    is_interpan_nwk_fcf, parse_end_device_timeout_req_cmd,
-    parse_leave_cmd, parse_network_status_cmd, parse_rejoin_request_cmd,
-    parse_route_record_cmd_into, parse_route_request_cmd, DeviceType, EndDeviceTimeoutRspCmd,
-    LinkStatusEntry, NeighborEntry, NeighborTable, NwkAuxSecHeader, NwkError, NwkFrameControl,
-    NwkFrameType, NwkHeader, RejoinResponseCmd, RouteReplyCmd, SourceRouteCache,
-    ZigbeeBeaconPayload, ZigbeeKeyType, ED_TIMEOUT_PARENT_END_DEVICE_TIMEOUT_REQ_KEEPALIVE,
-    ED_TIMEOUT_PARENT_MAC_DATA_POLL_KEEPALIVE, ED_TIMEOUT_STATUS_INCORRECT_VALUE,
-    ED_TIMEOUT_STATUS_SUCCESS, LINK_STATUS_MAX_ENTRIES, LINK_STATUS_MAX_MISSED,
-    LINK_STATUS_PERIOD_US, MAX_END_DEVICE_CHILDREN, MAX_SOURCE_ROUTE_HOPS, NWK_BROADCAST_ROUTERS,
-    NWK_BROADCAST_RX_ON_IDLE, NWK_CMD_END_DEVICE_TIMEOUT_REQ, NWK_CMD_LEAVE, NWK_CMD_LINK_STATUS,
-    NWK_CMD_NETWORK_STATUS, NWK_CMD_REJOIN_REQUEST, NWK_CMD_ROUTE_RECORD, NWK_CMD_ROUTE_REQUEST,
-    NWK_INTERPAN_FCF, NWK_STATUS_MANY_TO_ONE_ROUTE_FAILURE, NWK_STATUS_NO_ROUTE_AVAILABLE,
-    NWK_STATUS_SOURCE_ROUTE_FAILURE,
+    is_interpan_nwk_fcf, parse_end_device_timeout_req_cmd, parse_leave_cmd,
+    parse_network_status_cmd, parse_rejoin_request_cmd, parse_route_record_cmd_into,
+    parse_route_request_cmd, DeviceType, EndDeviceTimeoutRspCmd, LinkStatusEntry, NeighborEntry,
+    NeighborTable, NwkAuxSecHeader, NwkError, NwkFrameControl, NwkFrameType, NwkHeader,
+    RejoinResponseCmd, RouteReplyCmd, SourceRouteCache, ZigbeeBeaconPayload, ZigbeeKeyType,
+    ED_TIMEOUT_PARENT_END_DEVICE_TIMEOUT_REQ_KEEPALIVE, ED_TIMEOUT_PARENT_MAC_DATA_POLL_KEEPALIVE,
+    ED_TIMEOUT_STATUS_INCORRECT_VALUE, ED_TIMEOUT_STATUS_SUCCESS, LINK_STATUS_MAX_ENTRIES,
+    LINK_STATUS_MAX_MISSED, LINK_STATUS_PERIOD_US, MAX_END_DEVICE_CHILDREN, MAX_SOURCE_ROUTE_HOPS,
+    NWK_BROADCAST_ROUTERS, NWK_BROADCAST_RX_ON_IDLE, NWK_CMD_END_DEVICE_TIMEOUT_REQ, NWK_CMD_LEAVE,
+    NWK_CMD_LINK_STATUS, NWK_CMD_NETWORK_STATUS, NWK_CMD_REJOIN_REQUEST, NWK_CMD_ROUTE_RECORD,
+    NWK_CMD_ROUTE_REQUEST, NWK_INTERPAN_FCF, NWK_STATUS_MANY_TO_ONE_ROUTE_FAILURE,
+    NWK_STATUS_NO_ROUTE_AVAILABLE, NWK_STATUS_SOURCE_ROUTE_FAILURE,
 };
 use crate::persist::{CoordinatorSnapshot, DeviceSnapshotEntry};
 use crate::storm_shaper::{
-    BroadcastTx, CoalescedZclCmd, HostScheduledTx, StormShaper, StormShaperConfig,
-    StormShaperStats,
+    BroadcastTx, CoalescedZclCmd, HostScheduledTx, StormShaper, StormShaperConfig, StormShaperStats,
 };
 
 /// IEEE 802.15.4 MAC Command ID for Association Request (`0x01`).
@@ -1627,7 +1625,8 @@ impl ZigbeeHost {
         cmd: CoalescedZclCmd,
         now_us: u64,
     ) -> bool {
-        self.shaper.enqueue_light_zcl(short_addr, src_ep, cmd, now_us)
+        self.shaper
+            .enqueue_light_zcl(short_addr, src_ep, cmd, now_us)
     }
 
     /// Enqueue an arbitrary APS unicast frame through the paced unicast queue (with ZDO
@@ -2233,61 +2232,60 @@ impl ZigbeeHost {
                             .or(fallback_ieee)
                             .ok_or(HostError::Nwk(NwkError::MissingSourceIeee))?;
                         let is_known = self.device_custom_link_key_ref(device_ieee).is_some();
-                        let (assigned_short, status) = if !is_known
-                            && !self.is_permit_join_open(now_us)
-                        {
-                            // Unknown device (or device without a unique link key) with Permit-Join
-                            // closed: deny without poisoning tables or leaking the Network Key under
-                            // public ZigBeeAlliance09.
-                            (MAC_BROADCAST_ADDR, MAC_ASSOC_STATUS_PAN_ACCESS_DENIED)
-                        } else {
-                            let is_ffd = req.is_ffd();
-                            let already_end_device_child =
-                                self.end_device_children.contains(&device_ieee);
-                            if !is_ffd
-                                && !already_end_device_child
-                                && self.end_device_children.len()
-                                    >= usize::from(self.config.max_end_device_children)
-                            {
-                                (MAC_BROADCAST_ADDR, MAC_ASSOC_STATUS_PAN_AT_CAPACITY)
+                        let (assigned_short, status) =
+                            if !is_known && !self.is_permit_join_open(now_us) {
+                                // Unknown device (or device without a unique link key) with Permit-Join
+                                // closed: deny without poisoning tables or leaking the Network Key under
+                                // public ZigBeeAlliance09.
+                                (MAC_BROADCAST_ADDR, MAC_ASSOC_STATUS_PAN_ACCESS_DENIED)
                             } else {
-                                let candidate = self
-                                    .ieee_to_short(device_ieee)
-                                    .filter(|&s| s != COORDINATOR_SHORT_ADDR && s < 0xFFF8)
-                                    .or_else(|| {
-                                        (src_addr != COORDINATOR_SHORT_ADDR
-                                            && src_addr < 0xFFF8
-                                            && self
-                                                .short_to_ieee
-                                                .get(&src_addr)
-                                                .is_none_or(|&i| i == device_ieee))
-                                        .then_some(src_addr)
-                                    })
-                                    .or_else(|| self.alloc_router_short_addr());
-                                if let Some(short_addr) = candidate {
-                                    // Unauthenticated Rejoin Request: do NOT wipe incoming_frame_counters,
-                                    // source_routes, aps_dup_table, or overwrite neighbors!
-                                    self.bind_short_to_ieee(short_addr, device_ieee);
-                                    if let Some(rec) = self.devices.get_mut(&device_ieee) {
-                                        rec.flags &= !DEV_FLAG_SENT_EXT_NONCE;
-                                    }
-                                    let rx_on_when_idle = (req.capability & (1 << 3)) != 0;
-                                    if is_ffd {
-                                        self.remove_end_device_child(device_ieee);
-                                        self.sleepy_neighbors.remove(&short_addr);
-                                    } else {
-                                        self.add_end_device_child(device_ieee);
-                                        self.set_neighbor_rx_on_when_idle(
-                                            short_addr,
-                                            rx_on_when_idle,
-                                        );
-                                    }
-                                    (short_addr, MAC_ASSOC_STATUS_SUCCESS)
-                                } else {
+                                let is_ffd = req.is_ffd();
+                                let already_end_device_child =
+                                    self.end_device_children.contains(&device_ieee);
+                                if !is_ffd
+                                    && !already_end_device_child
+                                    && self.end_device_children.len()
+                                        >= usize::from(self.config.max_end_device_children)
+                                {
                                     (MAC_BROADCAST_ADDR, MAC_ASSOC_STATUS_PAN_AT_CAPACITY)
+                                } else {
+                                    let candidate = self
+                                        .ieee_to_short(device_ieee)
+                                        .filter(|&s| s != COORDINATOR_SHORT_ADDR && s < 0xFFF8)
+                                        .or_else(|| {
+                                            (src_addr != COORDINATOR_SHORT_ADDR
+                                                && src_addr < 0xFFF8
+                                                && self
+                                                    .short_to_ieee
+                                                    .get(&src_addr)
+                                                    .is_none_or(|&i| i == device_ieee))
+                                            .then_some(src_addr)
+                                        })
+                                        .or_else(|| self.alloc_router_short_addr());
+                                    if let Some(short_addr) = candidate {
+                                        // Unauthenticated Rejoin Request: do NOT wipe incoming_frame_counters,
+                                        // source_routes, aps_dup_table, or overwrite neighbors!
+                                        self.bind_short_to_ieee(short_addr, device_ieee);
+                                        if let Some(rec) = self.devices.get_mut(&device_ieee) {
+                                            rec.flags &= !DEV_FLAG_SENT_EXT_NONCE;
+                                        }
+                                        let rx_on_when_idle = (req.capability & (1 << 3)) != 0;
+                                        if is_ffd {
+                                            self.remove_end_device_child(device_ieee);
+                                            self.sleepy_neighbors.remove(&short_addr);
+                                        } else {
+                                            self.add_end_device_child(device_ieee);
+                                            self.set_neighbor_rx_on_when_idle(
+                                                short_addr,
+                                                rx_on_when_idle,
+                                            );
+                                        }
+                                        (short_addr, MAC_ASSOC_STATUS_SUCCESS)
+                                    } else {
+                                        (MAC_BROADCAST_ADDR, MAC_ASSOC_STATUS_PAN_AT_CAPACITY)
+                                    }
                                 }
-                            }
-                        };
+                            };
                         let rsp_bytes = build_rejoin_response_cmd(&RejoinResponseCmd {
                             network_addr: assigned_short,
                             status,
@@ -2916,8 +2914,9 @@ impl ZigbeeHost {
         }
         match cmd_id {
             APS_CMD_UPDATE_DEVICE => {
-                let originator_has_unique_key =
-                    self.device_custom_link_key_ref(aps_originator_ieee).is_some();
+                let originator_has_unique_key = self
+                    .device_custom_link_key_ref(aps_originator_ieee)
+                    .is_some();
                 if !aps.security && originator_has_unique_key {
                     return Err(HostError::ApsZcl(ApsZclError::SecurityNotEnabled));
                 }
@@ -2991,8 +2990,7 @@ impl ZigbeeHost {
                     let hdr_len =
                         ApsHeader::command(aps_cnt, false, true).try_encode_into(&mut aps_buf)?;
                     let confirm_bytes = confirm.encode();
-                    aps_buf[hdr_len..hdr_len + confirm_bytes.len()]
-                        .copy_from_slice(&confirm_bytes);
+                    aps_buf[hdr_len..hdr_len + confirm_bytes.len()].copy_from_slice(&confirm_bytes);
                     let confirm_frame = self.build_encrypted_nwk_data_spinel(
                         src_addr,
                         true,
@@ -3007,8 +3005,7 @@ impl ZigbeeHost {
                         None,
                     ));
                 }
-                let (verified, confirm_frame) =
-                    self.handle_tclk_verify_key(src_addr, &verify)?;
+                let (verified, confirm_frame) = self.handle_tclk_verify_key(src_addr, &verify)?;
                 if verified {
                     if let Some(pending_fc) = verified_pending_aps_fc {
                         let rec = self.devices.entry(verify.src_ieee).or_default();
@@ -3055,11 +3052,7 @@ impl ZigbeeHost {
     }
 
     #[inline]
-    fn build_rx_aps_meta(
-        nwk_header: &NwkHeader,
-        aps: &ApsHeader,
-        raw_zcl: Vec<u8>,
-    ) -> RxApsMeta {
+    fn build_rx_aps_meta(nwk_header: &NwkHeader, aps: &ApsHeader, raw_zcl: Vec<u8>) -> RxApsMeta {
         RxApsMeta {
             dst_endpoint: aps.dst_endpoint.unwrap_or(1),
             group_id: aps.group_id.unwrap_or(0x0000),
@@ -3078,9 +3071,8 @@ impl ZigbeeHost {
     ) {
         let aps_cnt = self.shaper.alloc_aps_counter();
         let mut buf = [0u8; 96];
-        let Ok(hdr_len) =
-            ApsHeader::zdo(ApsDeliveryMode::Unicast, rsp_cluster, aps_cnt, true)
-                .try_encode_into(&mut buf)
+        let Ok(hdr_len) = ApsHeader::zdo(ApsDeliveryMode::Unicast, rsp_cluster, aps_cnt, true)
+            .try_encode_into(&mut buf)
         else {
             return;
         };
@@ -3362,9 +3354,7 @@ impl ZigbeeHost {
                             extended_pan_id: self.config.extended_pan_id,
                             extended_addr: n.ext_addr.unwrap_or(0),
                             network_addr: n.short_addr,
-                            flags1: (dev_type & 0x03)
-                                | ((rx_on & 0x03) << 2)
-                                | ((rel & 0x07) << 4),
+                            flags1: (dev_type & 0x03) | ((rx_on & 0x03) << 2) | ((rel & 0x07) << 4),
                             flags2: permit_flag,
                             depth: 1,
                             lqi: n.lqi,
@@ -3465,8 +3455,9 @@ impl ZigbeeHost {
                                 }
                             }
                         }
-                        let meta = capture_meta
-                            .then(|| Self::build_rx_aps_meta(nwk_header, aps, aps_payload.to_vec()));
+                        let meta = capture_meta.then(|| {
+                            Self::build_rx_aps_meta(nwk_header, aps, aps_payload.to_vec())
+                        });
                         return Ok((
                             HostEvent::AttributeReports {
                                 src_addr,
@@ -3492,8 +3483,9 @@ impl ZigbeeHost {
                                 }
                             }
                         }
-                        let meta = capture_meta
-                            .then(|| Self::build_rx_aps_meta(nwk_header, aps, aps_payload.to_vec()));
+                        let meta = capture_meta.then(|| {
+                            Self::build_rx_aps_meta(nwk_header, aps, aps_payload.to_vec())
+                        });
                         return Ok((
                             HostEvent::ReadAttributesResponse {
                                 src_addr,
@@ -3775,17 +3767,18 @@ impl ZigbeeHost {
                         src_ieee: self.config.ext_addr,
                     };
                     let aps_cnt = self.shaper.alloc_aps_counter();
-                    let aps_res =
-                        if let Some(custom_key) = self.device_custom_link_key_ref(upd.device_ieee) {
-                            build_transport_key_aps(&cmd, aps_cnt, aps_fc, custom_key)
-                        } else {
-                            build_transport_key_aps_with_cipher(
-                                &cmd,
-                                aps_cnt,
-                                aps_fc,
-                                &self.well_known_ktk_cipher,
-                            )
-                        };
+                    let aps_res = if let Some(custom_key) =
+                        self.device_custom_link_key_ref(upd.device_ieee)
+                    {
+                        build_transport_key_aps(&cmd, aps_cnt, aps_fc, custom_key)
+                    } else {
+                        build_transport_key_aps_with_cipher(
+                            &cmd,
+                            aps_cnt,
+                            aps_fc,
+                            &self.well_known_ktk_cipher,
+                        )
+                    };
                     let tk_frame = aps_res.map_err(HostError::from).and_then(|aps_bytes| {
                         if parent_short != COORDINATOR_SHORT_ADDR {
                             self.wrap_transport_key_via_router_spinel(

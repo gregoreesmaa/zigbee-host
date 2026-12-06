@@ -13,14 +13,13 @@ use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 use zigbee_host::{
     decode_snapshot, encode_snapshot, parse_gp_frame, ApsDeliveryMode, ApsFrameType, ApsHeader,
-    CoalescedZclCmd, GpAppId, GpSecurityLevel, HostError, HostEvent, RxApsMeta,
-    UpdateDeviceStatus, ZigbeeHost, ZigbeeHostConfig, CLUSTER_COLOR_CONTROL, CLUSTER_GREEN_POWER,
-    CLUSTER_GROUPS, CLUSTER_LEVEL_CONTROL, CLUSTER_ON_OFF, CLUSTER_TOUCHLINK,
-    ENDPOINT_GREEN_POWER, LINK_STATUS_JITTER_US, MAC_ASSOC_STATUS_SUCCESS, NWK_CMD_ROUTE_RECORD,
-    PROFILE_GP, PROFILE_HA, PROFILE_ZDO, PROFILE_ZLL, SNAPSHOT_FC_SAFETY_JUMP,
-    ZCL_CMD_COLOR_MOVE_TO_COLOR, ZCL_CMD_COLOR_MOVE_TO_COLOR_TEMPERATURE,
-    ZCL_CMD_COLOR_MOVE_TO_HUE_AND_SATURATION, ZCL_CMD_LEVEL_MOVE_TO_LEVEL,
-    ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF,
+    CoalescedZclCmd, GpAppId, GpSecurityLevel, HostError, HostEvent, RxApsMeta, UpdateDeviceStatus,
+    ZigbeeHost, ZigbeeHostConfig, CLUSTER_COLOR_CONTROL, CLUSTER_GREEN_POWER, CLUSTER_GROUPS,
+    CLUSTER_LEVEL_CONTROL, CLUSTER_ON_OFF, CLUSTER_TOUCHLINK, ENDPOINT_GREEN_POWER,
+    LINK_STATUS_JITTER_US, MAC_ASSOC_STATUS_SUCCESS, NWK_CMD_ROUTE_RECORD, PROFILE_GP, PROFILE_HA,
+    PROFILE_ZDO, PROFILE_ZLL, SNAPSHOT_FC_SAFETY_JUMP, ZCL_CMD_COLOR_MOVE_TO_COLOR,
+    ZCL_CMD_COLOR_MOVE_TO_COLOR_TEMPERATURE, ZCL_CMD_COLOR_MOVE_TO_HUE_AND_SATURATION,
+    ZCL_CMD_LEVEL_MOVE_TO_LEVEL, ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF,
 };
 use zigbee_znp::nv::{
     EX_NWK_SEC_MATERIAL_TABLE, NV_NWK_ACTIVE_KEY_INFO, NV_OSAL_SUB_ID, NV_PRECFGKEY,
@@ -307,7 +306,12 @@ impl<N: NvStore> ZigbeeNcp<N> {
     /// Register a Zigbee group and its member short addresses for onboard
     /// `StormShaper` ZCL On/Off, Level & Color groupcast coalescing.
     pub fn register_group(&mut self, group_id: u16, members: impl IntoIterator<Item = u16>) {
-        register_group_in(&mut self.group_members, self.host.as_deref_mut(), group_id, members);
+        register_group_in(
+            &mut self.group_members,
+            self.host.as_deref_mut(),
+            group_id,
+            members,
+        );
     }
 
     fn remove_from_all_groups(&mut self, member: u16) {
@@ -708,7 +712,13 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 extended_pan_id,
                 network_key,
             } => {
-                self.handle_form_network(channel_mask, pan_id, extended_pan_id, network_key, now_us);
+                self.handle_form_network(
+                    channel_mask,
+                    pan_id,
+                    extended_pan_id,
+                    network_key,
+                    now_us,
+                );
             }
             DeferredServerAction::StartNetworkSteering => {
                 const STEERING_DURATION_SECS: u8 = 180;
@@ -1416,8 +1426,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 let gpp_distance = if rx_rssi == 0 {
                     0xFF
                 } else {
-                    let rssi_6bit =
-                        (((i16::from(rx_rssi)).clamp(-110, 16) + 110) / 2) as u8 & 0x3F;
+                    let rssi_6bit = (((i16::from(rx_rssi)).clamp(-110, 16) + 110) / 2) as u8 & 0x3F;
                     let lqi_2bit = (link_quality >> 6) & 0x03;
                     (lqi_2bit << 6) | rssi_6bit
                 };
@@ -1516,14 +1525,14 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 // on FormNetwork / SoftReset; live SYS_NV_READ queries also overlay the
                 // latest in-RAM FC so hot 512-frame steps only touch NV_ITEM_HOST_FC.
                 let mut sec_buf = [0u8; 12];
-                if self
-                    .server
-                    .nv()
-                    .get_into(NV_SYS_ID_ZSTACK, EX_NWK_SEC_MATERIAL_TABLE, 0, &mut sec_buf)
-                    == Some(12)
+                if self.server.nv().get_into(
+                    NV_SYS_ID_ZSTACK,
+                    EX_NWK_SEC_MATERIAL_TABLE,
+                    0,
+                    &mut sec_buf,
+                ) == Some(12)
                 {
-                    let prev =
-                        u32::from_le_bytes([sec_buf[0], sec_buf[1], sec_buf[2], sec_buf[3]]);
+                    let prev = u32::from_le_bytes([sec_buf[0], sec_buf[1], sec_buf[2], sec_buf[3]]);
                     if nwk_fc > prev {
                         sec_buf[0..4].copy_from_slice(&nwk_fc.to_le_bytes());
                         self.server.nv_mut().set(
@@ -1543,7 +1552,9 @@ impl<N: NvStore> ZigbeeNcp<N> {
     fn maybe_persist_host_fc(&mut self) {
         let needs_persist = match self.host.as_ref() {
             Some(host) => {
-                host.nwk_frame_counter().saturating_sub(self.persisted_nwk_fc) >= FC_PERSIST_STEP
+                host.nwk_frame_counter()
+                    .saturating_sub(self.persisted_nwk_fc)
+                    >= FC_PERSIST_STEP
                     || host
                         .aps_frame_counter()
                         .saturating_sub(self.persisted_aps_fc)
@@ -1686,8 +1697,9 @@ impl<N: NvStore> ZigbeeNcp<N> {
             prop: Some(prop),
             payload,
         };
-        self.spinel_tx
-            .push_with(payload.len() + 16, |out| encode_spinel_frame(&frame, out).ok());
+        self.spinel_tx.push_with(payload.len() + 16, |out| {
+            encode_spinel_frame(&frame, out).ok()
+        });
     }
 
     fn push_spinel_soft_reset_iid(&mut self) {
@@ -1890,8 +1902,8 @@ fn handle_send_af_data(
     // Inter-PAN / Touchlink TX (13-0402 §10.2.1): matches TI Z-Stack's
     // `StubAPS_InterPan(panId, endPoint)` rule so normal intra-PAN ZLL traffic
     // from an endpoint registered via `AF_INTER_PAN_CTL(Reg)` is never hijacked.
-    let is_interpan = req.dst_endpoint == 0xFE
-        || (req.dst_pan_id != 0 && req.dst_pan_id != host.config().pan_id);
+    let is_interpan =
+        req.dst_endpoint == 0xFE || (req.dst_pan_id != 0 && req.dst_pan_id != host.config().pan_id);
     if is_interpan {
         let dst_pan_id = if req.dst_pan_id == 0 {
             MAC_BROADCAST_ADDR
@@ -2019,8 +2031,11 @@ fn handle_send_af_data(
                 let total = hdr_len + req.data.len();
                 if total <= MAX_PSDU_LEN {
                     aps_buf[hdr_len..total].copy_from_slice(req.data);
-                    let ok =
-                        host.enqueue_aps_broadcast(dst_short, req.radius, aps_buf[..total].to_vec());
+                    let ok = host.enqueue_aps_broadcast(
+                        dst_short,
+                        req.radius,
+                        aps_buf[..total].to_vec(),
+                    );
                     flush_host_spinel_into(Some(host), spinel_tx, use_ot_stream_raw_meta, now_us);
                     ok
                 } else {
@@ -2046,7 +2061,8 @@ fn handle_send_af_data(
                     host.seed_source_route(dst_short, req.relay_list, last_tick_us);
                 }
 
-                let ok = if req.dst_endpoint == 1 && is_in_registered_group(group_members, dst_short)
+                let ok = if req.dst_endpoint == 1
+                    && is_in_registered_group(group_members, dst_short)
                 {
                     if req.cluster_id == CLUSTER_ON_OFF {
                         if let Some(on) = parse_zcl_on_off_state(req.data) {

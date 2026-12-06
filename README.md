@@ -72,12 +72,20 @@ flowchart TD
 
 ## Spec-First + `// EDGE-CASE:` Philosophy
 
-Protocol stacks rot when vendor workarounds get silently tangled into core state machines. `zigbee-host` enforces a strict boundary:
+Protocol stacks rot when vendor workarounds get silently tangled into core state machines. `zigbee-host` enforces a strict boundary and implements the full Zigbee 3.0 coordinator stack cleanly from the specifications:
 
-1. **Modules mirror the specifications.** `zigbee-host` is structured directly along **Zigbee PRO (`05-3474-23`)** and **Base Device Behavior (`13-0402`)**:
+- **IEEE 802.15.4-2015** — MAC framing, association, beacons, indirect TX, AES-128-CCM\*, CRC-16, and OpenThread Multi-IID Spinel / HDLC-Lite
+- **Zigbee PRO (`05-3474`)** — NWK framing, source routing, MTORR, neighbor tables, 15 s Link Status, APS framing/dedup/tunneling, NWK/APS AES-128-CCM\* security, and ZDO discovery/commissioning
+- **Base Device Behavior (`13-0402`)** — Trust Center Link Keys, BDB Install Codes, and **Inter-PAN / Touchlink** commissioning
+- **Zigbee Green Power (`14-0563`)** — Stub NWK framing (`AppId::SrcId` & `AppId::Ieee`), AES-128-CCM\* `MIC-32` / `ENC-MIC-32` security, and bounded replay protection (`green_power`)
+- **Zigbee Cluster Library (`ZCL r8`)** — attribute read/report codecs and core clusters (On/Off, Level Control, Color Control, Groups, Green Power, Touchlink)
+- **TI Z-Stack 3.x.0 ZNP** — Monitor & Test (MT) wire protocol server (`zigbee-znp`) with `NvStore` persistence for stock Zigbee2MQTT and Home Assistant ZHA
+
+1. **Modules mirror the specifications.** `zigbee-host` is structured directly along **Zigbee PRO (`05-3474`)**, **BDB (`13-0402`)**, **Green Power (`14-0563`)**, and **ZCL r8**:
    - `mac` — IEEE 802.15.4-2015 association, beacons, and indirect TX constants
-   - `nwk_layer` — NWK framing, source routing, MTORR, neighbor tables, 15 s Link Status
-   - `aps` — APS framing, duplicate filtering, tunneling, and ZCL codecs
+   - `nwk_layer` — NWK framing, source routing, MTORR, neighbor tables, 15 s Link Status, and Inter-PAN FCF detection
+   - `aps` — APS framing, duplicate filtering, tunneling, Inter-PAN / Touchlink, and ZCL r8 codecs
+   - `green_power` — Zigbee Green Power (`14-0563`) Stub NWK, CCM\* security, and replay table
    - `security` — NWK/APS AES-128-CCM\*, Trust Center Link Keys, and BDB Install Codes
    - `zdo` — ZDO discovery, `Mgmt_Lqi`, `Mgmt_Rtg`, `Mgmt_Permit_Joining`, `Device_annce`
    - `persist` — `no_std` non-volatile storage traits
@@ -103,57 +111,179 @@ Protocol stacks rot when vendor workarounds get silently tangled into core state
 | Crate | `no_std` | Unsafe Policy | Role |
 | :--- | :---: | :---: | :--- |
 | [`crates/ieee802154-core`](crates/ieee802154-core) | Yes | `#![forbid(unsafe_code)]` | IEEE 802.15.4-2015 MAC framing, AES-128-CCM\*, CRC-16, and OpenThread Multi-IID Spinel / HDLC-Lite codec |
-| [`crates/zigbee-host`](crates/zigbee-host) | Yes (`+alloc`) | `#![forbid(unsafe_code)]` | Zigbee PRO (`05-3474-23`) & BDB (`13-0402`) coordinator stack, NWK/APS security, ZDO, NV persistence, and `StormShaper` |
+| [`crates/zigbee-host`](crates/zigbee-host) | Yes (`+alloc`) | `#![forbid(unsafe_code)]` | Zigbee PRO (`05-3474`), BDB (`13-0402` + Inter-PAN/Touchlink), Green Power (`14-0563`), ZCL r8, NWK/APS security, ZDO, NV persistence, and `StormShaper` |
 | [`crates/zigbee-znp`](crates/zigbee-znp) | Yes (`+alloc`) | `#![forbid(unsafe_code)]` | Zero-dependency Z-Stack 3.x.0 Monitor & Test (MT) / ZNP serial wire protocol server and `NvStore` trait |
 | [`crates/zigbee-ncp`](crates/zigbee-ncp) | Yes (`+alloc`) | `#![forbid(unsafe_code)]` core (`unsafe` isolated to `ffi`) | Wires `ZnpServer` to `ZigbeeHost`, exports C FFI ([`zigbee_ncp_ffi.h`](crates/zigbee-ncp/include/zigbee_ncp_ffi.h)), and builds `zigbee-ncp-host` (`std` feature) |
 | [`firmware/esp32s3-zigbee-ncp-shim`](firmware/esp32s3-zigbee-ncp-shim) | Yes (`staticlib`) | Allocator/panic shim only | Standalone ESP-IDF `libzigbee_ncp.a` shim forwarding Rust allocations to `malloc`/`free`/`realloc` and panics to `abort()` |
 
 ---
 
-## Quickstart
+## Deployment Runbooks
 
-### 1. Host Daemon (`zigbee-ncp-host`)
+Choose either **Runbook A (On-Host Daemon)** for any Linux/macOS/Windows host with a Spinel RCP, or **Runbook B (In-Firmware Onboard NCP)** to run the exact same Rust stack inside the ZBT-2's ESP32-S3 with zero host daemon.
 
-Build the host daemon (requires Rust `1.88+`):
+### Ready-to-Paste Example Configs
+
+- [`examples/z2m-on-host.yaml`](examples/z2m-on-host.yaml) — Zigbee2MQTT `configuration.yaml` snippet for `zigbee-ncp-host` over TCP (`:6638`)
+- [`examples/z2m-in-firmware-zbt2.yaml`](examples/z2m-in-firmware-zbt2.yaml) — Zigbee2MQTT `configuration.yaml` snippet for direct ZBT-2 onboard NCP on `if02`
+- [`examples/zigbee-ncp-host.service`](examples/zigbee-ncp-host.service) — Hardened `systemd` service unit (`Restart=always`, `UMask=0077`, filesystem confinement)
+- [`examples/zha-setup.md`](examples/zha-setup.md) — Home Assistant ZHA (`zigpy-znp`) setup guide for both on-host TCP and in-firmware USB
+
+---
+
+### Runbook A: On-Host Daemon (`zigbee-ncp-host`)
+
+#### 1. Build `zigbee-ncp-host`
+
+Native release build (requires Rust `1.88+`):
 
 ```bash
 cargo build --release -p zigbee-ncp --features std --bin zigbee-ncp-host
+# Output: target/release/zigbee-ncp-host
 ```
 
-Run it against a MultiPAN RCP Spinel `IID 1` serial port or TCP bridge:
+Static Linux ARM64 cross-compile (e.g. Raspberry Pi 4/5 / Home Assistant OS):
+
+```bash
+rustup target add aarch64-unknown-linux-musl
+cargo build --release --target aarch64-unknown-linux-musl -p zigbee-ncp --features std --bin zigbee-ncp-host
+# Output: target/aarch64-unknown-linux-musl/release/zigbee-ncp-host
+```
+
+#### 2. Run Against an OpenThread / MultiPAN Spinel RCP
+
+- **ZBT-2 Dual-CDC (`if02`)**: the ESP32-S3 bridge transparently stamps/strips Spinel `IID 1`, so pass `--spinel-wire-iid 0`:
+
+```bash
+./target/release/zigbee-ncp-host \
+  --spinel /dev/serial/by-id/usb-Open-MultiPAN_ZBT-2_Open-MultiPAN_<SERIAL>-if02 \
+  --baud 460800 \
+  --spinel-wire-iid 0 \
+  --listen 127.0.0.1:6638 \
+  --nv-file /var/lib/zigbee-ncp/zigbee_ncp_nv.bin \
+  --ieee 0x00124b0000000001
+```
+
+- **Raw MultiPAN Spinel RCP** (direct UART or `tcp://<host>:<port>` carrying multiplexed IIDs on the wire): keep the default `--spinel-wire-iid 1`:
 
 ```bash
 ./target/release/zigbee-ncp-host \
   --spinel /dev/ttyACM1 \
   --baud 460800 \
-  --listen 0.0.0.0:6638 \
-  --nv-file /config/zigbee2mqtt/zigbee_ncp_nv.bin \
+  --spinel-wire-iid 1 \
+  --listen 127.0.0.1:6638 \
+  --nv-file /var/lib/zigbee-ncp/zigbee_ncp_nv.bin \
   --ieee 0x00124b0000000001
 ```
 
-`--spinel` also accepts `tcp://<host>:<port>`. All options and defaults:
+All `zigbee-ncp-host` CLI flags and defaults (verified against [`zigbee_ncp_host.rs`](crates/zigbee-ncp/src/bin/zigbee_ncp_host.rs)):
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
-| `--spinel <target>` | *(required)* | Spinel `IID 1` serial device path or `tcp://host:port` |
+| `--spinel <target>` | *(required)* | Spinel serial device path or `tcp://host:port` |
 | `--baud <rate>` | `460800` | Serial baud rate |
-| `--listen <addr>` | `0.0.0.0:6638` | ZNP TCP listen address |
-| `--nv-file <path>` | `/config/zigbee2mqtt/zigbee_ncp_nv.bin` | Atomic file-backed NV persistence path |
-| `--ieee <hex>` | `0x00124b0000000001` | Coordinator 64-bit IEEE extended address |
+| `--spinel-wire-iid <0\|1>` | `1` | Spinel wire IID on transport (`0..=3`; use `0` for ZBT-2 Dual-CDC `if02`, `1` for raw MultiPAN RCP) |
+| `--listen <addr>` | `0.0.0.0:6638` | ZNP TCP listen address (use `127.0.0.1:6638` for local-only deployments) |
+| `--ieee <hex>` | `0x00124b0000000001` | Coordinator 64-bit IEEE extended address in hex |
+| `--nv-file <path>` | `/config/zigbee2mqtt/zigbee_ncp_nv.bin` | Atomic CRC32-verified NV persistence file (`0600` permissions) |
+| `--init-nwk-fc <u32>` | `1` | Minimum initial outgoing NWK frame counter (raise when migrating an existing network) |
+| `--init-aps-fc <u32>` | `1` | Minimum initial outgoing APS frame counter |
+| `--verbose` | `false` | Log all ZNP TX/RX frames |
 
-Point **stock Zigbee2MQTT** at the daemon in `configuration.yaml`:
+#### 3. Install as a Hardened `systemd` Service
 
-```yaml
-serial:
-  port: tcp://<host>:6638
-  adapter: zstack
+Use the ready-to-paste unit in [`examples/zigbee-ncp-host.service`](examples/zigbee-ncp-host.service) (`Restart=always`, `UMask=0077`, `ProtectSystem=strict`, dedicated `zigbee-ncp` user in `dialout`):
+
+```bash
+sudo install -m 0755 target/release/zigbee-ncp-host /usr/local/bin/zigbee-ncp-host
+sudo useradd --system --no-create-home --groups dialout --shell /usr/sbin/nologin zigbee-ncp
+sudo install -d -m 0700 -o zigbee-ncp -g zigbee-ncp /var/lib/zigbee-ncp
+sudo cp examples/zigbee-ncp-host.service /etc/systemd/system/zigbee-ncp-host.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now zigbee-ncp-host.service
 ```
 
-For **stock Home Assistant ZHA**, select **ZNP (Texas Instruments)** during setup and enter `socket://<host>:6638`.
+#### 4. Connect Stock Zigbee2MQTT or ZHA
 
-### 2. Embedded C FFI (`libzigbee_ncp.a`)
+- **Zigbee2MQTT** — copy [`examples/z2m-on-host.yaml`](examples/z2m-on-host.yaml) into your `configuration.yaml`:
+  ```yaml
+  serial:
+    port: tcp://127.0.0.1:6638
+    adapter: zstack
+  ```
+- **Home Assistant ZHA** — follow [`examples/zha-setup.md`](examples/zha-setup.md) (select **ZNP**, serial device `socket://127.0.0.1:6638`).
 
-On embedded targets (such as the ZBT-2 ESP32-S3 via [`firmware/esp32s3-zigbee-ncp-shim`](firmware/esp32s3-zigbee-ncp-shim)), include [`crates/zigbee-ncp/include/zigbee_ncp_ffi.h`](crates/zigbee-ncp/include/zigbee_ncp_ffi.h) and drive the NCP from your serial/Spinel event loop:
+---
+
+### Runbook B: In-Firmware Onboard NCP (ZBT-2 ESP32-S3)
+
+Run `zigbee-host` directly inside the Nabu Casa ZBT-2's **ESP32-S3** so USB `if00` serves Thread (OTBR) and USB `if02` exposes **Z-Stack 3.x.0 ZNP** natively over USB — **zero host daemon required**.
+
+#### 1. Cross-Compile `libzigbee_ncp.a` for Xtensa ESP32-S3
+
+Requires the Espressif Rust toolchain (`espup install`, `+esp` toolchain):
+
+```bash
+cd firmware/esp32s3-zigbee-ncp-shim
+cargo +esp build --release --target xtensa-esp32s3-none-elf -Z build-std=core,alloc
+# Output: target/xtensa-esp32s3-none-elf/release/libzigbee_ncp.a
+```
+
+#### 2. Link Into ESP-IDF (`open-multipan`)
+
+In the companion [`open-multipan`](https://github.com/gregoreesmaa/open-multipan) ESP32-S3 project (`firmware/zbt2-stock-multipan/esp32s3`, ESP-IDF >= 5.2), copy `libzigbee_ncp.a` into `prebuilt/libzigbee_ncp.a` (or pass `-DZIGBEE_NCP_LIB=/path/to/libzigbee_ncp.a`) and build with the onboard NCP overlay (`CONFIG_MULTIPAN_ONBOARD_ZIGBEE_NCP=y` + `partitions_ncp.csv`):
+
+```bash
+cp /path/to/zigbee-host/firmware/esp32s3-zigbee-ncp-shim/target/xtensa-esp32s3-none-elf/release/libzigbee_ncp.a \
+   prebuilt/libzigbee_ncp.a
+
+idf.py -B build-ncp \
+  -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.ncp.defaults" \
+  build
+```
+
+`partitions_ncp.csv` reserves a dedicated **128 KB `nvs` partition at `0x9000`** for Z-Stack NV items (network key, device table, frame counters, TCLK seed) and places the `factory` application at **`0x30000`**.
+
+#### 3. Flash the ZBT-2 ESP32-S3 via `esptool`
+
+Enter ESP32-S3 ROM USB Download Bootloader by opening ZBT-2 `if00` sequentially at `150` → `300` → `1200` baud (within 5 s) to reach the `cmd> ` prompt and sending `be`.
+
+- **Fresh flash (merged image at `0x0` — first install or partition table change):**
+  ```bash
+  esptool --chip esp32s3 merge-bin -o zbt2-ncp-merged.bin \
+    --flash-mode dio --flash-freq 80m --flash-size 2MB \
+    0x0     build-ncp/bootloader/bootloader.bin \
+    0x8000  build-ncp/partition_table/partition-table.bin \
+    0x30000 build-ncp/zbt2_multipan_bridge.bin
+
+  esptool --chip esp32s3 --port <BOOTLOADER_PORT> write-flash \
+    --flash-mode dio --flash-freq 80m --flash-size 2MB \
+    0x0 zbt2-ncp-merged.bin
+  ```
+- **NVS-preserving firmware upgrade (app-only at `0x30000` — keeps paired Zigbee network & keys intact):**
+  ```bash
+  esptool --chip esp32s3 --port <BOOTLOADER_PORT> write-flash \
+    --flash-mode dio --flash-freq 80m --flash-size 2MB \
+    0x30000 build-ncp/zbt2_multipan_bridge.bin
+  ```
+
+#### 4. Connect Stock Zigbee2MQTT or ZHA Directly Over USB
+
+- **Zigbee2MQTT** — copy [`examples/z2m-in-firmware-zbt2.yaml`](examples/z2m-in-firmware-zbt2.yaml) into your `configuration.yaml`:
+  ```yaml
+  serial:
+    port: /dev/serial/by-id/usb-Open-MultiPAN_ZBT-2_Open-MultiPAN_<SERIAL>-if02
+    adapter: zstack
+    baudrate: 460800
+    rtscts: false
+  ```
+- **Home Assistant ZHA** — follow [`examples/zha-setup.md`](examples/zha-setup.md) (select **ZNP**, `-if02` device, `460800` baud, flow control `None`).
+
+---
+
+### Embedded C FFI (`libzigbee_ncp.a`)
+
+For custom embedded targets, include [`crates/zigbee-ncp/include/zigbee_ncp_ffi.h`](crates/zigbee-ncp/include/zigbee_ncp_ffi.h) and drive the NCP from your serial/Spinel event loop:
 
 ```c
 #include "zigbee_ncp_ffi.h"
@@ -190,10 +320,10 @@ zigbee_ncp_destroy(ncp);
 
 ## Testing & Verification
 
-The workspace ships with **281 unit and integration tests** covering IEEE 802.15.4 framing/AES-CCM\*, Zigbee PRO NWK routing & APS/ZDO security, Z-Stack 3.x.0 ZNP wire compliance, storm shaping at scale, and end-to-end ZNP ↔ Spinel flows:
+The workspace ships with **340 unit and integration tests** covering IEEE 802.15.4 framing/AES-CCM\*, Zigbee PRO NWK routing & APS/ZDO security, Z-Stack 3.x.0 ZNP wire compliance, storm shaping at scale, and end-to-end ZNP ↔ Spinel flows:
 
 ```bash
-# Run all 281 workspace tests (including std host binary support)
+# Run all 340 workspace tests (including std host binary support)
 cargo test --workspace --all-features
 
 # Verify pure no_std compilation of core crates
@@ -205,10 +335,10 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 
 | Crate | Verified Tests | Focus |
 | :--- | :---: | :--- |
-| `ieee802154-core` | 73 | 802.15.4 MAC, AES-128-CCM\*, CRC-16, Spinel/HDLC-Lite clean-room spec vectors |
-| `zigbee-host` | 140 | NWK routing/MTORR/Link Status, APS/ZCL, CCM\* security, ZDO, NV persistence, `StormShaper` |
-| `zigbee-znp` | 31 | MT framing/FCS, Z-Stack 3.x.0 startup & AF/ZDO/NV/BDB wire compliance |
-| `zigbee-ncp` | 37 | ZNP ↔ Spinel E2E, border/edge cases, storm & scale, release regression suite |
+| `ieee802154-core` | 74 | 802.15.4 MAC, AES-128-CCM\*, CRC-16, Spinel/HDLC-Lite clean-room spec vectors |
+| `zigbee-host` | 160 | NWK routing/MTORR/Link Status, APS/ZCL, CCM\* security, ZDO, NV persistence, `StormShaper` |
+| `zigbee-znp` | 44 | MT framing/FCS, Z-Stack 3.x.0 startup & AF/ZDO/NV/BDB wire compliance |
+| `zigbee-ncp` | 62 | ZNP ↔ Spinel E2E, border/edge cases, storm & scale, release regression suite |
 
 ---
 

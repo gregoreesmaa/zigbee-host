@@ -496,9 +496,8 @@ impl MtFrameDecoder {
                             // already occupy replay_buf[start..replay_pos]. Rewind in-place.
                             let start = replay_pos.saturating_sub(reconstructed_len);
                             self.reset();
-                            if let Some(off) = replay_buf[start..replay_pos]
-                                .iter()
-                                .position(|&b| b == SOF)
+                            if let Some(off) =
+                                replay_buf[start..replay_pos].iter().position(|&b| b == SOF)
                             {
                                 replay_pos = start + off;
                             }

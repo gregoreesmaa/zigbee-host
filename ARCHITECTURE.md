@@ -73,7 +73,7 @@ sequenceDiagram
 
 ## Specification-to-Module Mapping
 
-All protocol behavior is implemented directly from public specifications: **IEEE 802.15.4-2015**, **Zigbee PRO (`05-3474-23`, r22/r23)**, and **Zigbee Base Device Behavior (`13-0402`, BDB)**.
+All protocol behavior is implemented directly from public specifications: **IEEE 802.15.4-2015**, **Zigbee PRO (`05-3474-23`, r22/r23)**, **Zigbee Base Device Behavior (`13-0402`, BDB)**, and **Zigbee Green Power (`14-0563`)**.
 
 | Specification Section | Protocol Feature | Module & Key Types |
 | :--- | :--- | :--- |
@@ -84,7 +84,8 @@ All protocol behavior is implemented directly from public specifications: **IEEE
 | **Zigbee PRO `05-3474-23` §2.4** | ZDO discovery & management (`DeviceAnnce`, `NodeDesc`, `PowerDesc`, `ActiveEp`, `SimpleDesc`, `MatchDesc`, `MgmtLqi`, `MgmtRtg`, `MgmtPermitJoining`, `NwkAddr`/`IeeeAddr`) | `zigbee_host::aps_zcl` (`zigbee_host::zdo`) |
 | **Zigbee PRO `05-3474-23` §3.3–3.6** | NWK framing, beacons (`end_device_capacity = false` for MultiPAN), Link Status (15 s), MTORR, Route Record & Source Routing (`SourceRouteCache`), Route Req/Rep, Leave, Rejoin, End Device Timeout | `zigbee_host::nwk` (`zigbee_host::nwk_layer`) |
 | **Zigbee PRO `05-3474-23` §4.3–4.6** | NWK & APS CCM\* security, Auxiliary Security Header, 13-byte nonce, monotonic frame counters, `Transport-Key`, `Update-Device`, `Request-Key`, `Verify-Key`, `Confirm-Key` | `zigbee_host::nwk`, `zigbee_host::aps_zcl` (`zigbee_host::security`), `zigbee_host::host` |
-| **Zigbee BDB `13-0402` §10** | Global Trust Center Link Key (`ZigBeeAlliance09`), Install Code CRC-16 + MMO-128 key derivation, Key-Transport / Key-Load / Key-Verify HMAC-MMO hashes, per-device TCLK exchange | `zigbee_host::aps_zcl` (`zigbee_host::security`), `zigbee_host::host` |
+| **Zigbee BDB `13-0402` §10** | Global Trust Center Link Key (`ZigBeeAlliance09`), Install Code CRC-16 + MMO-128 key derivation, Key-Transport / Key-Load / Key-Verify HMAC-MMO hashes, per-device TCLK exchange, Inter-PAN / Touchlink commissioning | `zigbee_host::aps_zcl` (`zigbee_host::security`, `zigbee_host::aps`), `zigbee_host::nwk_layer`, `zigbee_host::host` |
+| **Zigbee Green Power `14-0563`** | Stub NWK framing (`AppId::SrcId` & `AppId::Ieee`), AES-128-CCM\* `MIC-32` / `ENC-MIC-32` security, bounded replay protection | `zigbee_host::green_power` |
 | **Zigbee Cluster Library (ZCL)** | General & HA clusters (`OnOff`, `LevelControl`, `Groups`, `ReadAttributes`, `ReportAttributes`, `ConfigureReporting`) with `disable_default_response = true` | `zigbee_host::aps_zcl` |
 | **MultiPAN Coexistence** | `MAX_END_DEVICE_CHILDREN = 0`, 2 s NWK broadcast token bucket, 100 ms Groupcast coalescer, state-aware dedup, paced APS unicast retries | `zigbee_host::storm_shaper`, `zigbee_host::host` |
 | **Z-Stack 3.x.0 MT / ZNP Wire** | `SYS`, `AF`, `ZDO`, `SAPI`, `UTIL`, `APP_CNF` commands; OSAL & extended NV persistence | `zigbee_znp::{frame, commands, nv, server}` |

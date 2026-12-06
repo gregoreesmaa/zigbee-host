@@ -1,0 +1,70 @@
+# Hardened systemd unit for zigbee-ncp-host (On-Host Z-Stack 3.x.0 ZNP daemon)
+#
+# Install:
+#   sudo install -m 0755 target/release/zigbee-ncp-host /usr/local/bin/zigbee-ncp-host
+#   sudo useradd --system --no-create-home --groups dialout --shell /usr/sbin/nologin zigbee-ncp
+#   sudo install -d -m 0700 -o zigbee-ncp -g zigbee-ncp /var/lib/zigbee-ncp
+#   sudo cp examples/zigbee-ncp-host.service /etc/systemd/system/zigbee-ncp-host.service
+#   # Edit --spinel (replace <SERIAL>) and --ieee below if migrating an existing network
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now zigbee-ncp-host.service
+#   journalctl -u zigbee-ncp-host.service -f
+
+[Unit]
+Description=zigbee-ncp-host (Rust Zigbee 3.0 ZNP NCP over Spinel RCP)
+Documentation=https://github.com/gregoreesmaa/zigbee-host
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=zigbee-ncp
+Group=zigbee-ncp
+SupplementaryGroups=dialout
+StateDirectory=zigbee-ncp
+StateDirectoryMode=0700
+
+# Notes on flags:
+# - Replace <SERIAL> with your ZBT-2 USB serial (ls -l /dev/serial/by-id/*ZBT-2*).
+# - --spinel-wire-iid 0 is required for ZBT-2 Dual-CDC if02 (the ESP32-S3 bridge
+#   transparently stamps/strips Spinel IID 1). Use --spinel-wire-iid 1 for a raw
+#   MultiPAN Spinel RCP transport.
+# - Bind --listen 127.0.0.1:6638 for local-only access (or 0.0.0.0:6638 if Z2M/ZHA
+#   connects from another host/container).
+# - If migrating an existing Zigbee network without restoring the NV file, also pass
+#   --init-nwk-fc <prev_fc+10000> --init-aps-fc <prev_fc+10000> so existing routers do
+#   not drop frames as replays.
+ExecStart=/usr/local/bin/zigbee-ncp-host \
+    --spinel /dev/serial/by-id/usb-Open-MultiPAN_ZBT-2_Open-MultiPAN_<SERIAL>-if02 \
+    --baud 460800 \
+    --spinel-wire-iid 0 \
+    --listen 127.0.0.1:6638 \
+    --nv-file /var/lib/zigbee-ncp/zigbee_ncp_nv.bin \
+    --ieee 0x00124b0000000001
+
+Restart=always
+RestartSec=2
+TimeoutStopSec=10
+
+# Filesystem & privilege hardening (NV file holds the Zigbee network key & TCLK seed)
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/zigbee-ncp
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

@@ -240,7 +240,10 @@ fn ot_stream_raw_tx_metadata_wraps_outbound_stream_raw_frames() {
                 "OT StreamRaw TX must use fire-and-forget TID=0"
             );
             let (psdu, meta) = decode_stream_raw_tx(sp.payload).expect("valid OT StreamRaw TX");
-            assert_eq!(meta.channel, 0, "trimmed TX meta omits channel (defaults to 0)");
+            assert_eq!(
+                meta.channel, 0,
+                "trimmed TX meta omits channel (defaults to 0)"
+            );
             assert_eq!(meta.max_csma_backoffs, 4);
             assert!(meta.csma_ca_enabled);
             let mac = parse_frame(psdu).expect("valid IEEE 802.15.4 PSDU inside OT StreamRaw TX");
@@ -750,7 +753,10 @@ fn stepped_host_fc_persists_at_512_without_rewriting_snapshot_and_restores_max_p
 
     let snap_writes_after_form = ncp.server().nv().snapshot_writes;
     let fc_writes_after_form = ncp.server().nv().fc_writes;
-    assert_eq!(snap_writes_after_form, 1, "fresh form saves initial snapshot");
+    assert_eq!(
+        snap_writes_after_form, 1,
+        "fresh form saves initial snapshot"
+    );
     assert_eq!(fc_writes_after_form, 1, "fresh form commits initial FC");
 
     // Disable periodic Link Status so the 510 vs 514 frame step count is exact while

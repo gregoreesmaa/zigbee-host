@@ -40,11 +40,7 @@ const TEST_NWK_KEY: [u8; 16] = [
 ];
 const TEST_TCLK_SEED: [u8; 32] = [0x5A; 32];
 
-fn form_network_with_key(
-    ncp: &mut ZigbeeNcp<InMemoryNvStore>,
-    key: Option<[u8; 16]>,
-    now_us: u64,
-) {
+fn form_network_with_key(ncp: &mut ZigbeeNcp<InMemoryNvStore>, key: Option<[u8; 16]>, now_us: u64) {
     let mut seq = Vec::new();
     seq.extend_from_slice(
         &SysOsalNvWriteReq {
@@ -317,12 +313,7 @@ fn ffi_nv_store_get_into_cache_miss_large_item_returns_full_len_via_vtable_len()
         }
     }
 
-    unsafe extern "C" fn mock_len(
-        ctx: *mut c_void,
-        sys_id: u8,
-        item_id: u16,
-        sub_id: u16,
-    ) -> i32 {
+    unsafe extern "C" fn mock_len(ctx: *mut c_void, sys_id: u8, item_id: u16, sub_id: u16) -> i32 {
         let nv = unsafe { &mut *(ctx as *mut MockNv) };
         nv.len_calls += 1;
         match nv.items.get(&(sys_id, item_id, sub_id)) {

@@ -1147,12 +1147,7 @@ impl NeighborTable {
 
     /// Reset a neighbor's age to `0`, update `last_seen_us`, and optionally update `lqi` and
     /// `incoming_cost` from a real radio RX LQI measurement.
-    pub fn touch_with_lqi(
-        &mut self,
-        short_addr: u16,
-        now_us: u64,
-        rx_lqi: Option<(u8, u8)>,
-    ) {
+    pub fn touch_with_lqi(&mut self, short_addr: u16, now_us: u64, rx_lqi: Option<(u8, u8)>) {
         if let Some(entry) = self.entries.get_mut(&short_addr) {
             entry.age = 0;
             entry.last_seen_us = now_us;

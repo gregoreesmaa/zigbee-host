@@ -277,9 +277,7 @@ impl NvStore for FfiNvStore {
             let full = unsafe { len_fn(self.vtable.ctx, sys_id, item_id, sub_id) };
             if full >= 0 {
                 let full_usize = full as usize;
-                if full_usize == n_usize
-                    && n_usize <= out.len()
-                    && n_usize <= MAX_CACHED_ITEM_BYTES
+                if full_usize == n_usize && n_usize <= out.len() && n_usize <= MAX_CACHED_ITEM_BYTES
                 {
                     self.cache
                         .borrow_mut()
@@ -378,6 +376,8 @@ impl NvStore for FfiNvStore {
             // Fallback: probe via `get` if `len` was not supplied.
             let get_fn = self.vtable.get?;
             let mut buf = vec![0u8; DEFAULT_NV_READ_CAP];
+            // SAFETY: Caller guarantees `vtable.get` and `vtable.ctx` are valid,
+            // and `buf` provides `buf.len()` writable bytes.
             let n = unsafe {
                 get_fn(
                     self.vtable.ctx,
