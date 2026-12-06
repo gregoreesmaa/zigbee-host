@@ -140,6 +140,9 @@ pub mod zdo_cmd {
     pub const EXT_ADD_GROUP: u8 = 0x4B;
     pub const EXT_REMOVE_GROUP: u8 = 0x4C;
     pub const EXT_NWK_INFO: u8 = 0x50;
+    pub const NODE_DESC_RSP: u8 = 0x82;
+    pub const SIMPLE_DESC_RSP: u8 = 0x84;
+    pub const ACTIVE_EP_RSP: u8 = 0x85;
     pub const MGMT_PERMIT_JOIN_RSP: u8 = 0xB6;
     pub const STATE_CHANGE_IND: u8 = 0xC0;
     pub const END_DEVICE_ANNCE_IND: u8 = 0xC1;
@@ -163,6 +166,7 @@ pub mod util_cmd {
     pub const LED_CONTROL: u8 = 0x0A;
     pub const ADDRMGR_EXT_ADDR_LOOKUP: u8 = 0x40;
     pub const ASSOC_FIND_DEVICE: u8 = 0x49;
+    pub const ASSOC_GET_WITH_ADDRESS: u8 = 0x4A;
 }
 
 /// `APP_CNF` (`0x0F`) command IDs.

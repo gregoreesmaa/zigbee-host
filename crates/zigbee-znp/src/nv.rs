@@ -39,6 +39,8 @@ pub const NV_POLLRATE: u16 = 0x0024;
 pub const NV_EXTENDED_PAN_ID: u16 = 0x002D;
 /// Active network key descriptor (`keySeqNum(1) + key(16)` = 17 bytes).
 pub const NV_NWK_ACTIVE_KEY_INFO: u16 = 0x003A;
+/// Alternate network key descriptor (`keySeqNum(1) + key(16)` = 17 bytes).
+pub const NV_NWK_ALTERN_KEY_INFO: u16 = 0x003B;
 /// APS use extended PAN ID (8 bytes, LE).
 pub const NV_APS_USE_EXT_PANID: u16 = 0x0047;
 /// APS allow insecure join flag (1 byte).

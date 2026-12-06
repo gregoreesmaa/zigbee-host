@@ -63,11 +63,12 @@ const ZDO_EXT_ADD_GROUP_CMD: u8 = 0x47;
 /// Default LQI reported on `AF_INCOMING_MSG` when bare-PSDU Spinel RX has no metadata.
 const DEFAULT_LINK_QUALITY: u8 = 200;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct IncomingApsMeta {
     dst_endpoint: u8,
     group_id: u16,
     was_broadcast: u8,
+    raw_zcl: Option<Vec<u8>>,
 }
 
 impl Default for IncomingApsMeta {
@@ -76,6 +77,7 @@ impl Default for IncomingApsMeta {
             dst_endpoint: 1,
             group_id: 0x0000,
             was_broadcast: 0,
+            raw_zcl: None,
         }
     }
 }
@@ -102,6 +104,8 @@ pub struct ZigbeeNcp<N: NvStore> {
     extra_mac_seq: u8,
     extra_nwk_seq: u8,
     extra_aps_cnt: u8,
+    init_nwk_fc: u32,
+    init_aps_fc: u32,
 }
 
 impl<N: NvStore> Drop for ZigbeeNcp<N> {
@@ -140,7 +144,17 @@ impl<N: NvStore> ZigbeeNcp<N> {
             extra_mac_seq: 1,
             extra_nwk_seq: 1,
             extra_aps_cnt: 1,
+            init_nwk_fc: 1,
+            init_aps_fc: 1,
         }
+    }
+
+    /// Set minimum initial outgoing NWK and APS security frame counters used when
+    /// forming or restoring a network (e.g. when migrating from another coordinator
+    /// stack so existing devices do not reject frames as replays).
+    pub fn set_initial_frame_counters(&mut self, nwk_fc: u32, aps_fc: u32) {
+        self.init_nwk_fc = nwk_fc.max(1);
+        self.init_aps_fc = aps_fc.max(1);
     }
 
     /// Enable or disable OpenThread `StreamRaw` TX metadata framing
@@ -408,6 +422,8 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 let mut cfg = ZigbeeHostConfig::new(pan_id, coord_ieee, key, channel);
                 cfg.extended_pan_id = ext_pan_u64;
                 cfg.tclk_rng_seed = self.tclk_seed;
+                cfg.initial_nwk_frame_counter = self.init_nwk_fc.max(1);
+                cfg.initial_aps_frame_counter = self.init_aps_fc.max(1);
 
                 let mut host = Box::new(ZigbeeHost::new(cfg));
                 host.set_periodic_link_status(true);
@@ -420,6 +436,8 @@ impl<N: NvStore> ZigbeeNcp<N> {
                         && snap.network_key == key
                     {
                         snap.channel = channel;
+                        snap.outgoing_nwk_fc = snap.outgoing_nwk_fc.max(self.init_nwk_fc);
+                        snap.outgoing_aps_fc = snap.outgoing_aps_fc.max(self.init_aps_fc);
                         host.restore_snapshot(&snap);
                         for dev in &snap.devices {
                             if dev.short_addr != COORD_SHORT_ADDR && dev.short_addr < 0xFFF8 {
@@ -987,7 +1005,10 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 reports,
             } => {
                 self.snapshot_dirty = true;
-                let data = build_zcl_report_attributes(0, reports);
+                let data = aps_meta
+                    .raw_zcl
+                    .unwrap_or_else(|| build_zcl_report_attributes(0, reports));
+                let tsn = data.get(1).copied().unwrap_or(0);
                 let msg = AfIncomingMsg {
                     group_id: aps_meta.group_id,
                     cluster_id: *cluster_id,
@@ -998,7 +1019,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                     link_quality,
                     security_use: 1,
                     timestamp: (now_us / 1_000) as u32,
-                    trans_seq_num: 0,
+                    trans_seq_num: tsn,
                     data,
                     mac_src_addr: Some(*src_addr),
                     msg_result_radius: Some(30),
@@ -1013,7 +1034,10 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 records,
             } => {
                 self.snapshot_dirty = true;
-                let data = build_zcl_read_attributes_response(0, records);
+                let data = aps_meta
+                    .raw_zcl
+                    .unwrap_or_else(|| build_zcl_read_attributes_response(0, records));
+                let tsn = data.get(1).copied().unwrap_or(0);
                 let msg = AfIncomingMsg {
                     group_id: aps_meta.group_id,
                     cluster_id: *cluster_id,
@@ -1024,7 +1048,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                     link_quality,
                     security_use: 1,
                     timestamp: (now_us / 1_000) as u32,
-                    trans_seq_num: 0,
+                    trans_seq_num: tsn,
                     data,
                     mac_src_addr: Some(*src_addr),
                     msg_result_radius: Some(30),
@@ -1181,16 +1205,18 @@ impl<N: NvStore> ZigbeeNcp<N> {
         };
         let fallback_ieee = host.short_to_ieee(src_short);
         let nwk = decrypt_nwk_frame(mac.payload, &host.config().network_key, fallback_ieee).ok()?;
-        let (aps, _) = ApsHeader::parse(&nwk.payload).ok()?;
+        let (aps, aps_hdr_len) = ApsHeader::parse(&nwk.payload).ok()?;
         let dst_endpoint = aps.dst_endpoint.unwrap_or(1);
         let group_id = aps.group_id.unwrap_or(0x0000);
         let was_broadcast = u8::from(
             nwk.header.dst_addr >= 0xFFF8 || aps.delivery_mode == ApsDeliveryMode::Broadcast,
         );
+        let raw_zcl = nwk.payload.get(aps_hdr_len..).map(|s| s.to_vec());
         Some(IncomingApsMeta {
             dst_endpoint,
             group_id,
             was_broadcast,
+            raw_zcl,
         })
     }
 

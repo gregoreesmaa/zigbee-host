@@ -41,6 +41,10 @@ struct CliConfig {
     listen: String,
     nv_file: PathBuf,
     coordinator_ieee: u64,
+    init_nwk_fc: u32,
+    init_aps_fc: u32,
+    spinel_wire_iid: u8,
+    verbose: bool,
 }
 
 fn print_usage() {
@@ -48,12 +52,16 @@ fn print_usage() {
         "Usage: zigbee-ncp-host --spinel <serial-path|tcp://host:port> [options]\n\
          \n\
          Options:\n\
-           --spinel <target>   Spinel IID 1 serial device or tcp://host:port (required)\n\
-           --baud <rate>       Serial baud rate (default: {DEFAULT_BAUD})\n\
-           --listen <addr>     ZNP TCP listen address (default: {DEFAULT_LISTEN_ADDR})\n\
-           --nv-file <path>    NV persistence file (default: {DEFAULT_NV_FILE})\n\
-           --ieee <hex>        Coordinator 64-bit IEEE address in hex (default: {DEFAULT_COORDINATOR_IEEE:#018x})\n\
-           -h, --help          Show this help message"
+           --spinel <target>        Spinel serial device or tcp://host:port (required)\n\
+           --baud <rate>            Serial baud rate (default: {DEFAULT_BAUD})\n\
+           --listen <addr>          ZNP TCP listen address (default: {DEFAULT_LISTEN_ADDR})\n\
+           --nv-file <path>         NV persistence file (default: {DEFAULT_NV_FILE})\n\
+           --ieee <hex>             Coordinator 64-bit IEEE address in hex (default: {DEFAULT_COORDINATOR_IEEE:#018x})\n\
+           --init-nwk-fc <u32>      Minimum initial outgoing NWK frame counter (default: 1)\n\
+           --init-aps-fc <u32>      Minimum initial outgoing APS frame counter (default: 1)\n\
+           --spinel-wire-iid <0|1>  Spinel wire IID on transport (default: 1; use 0 for open-multipan if02)\n\
+           --verbose                Log all ZNP TX/RX frames\n\
+           -h, --help               Show this help message"
     );
 }
 
@@ -63,6 +71,10 @@ fn parse_args() -> Result<CliConfig, String> {
     let mut listen = DEFAULT_LISTEN_ADDR.to_string();
     let mut nv_file = PathBuf::from(DEFAULT_NV_FILE);
     let mut coordinator_ieee = DEFAULT_COORDINATOR_IEEE;
+    let mut init_nwk_fc: u32 = 1;
+    let mut init_aps_fc: u32 = 1;
+    let mut spinel_wire_iid: u8 = 1;
+    let mut verbose = false;
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -92,6 +104,31 @@ fn parse_args() -> Result<CliConfig, String> {
                 coordinator_ieee = u64::from_str_radix(trimmed, 16)
                     .map_err(|_| format!("invalid --ieee hex value: {raw}"))?;
             }
+            "--init-nwk-fc" => {
+                let raw = args.next().ok_or("--init-nwk-fc requires a value")?;
+                init_nwk_fc = raw
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --init-nwk-fc value: {raw}"))?;
+            }
+            "--init-aps-fc" => {
+                let raw = args.next().ok_or("--init-aps-fc requires a value")?;
+                init_aps_fc = raw
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --init-aps-fc value: {raw}"))?;
+            }
+            "--spinel-wire-iid" => {
+                let raw = args.next().ok_or("--spinel-wire-iid requires a value")?;
+                let val = raw
+                    .parse::<u8>()
+                    .map_err(|_| format!("invalid --spinel-wire-iid value: {raw}"))?;
+                if val > 3 {
+                    return Err(format!("--spinel-wire-iid must be 0..=3, got {val}"));
+                }
+                spinel_wire_iid = val;
+            }
+            "--verbose" => {
+                verbose = true;
+            }
             other => {
                 return Err(format!("unknown argument: {other}"));
             }
@@ -105,6 +142,10 @@ fn parse_args() -> Result<CliConfig, String> {
         listen,
         nv_file,
         coordinator_ieee,
+        init_nwk_fc,
+        init_aps_fc,
+        spinel_wire_iid,
+        verbose,
     })
 }
 
@@ -280,11 +321,26 @@ fn configure_serial_port(path: &Path, baud: u32) {
                 "-crtscts",
             ])
             .status();
-        if let Err(err) = status {
-            eprintln!(
-                "zigbee-ncp-host: warning: stty failed on {}: {err}",
-                path.display()
-            );
+        let ok = matches!(status, Ok(ref s) if s.success());
+        if !ok {
+            // Fallback for BusyBox/minimal stty builds that lack GNU echoctl/echoke flags.
+            let fallback = Command::new("stty")
+                .arg("-F")
+                .arg(path)
+                .arg(baud.to_string())
+                .args(["raw", "-echo", "-ixon", "-ixoff", "-crtscts"])
+                .status();
+            match fallback {
+                Ok(s) if s.success() => {}
+                Ok(s) => eprintln!(
+                    "zigbee-ncp-host: warning: stty exited with {s} on {}",
+                    path.display()
+                ),
+                Err(err) => eprintln!(
+                    "zigbee-ncp-host: warning: stty failed on {}: {err}",
+                    path.display()
+                ),
+            }
         }
     }
     #[cfg(not(unix))]
@@ -295,7 +351,11 @@ fn configure_serial_port(path: &Path, baud: u32) {
 
 type SpinelTransport = (Box<dyn Write + Send>, Receiver<Vec<u8>>);
 
-fn open_spinel_transport(target: &str, baud: u32) -> io::Result<SpinelTransport> {
+fn open_spinel_transport(
+    target: &str,
+    baud: u32,
+    wire_iid: u8,
+) -> io::Result<SpinelTransport> {
     let (mut reader, writer): (Box<dyn Read + Send>, Box<dyn Write + Send>) =
         if let Some(addr) = target.strip_prefix("tcp://") {
             let stream = TcpStream::connect(addr)?;
@@ -314,6 +374,7 @@ fn open_spinel_transport(target: &str, baud: u32) -> io::Result<SpinelTransport>
     thread::spawn(move || {
         let mut decoder: HdlcDecoder<HDLC_RX_BUF_CAP> = HdlcDecoder::new();
         let mut buf = [0u8; 512];
+        let mut rx_count: u64 = 0;
         loop {
             match reader.read(&mut buf) {
                 Ok(0) => {
@@ -324,9 +385,23 @@ fn open_spinel_transport(target: &str, baud: u32) -> io::Result<SpinelTransport>
                     for &b in &buf[..n] {
                         if let Some(Ok(frame)) = decoder.push_byte(b) {
                             if let Ok(sp) = decode_spinel_frame(frame) {
-                                if sp.header.iid == Iid::Zigbee && tx.send(frame.to_vec()).is_err()
-                                {
-                                    return;
+                                let raw_iid = sp.header.iid as u8;
+                                if raw_iid == wire_iid || sp.header.iid == Iid::Zigbee {
+                                    let mut owned = frame.to_vec();
+                                    // Normalize wire IID to Iid::Zigbee (1) for ZigbeeNcp.
+                                    if !owned.is_empty() && raw_iid != (Iid::Zigbee as u8) {
+                                        owned[0] = (owned[0] & 0xCF) | ((Iid::Zigbee as u8) << 4);
+                                    }
+                                    rx_count += 1;
+                                    if rx_count <= 5 {
+                                        eprintln!(
+                                            "zigbee-ncp-host: Spinel RX #{rx_count} wire_iid={raw_iid} cmd={:?} prop={:?} len={}",
+                                            sp.cmd, sp.prop, sp.payload.len()
+                                        );
+                                    }
+                                    if tx.send(owned).is_err() {
+                                        return;
+                                    }
                                 }
                             }
                         }
@@ -344,9 +419,13 @@ fn open_spinel_transport(target: &str, baud: u32) -> io::Result<SpinelTransport>
     Ok((writer, rx))
 }
 
-fn send_spinel_hdlc(writer: &mut dyn Write, frame: &[u8]) -> io::Result<()> {
-    let mut hdlc_buf = vec![0u8; frame.len() * 2 + 16];
-    let len = encode_hdlc(frame, &mut hdlc_buf)
+fn send_spinel_hdlc(writer: &mut dyn Write, frame: &[u8], wire_iid: u8) -> io::Result<()> {
+    let mut remapped = frame.to_vec();
+    if !remapped.is_empty() && wire_iid != (Iid::Zigbee as u8) {
+        remapped[0] = (remapped[0] & 0xCF) | ((wire_iid & 0x03) << 4);
+    }
+    let mut hdlc_buf = vec![0u8; remapped.len() * 2 + 16];
+    let len = encode_hdlc(&remapped, &mut hdlc_buf)
         .map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("HDLC encode error: {e}")))?;
     writer.write_all(&hdlc_buf[..len])?;
     writer.flush()
@@ -374,7 +453,8 @@ fn main() {
     };
     let tclk_seed = load_or_create_tclk_seed(&mut nv);
 
-    let (mut spinel_writer, spinel_rx) = match open_spinel_transport(&cfg.spinel, cfg.baud) {
+    let (mut spinel_writer, spinel_rx) =
+        match open_spinel_transport(&cfg.spinel, cfg.baud, cfg.spinel_wire_iid) {
         Ok(pair) => pair,
         Err(err) => {
             eprintln!(
@@ -402,12 +482,17 @@ fn main() {
 
     let mut ncp = ZigbeeNcp::new(nv, cfg.coordinator_ieee, Some(tclk_seed));
     ncp.set_ot_stream_raw_meta(true);
+    ncp.set_initial_frame_counters(cfg.init_nwk_fc, cfg.init_aps_fc);
 
     eprintln!(
-        "zigbee-ncp-host: listening for ZNP on {} | Spinel IID 1 on {} | NV {}",
+        "zigbee-ncp-host: listening for ZNP on {} | Spinel wire_iid={} on {} | NV {} | IEEE {:#018x} | init_fc=({},{})",
         cfg.listen,
+        cfg.spinel_wire_iid,
         cfg.spinel,
-        cfg.nv_file.display()
+        cfg.nv_file.display(),
+        cfg.coordinator_ieee,
+        cfg.init_nwk_fc,
+        cfg.init_aps_fc
     );
 
     let boot = Instant::now();
@@ -445,6 +530,9 @@ fn main() {
                         break;
                     }
                     Ok(n) => {
+                        if cfg.verbose {
+                            eprintln!("zigbee-ncp-host: ZNP RX ({n} B): {:02x?}", &znp_rx_buf[..n]);
+                        }
                         ncp.feed_znp_bytes(&znp_rx_buf[..n], now_us);
                     }
                     Err(err) if err.kind() == ErrorKind::WouldBlock => break,
@@ -478,6 +566,28 @@ fn main() {
             if let Some(ref mut client) = active_client {
                 let mut write_failed = false;
                 for frame in znp_out {
+                    if frame.len() >= 5 && frame[0] == 0xFE {
+                        let cmd0 = frame[2];
+                        let cmd1 = frame[3];
+                        if cmd0 == 0x60 && cmd1 == 0x00 && frame.len() >= 8 {
+                            eprintln!(
+                                "zigbee-ncp-host: UNHANDLED ZNP RPC_ERROR err={:#04x} req_cmd0={:#04x} req_cmd1={:#04x}",
+                                frame[4], frame[5], frame[6]
+                            );
+                        } else if cmd0 == 0x41 && cmd1 == 0x80 {
+                            eprintln!("zigbee-ncp-host: ZNP -> SYS_RESET_IND");
+                        } else if cmd0 == 0x45 && cmd1 == 0xC0 && frame.len() >= 6 {
+                            eprintln!(
+                                "zigbee-ncp-host: ZNP -> ZDO_STATE_CHANGE_IND state={:#04x}",
+                                frame[4]
+                            );
+                        } else if cfg.verbose {
+                            eprintln!(
+                                "zigbee-ncp-host: ZNP TX cmd0={:#04x} cmd1={:#04x} len={}",
+                                cmd0, cmd1, frame[1]
+                            );
+                        }
+                    }
                     if let Err(err) = client.write_all(&frame) {
                         eprintln!("zigbee-ncp-host: ZNP client write error: {err}");
                         write_failed = true;
@@ -493,9 +603,9 @@ fn main() {
             }
         }
 
-        // 6. Flush outbound Spinel IID 1 frames to the RCP with HDLC-Lite framing.
+        // 6. Flush outbound Spinel frames to the RCP with HDLC-Lite framing.
         for frame in ncp.drain_spinel_tx() {
-            if let Err(err) = send_spinel_hdlc(&mut *spinel_writer, &frame) {
+            if let Err(err) = send_spinel_hdlc(&mut *spinel_writer, &frame, cfg.spinel_wire_iid) {
                 eprintln!("zigbee-ncp-host: Spinel TX write error: {err}");
             }
         }

@@ -23,7 +23,7 @@ use zigbee_znp::{
     ZnpStatus, EX_ADDRMGR, EX_APS_KEY_DATA_TABLE, EX_LEGACY_ZNP, EX_NWK_SEC_MATERIAL_TABLE,
     EX_TCLK_IC_TABLE, EX_TCLK_TABLE, MAX_FRAME_LEN, MAX_PAYLOAD_LEN, MIN_FRAME_LEN,
     NV_BDBNODEISONANETWORK, NV_CHANLIST, NV_EXTADDR, NV_EXTENDED_PAN_ID, NV_NIB, NV_NWKKEY,
-    NV_NWK_ACTIVE_KEY_INFO, NV_OSAL_SUB_ID, NV_PANID, NV_PRECFGKEY, NV_SECURITY_LEVEL,
+    NV_NWK_ACTIVE_KEY_INFO, NV_NWK_ALTERN_KEY_INFO, NV_OSAL_SUB_ID, NV_PANID, NV_PRECFGKEY, NV_SECURITY_LEVEL,
     NV_STARTUP_OPTION, NV_SYS_ID_OSAL, NV_SYS_ID_ZSTACK, NV_ZNP_HAS_CONFIGURED_ZSTACK3, SOF,
 };
 
@@ -1668,12 +1668,12 @@ fn nv_nwkkey_preseeded_and_network_formed_populates_nib_and_keys() {
     let ext_pan = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
     let _ = server.set_network_formed(0x1A62, ext_pan, 20);
 
-    // Verify NV_NIB (0x0021) — 106-byte unaligned Z-Stack 3.x NIB
+    // Verify NV_NIB (0x0021) — 110-byte unaligned Z-Stack 3.x NIB
     let nib = server
         .nv()
         .get_osal(NV_NIB)
         .expect("NV_NIB must be populated");
-    assert_eq!(nib.len(), 106);
+    assert_eq!(nib.len(), 110);
     assert_eq!(&nib[20..22], &0x0000u16.to_le_bytes()); // nwkDevAddress
     assert_eq!(nib[22], 20); // nwkLogicalChannel
     assert_eq!(&nib[23..25], &0x0000u16.to_le_bytes()); // nwkCoordAddress
@@ -1681,10 +1681,10 @@ fn nv_nwkkey_preseeded_and_network_formed_populates_nib_and_keys() {
     assert_eq!(&nib[33..35], &0x1A62u16.to_le_bytes()); // nwkPanId
     assert_eq!(nib[35], 8); // nwkState = NWK_ROUTER
     assert_eq!(&nib[36..40], &(1u32 << 20).to_le_bytes()); // channelList
-    assert_eq!(&nib[49..57], &ext_pan); // extendedPANID
-    assert_eq!(nib[57], 1); // nwkKeyLoaded
+    assert_eq!(&nib[53..61], &ext_pan); // extendedPANID
+    assert_eq!(nib[61], 1); // nwkKeyLoaded
 
-    // Verify NV_NWK_ACTIVE_KEY_INFO (0x003A, 17 B)
+    // Verify NV_NWK_ACTIVE_KEY_INFO (0x003A, 17 B) and NV_NWK_ALTERN_KEY_INFO (0x003B, 17 B)
     let active_key_info = server
         .nv()
         .get_osal(NV_NWK_ACTIVE_KEY_INFO)
@@ -1692,6 +1692,11 @@ fn nv_nwkkey_preseeded_and_network_formed_populates_nib_and_keys() {
     assert_eq!(active_key_info.len(), 17);
     assert_eq!(active_key_info[0], 0x00);
     assert_eq!(&active_key_info[1..17], &net_key);
+    let altern_key_info = server
+        .nv()
+        .get_osal(NV_NWK_ALTERN_KEY_INFO)
+        .expect("NV_NWK_ALTERN_KEY_INFO must be populated");
+    assert_eq!(altern_key_info, active_key_info);
 
     // Verify NV_NWKKEY (0x0082, 21 B)
     let nwk_key = server.nv().get_osal(NV_NWKKEY).unwrap();
