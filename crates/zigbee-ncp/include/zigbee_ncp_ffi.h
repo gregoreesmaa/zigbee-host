@@ -35,7 +35,9 @@ typedef struct zigbee_ncp_nv_vtable {
     /**
      * Read NV item `(sys_id, item_id, sub_id)` into `out_buf` (capacity `buf_cap`).
      *
-     * @return Number of bytes written (>= 0) on success, or < 0 if not found / error.
+     * @return Number of bytes written (>= 0) on success, -1 if not found (eligible
+     *         for negative caching), or <= -2 on buffer-too-small / transient I/O
+     *         error (never negative-cached).
      */
     int32_t (*get)(
         void *ctx,
@@ -72,7 +74,8 @@ typedef struct zigbee_ncp_nv_vtable {
     /**
      * Query byte length of NV item `(sys_id, item_id, sub_id)`.
      *
-     * @return Byte length (>= 0) if present, or < 0 if not found.
+     * @return Byte length (>= 0) if present, -1 if not found (eligible for negative
+     *         caching), or <= -2 on transient I/O error (never negative-cached).
      */
     int32_t (*len)(
         void *ctx,

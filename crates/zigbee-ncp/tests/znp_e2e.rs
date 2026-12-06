@@ -116,6 +116,34 @@ fn build_assoc_request_spinel(pan_id: u16, device_ieee: u64, capability: u8) -> 
     wrap_spinel_rx_psdu(&psdu[..len])
 }
 
+fn build_data_request_spinel(pan_id: u16, device_ieee: u64, seq: u8) -> Vec<u8> {
+    let builder = FrameBuilder {
+        fcf: FrameControl {
+            frame_type: FrameType::MacCommand,
+            security_enabled: false,
+            frame_pending: false,
+            ack_request: true,
+            pan_id_compression: true,
+            seq_num_suppression: false,
+            ie_present: false,
+            dst_addr_mode: AddrMode::Short,
+            frame_version: FrameVersion::Ieee2003,
+            src_addr_mode: AddrMode::Extended,
+        },
+        seq_num: Some(seq),
+        dst_pan_id: Some(pan_id),
+        dst_addr: Addr::Short(0x0000),
+        src_pan_id: None,
+        src_addr: Addr::Extended(device_ieee),
+        aux_security: None,
+        header_ies: &[],
+        payload: &[0x04], // MAC_CMD_DATA_REQUEST
+    };
+    let mut psdu = [0u8; MAX_PSDU_LEN];
+    let len = build_frame(&builder, &mut psdu).unwrap();
+    wrap_spinel_rx_psdu(&psdu[..len])
+}
+
 fn build_encrypted_device_spinel(
     pan_id: u16,
     src_short: u16,
@@ -320,6 +348,7 @@ fn z2m_zstack_boot_and_commissioning_flow() {
             Some(SpinelProp::Mac154Saddr),
             Some(SpinelProp::Mac154Laddr),
             Some(SpinelProp::MaxChildren),
+            Some(SpinelProp::MacSrcMatchEnabled),
             Some(SpinelProp::PhyEnabled),
             Some(SpinelProp::MacRawStreamEnabled),
         ]
@@ -392,17 +421,38 @@ fn permit_join_and_simulated_device_join_emits_tc_dev_ind_and_end_device_annce()
     // 3. Router device sends MAC Association Request (FFD capability = 0x8E)
     let assoc_req = build_assoc_request_spinel(pan_id, DEVICE_IEEE, 0x8E);
     ncp.feed_spinel_frame(&assoc_req, 30_000).unwrap();
+    let _ = ncp.drain_spinel_tx();
 
-    // Verify Spinel TX contains Association Response AND Transport-Key!
-    let assoc_spinel = ncp.drain_spinel_tx();
-    assert_eq!(
-        assoc_spinel.len(),
-        2,
-        "expected MAC Association Response + APS Transport-Key"
+    // Poll 1: device retrieves MAC Association Response from indirect TX queue.
+    let poll1 = build_data_request_spinel(pan_id, DEVICE_IEEE, 3);
+    ncp.feed_spinel_frame(&poll1, 35_000).unwrap();
+    let poll1_spinel = ncp.drain_spinel_tx();
+    assert!(
+        poll1_spinel.iter().any(|raw| {
+            let sp = decode_spinel_frame(raw).unwrap();
+            sp.header.iid == Iid::Zigbee
+                && sp.prop == Some(SpinelProp::StreamRaw)
+                && parse_frame(sp.payload).unwrap().prefix.fcf.frame_type == FrameType::MacCommand
+        }),
+        "expected MAC Association Response on first Data Request poll"
     );
 
+    // Poll 2: device retrieves APS Transport-Key queued behind Association Response.
+    let poll2 = build_data_request_spinel(pan_id, DEVICE_IEEE, 4);
+    ncp.feed_spinel_frame(&poll2, 40_000).unwrap();
+    let poll2_spinel = ncp.drain_spinel_tx();
+    let tk_raw = poll2_spinel
+        .iter()
+        .find(|raw| {
+            let sp = decode_spinel_frame(raw).unwrap();
+            sp.header.iid == Iid::Zigbee
+                && sp.prop == Some(SpinelProp::StreamRaw)
+                && parse_frame(sp.payload).unwrap().prefix.fcf.frame_type == FrameType::Data
+        })
+        .expect("expected APS Transport-Key on second Data Request poll");
+
     // Verify Transport-Key decrypts with ZIGBEE_ALLIANCE_09_KEY and carries TEST_NWK_KEY
-    let tk_sp = decode_spinel_frame(&assoc_spinel[1]).unwrap();
+    let tk_sp = decode_spinel_frame(tk_raw).unwrap();
     assert_eq!(tk_sp.header.iid, Iid::Zigbee);
     assert_eq!(tk_sp.prop, Some(SpinelProp::StreamRaw));
     let tk_mac = parse_frame(tk_sp.payload).unwrap();
@@ -750,8 +800,8 @@ fn c_ffi_create_feed_tick_and_destroy_roundtrip() {
     assert!(decoded_znp
         .iter()
         .any(|f| f.subsys == MtSubsys::Zdo && f.cmd1 == zdo_cmd::STATE_CHANGE_IND));
-    // 7 radio init frames + 1 beacon response + 1 initial Link Status broadcast
-    assert_eq!(spinel_out.len(), 9);
+    // 8 radio init frames + 1 beacon response + 1 initial Link Status broadcast
+    assert_eq!(spinel_out.len(), 10);
     // NV vtable received persisted items (NV_EXTADDR, NV_PANID, NV_EXTENDED_PAN_ID, NV_BDBNODEISONANETWORK)
     assert!(!nv_ctx.map.is_empty());
 }

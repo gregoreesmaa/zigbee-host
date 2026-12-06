@@ -438,32 +438,57 @@ impl MtFrameDecoder {
     }
 
     fn feed_slice_with<F: FnMut(MtFrameRef<'_>)>(&mut self, mut rem: &[u8], on_frame: &mut F) {
+        while !rem.is_empty() {
+            match self.state {
+                DecoderState::WaitSof => {
+                    if let Some(pos) = rem.iter().position(|&b| b == SOF) {
+                        self.state = DecoderState::ReadLen;
+                        rem = &rem[pos + 1..];
+                    } else {
+                        break;
+                    }
+                }
+                DecoderState::ReadPayload => {
+                    let needed = self.expected_len.saturating_sub(self.payload.len());
+                    let take = needed.min(rem.len());
+                    let chunk = &rem[..take];
+                    self.payload.extend_from_slice(chunk);
+                    self.fcs = xor_bytes(self.fcs, chunk);
+                    rem = &rem[take..];
+                    if self.payload.len() >= self.expected_len {
+                        self.state = DecoderState::ReadFcs;
+                    }
+                }
+                _ => {
+                    let byte = rem[0];
+                    rem = &rem[1..];
+                    if self.feed_byte_step(byte, on_frame).is_some() {
+                        self.resync_and_replay(byte, on_frame);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resync_and_replay<F: FnMut(MtFrameRef<'_>)>(&mut self, trigger_byte: u8, on_frame: &mut F) {
         let mut replay_buf = [0u8; MAX_FRAME_LEN];
-        let mut replay_pos = 0usize;
-        let mut replay_len = 0usize;
+        let len = self.fill_resync_buffer(trigger_byte, &mut replay_buf);
+        self.reset();
+        let Some(first_sof) = replay_buf[..len].iter().position(|&b| b == SOF) else {
+            return;
+        };
+        let mut replay_pos = first_sof;
+        let replay_len = len;
 
-        loop {
-            let from_replay = replay_pos < replay_len;
-            let src = if from_replay {
-                &replay_buf[replay_pos..replay_len]
-            } else if !rem.is_empty() {
-                rem
-            } else {
-                break;
-            };
-
+        while replay_pos < replay_len {
+            let src = &replay_buf[replay_pos..replay_len];
             match self.state {
                 DecoderState::WaitSof => {
                     if let Some(pos) = src.iter().position(|&b| b == SOF) {
                         self.state = DecoderState::ReadLen;
-                        let advance = pos + 1;
-                        if from_replay {
-                            replay_pos += advance;
-                        } else {
-                            rem = &rem[advance..];
-                        }
-                    } else if from_replay {
-                        replay_pos = replay_len;
+                        replay_pos += pos + 1;
                     } else {
                         break;
                     }
@@ -474,44 +499,23 @@ impl MtFrameDecoder {
                     let chunk = &src[..take];
                     self.payload.extend_from_slice(chunk);
                     self.fcs = xor_bytes(self.fcs, chunk);
-                    if from_replay {
-                        replay_pos += take;
-                    } else {
-                        rem = &rem[take..];
-                    }
+                    replay_pos += take;
                     if self.payload.len() >= self.expected_len {
                         self.state = DecoderState::ReadFcs;
                     }
                 }
                 _ => {
                     let byte = src[0];
-                    if from_replay {
-                        replay_pos += 1;
-                    } else {
-                        rem = &rem[1..];
-                    }
+                    replay_pos += 1;
                     if let Some(reconstructed_len) = self.feed_byte_step(byte, on_frame) {
-                        if replay_pos < replay_len {
-                            // Resync triggered mid-replay: all bytes since the current SOF
-                            // already occupy replay_buf[start..replay_pos]. Rewind in-place.
-                            let start = replay_pos.saturating_sub(reconstructed_len);
-                            self.reset();
-                            if let Some(off) =
-                                replay_buf[start..replay_pos].iter().position(|&b| b == SOF)
-                            {
-                                replay_pos = start + off;
-                            }
-                        } else {
-                            // Replay buffer is empty or exhausted; reconstruct into it.
-                            let len = self.fill_resync_buffer(byte, &mut replay_buf);
-                            self.reset();
-                            if let Some(pos) = replay_buf[..len].iter().position(|&b| b == SOF) {
-                                replay_pos = pos;
-                                replay_len = len;
-                            } else {
-                                replay_pos = 0;
-                                replay_len = 0;
-                            }
+                        // Resync triggered mid-replay: all bytes since the current SOF
+                        // already occupy replay_buf[start..replay_pos]. Rewind in-place.
+                        let start = replay_pos.saturating_sub(reconstructed_len);
+                        self.reset();
+                        if let Some(off) =
+                            replay_buf[start..replay_pos].iter().position(|&b| b == SOF)
+                        {
+                            replay_pos = start + off;
                         }
                     }
                 }
@@ -527,12 +531,7 @@ impl MtFrameDecoder {
         on_frame: &mut F,
     ) -> Option<usize> {
         match self.state {
-            DecoderState::WaitSof => {
-                if byte == SOF {
-                    self.state = DecoderState::ReadLen;
-                }
-                None
-            }
+            DecoderState::WaitSof | DecoderState::ReadPayload => None,
             DecoderState::ReadLen => {
                 if usize::from(byte) > MAX_PAYLOAD_LEN {
                     self.resync_count = self.resync_count.saturating_add(1);
@@ -569,14 +568,6 @@ impl MtFrameDecoder {
                 } else {
                     self.payload.reserve(self.expected_len);
                     self.state = DecoderState::ReadPayload;
-                }
-                None
-            }
-            DecoderState::ReadPayload => {
-                self.fcs ^= byte;
-                self.payload.push(byte);
-                if self.payload.len() >= self.expected_len {
-                    self.state = DecoderState::ReadFcs;
                 }
                 None
             }

@@ -17,7 +17,7 @@ crate-type = ["rlib"]
 default = ["ffi", "ffi-nv-fallback"]
 ffi = []
 ffi-nv-fallback = []
-std = []
+std = ["dep:ctrlc"]
 
 [[bin]]
 name = "zigbee-ncp-host"
@@ -25,6 +25,7 @@ path = "src/bin/zigbee_ncp_host.rs"
 required-features = ["std"]
 
 [dependencies]
+ctrlc = { version = "3.4", features = ["termination"], optional = true }
 ieee802154-core = { version = "0.1.0", path = "../ieee802154-core" }
 subtle = { version = "2.6", default-features = false }
 zigbee-host = { version = "0.1.0", path = "../zigbee-host" }

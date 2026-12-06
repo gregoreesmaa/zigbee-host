@@ -131,6 +131,34 @@ fn build_assoc_request_spinel(pan_id: u16, device_ieee: u64, capability: u8) -> 
     wrap_spinel_rx_psdu(&psdu[..len])
 }
 
+fn build_data_request_spinel(pan_id: u16, device_ieee: u64, seq: u8) -> Vec<u8> {
+    let builder = FrameBuilder {
+        fcf: FrameControl {
+            frame_type: FrameType::MacCommand,
+            security_enabled: false,
+            frame_pending: false,
+            ack_request: true,
+            pan_id_compression: true,
+            seq_num_suppression: false,
+            ie_present: false,
+            dst_addr_mode: AddrMode::Short,
+            frame_version: FrameVersion::Ieee2003,
+            src_addr_mode: AddrMode::Extended,
+        },
+        seq_num: Some(seq),
+        dst_pan_id: Some(pan_id),
+        dst_addr: Addr::Short(0x0000),
+        src_pan_id: None,
+        src_addr: Addr::Extended(device_ieee),
+        aux_security: None,
+        header_ies: &[],
+        payload: &[0x04], // MAC_CMD_DATA_REQUEST
+    };
+    let mut psdu = [0u8; MAX_PSDU_LEN];
+    let len = build_frame(&builder, &mut psdu).unwrap();
+    wrap_spinel_rx_psdu(&psdu[..len])
+}
+
 fn build_encrypted_device_spinel(
     pan_id: u16,
     src_short: u16,
@@ -427,7 +455,7 @@ fn sys_reset_req_emits_soft_reset_iid_and_reset_ind_and_allows_clean_reformation
 
     // Verify Spinel IID 1 radio setup emitted with new channel 20.
     let reform_spinel = ncp.drain_spinel_tx();
-    assert_eq!(reform_spinel.len(), 7);
+    assert_eq!(reform_spinel.len(), 8);
     let ch_sp = decode_spinel_frame(&reform_spinel[0]).unwrap();
     assert_eq!(ch_sp.header.iid, Iid::Zigbee);
     assert_eq!(ch_sp.prop, Some(SpinelProp::PhyChan));
@@ -503,6 +531,16 @@ fn install_code_join_uses_derived_link_key_post_formation() {
     // Device associates directly with coordinator.
     let assoc_req = build_assoc_request_spinel(pan_id, INSTALL_CODE_IEEE, 0x8E);
     ncp.feed_spinel_frame(&assoc_req, 30_000).unwrap();
+    let _ = ncp.drain_spinel_tx();
+
+    // Poll 1: receive MAC Association Response queued in indirect_tx_queue.
+    let poll1 = build_data_request_spinel(pan_id, INSTALL_CODE_IEEE, 3);
+    ncp.feed_spinel_frame(&poll1, 35_000).unwrap();
+    let _ = ncp.drain_spinel_tx();
+
+    // Poll 2: receive APS Transport-Key queued behind Association Response.
+    let poll2 = build_data_request_spinel(pan_id, INSTALL_CODE_IEEE, 4);
+    ncp.feed_spinel_frame(&poll2, 40_000).unwrap();
 
     // Find the APS Transport-Key frame in Spinel TX (unicast MAC Data with
     // unencrypted NWK header, skipping any initial Link Status broadcast).
@@ -630,9 +668,15 @@ fn router_update_device_route_record_and_nwk_leave_emit_zdo_indications() {
         &upd_aps,
     );
     let ev = ncp.feed_spinel_frame(&upd_spinel, 20_000).unwrap();
-    assert_eq!(ev, Some(HostEvent::UpdateDevice(upd)));
+    assert_eq!(
+        ev,
+        Some(HostEvent::UpdateDevice {
+            parent_short: ROUTER_SHORT,
+            cmd: upd,
+        })
+    );
 
-    // Verify ZDO_TC_DEV_IND emitted on ZNP for the router-joined child.
+    // Verify ZDO_TC_DEV_IND emitted on ZNP for the router-joined child with real parent_short.
     let upd_znp = decode_znp_frames(&ncp.drain_znp_tx());
     let tc_ind_frame = upd_znp
         .iter()
@@ -641,6 +685,7 @@ fn router_update_device_route_record_and_nwk_leave_emit_zdo_indications() {
     let tc_ind = ZdoTcDevInd::decode(&tc_ind_frame.payload).unwrap();
     assert_eq!(tc_ind.src_nwk_addr, CHILD_SHORT);
     assert_eq!(tc_ind.ext_addr, CHILD_IEEE.to_le_bytes());
+    assert_eq!(tc_ind.parent_addr, ROUTER_SHORT);
 
     // Verify Spinel TX emitted a Tunnel-Data / Transport-Key frame routed to ROUTER_SHORT.
     let upd_spinel_tx = ncp.drain_spinel_tx();
@@ -700,6 +745,7 @@ fn router_update_device_route_record_and_nwk_leave_emit_zdo_indications() {
         Some(HostEvent::DeviceLeft {
             short_addr: CHILD_SHORT,
             ieee: CHILD_IEEE,
+            rejoin: false,
         })
     );
 

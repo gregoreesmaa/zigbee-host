@@ -13,6 +13,7 @@ use ieee802154_core::aes_ccm::{
     ccm_star_decrypt_with_cipher, ccm_star_encrypt_with_cipher, Aes128, CcmError, SecurityLevel,
 };
 use ieee802154_core::frame::MAX_PSDU_LEN;
+use zeroize::Zeroize;
 
 /// Zigbee PRO NWK protocol version (`2`).
 pub const NWK_PROTOCOL_VERSION_PRO: u8 = 2;
@@ -522,6 +523,9 @@ impl NwkAuxSecHeader {
     /// Create a compact NWK Network-Key (`0x01`) Auxiliary Security Header omitting the
     /// 8-byte `source_ieee` on the wire (`extended_nonce = false`, saving 8 bytes / 256 us
     /// RF airtime). `source_ieee` is retained for CCM* nonce construction.
+    // EDGE-CASE: Omits the 8-byte source_ieee on the wire (extended_nonce = false) only for
+    // established next-hops that already learned the coordinator IEEE, saving 8 B / 256 us
+    // airtime while still feeding source_ieee into the CCM* nonce.
     pub const fn network_key_compact(
         frame_counter: u32,
         source_ieee: u64,
@@ -796,14 +800,17 @@ pub fn encrypt_nwk_frame_with_cipher(
     let nonce = build_zigbee_nonce(src_ieee, aux.frame_counter, aux.sec_ctrl_crypto());
     let (aad, rest) = out.split_at_mut(aad_len);
     let (ct_buf, mic_rest) = rest.split_at_mut(plaintext.len());
-    ccm_star_encrypt_with_cipher(
+    if let Err(e) = ccm_star_encrypt_with_cipher(
         aes,
         &nonce,
         aad,
         ct_buf,
         SecurityLevel::EncMic32,
         &mut mic_rest[..4],
-    )?;
+    ) {
+        out.zeroize();
+        return Err(e.into());
+    }
 
     out[hdr_len] = aux.sec_ctrl_wire();
     Ok(out)
@@ -866,6 +873,9 @@ pub fn decrypt_nwk_frame_into(
     }
 
     let (aux, aux_len) = NwkAuxSecHeader::parse(&frame_bytes[hdr_len..])?;
+    if aux.key_type != ZigbeeKeyType::NetworkKey {
+        return Err(NwkError::InvalidKeyType(aux.key_type as u8));
+    }
     let body_start = hdr_len + aux_len;
     let mic_len = SecurityLevel::EncMic32.mic_len();
     if frame_bytes.len() < body_start + mic_len {
@@ -946,6 +956,9 @@ pub fn decrypt_nwk_frame_with_cipher(
     }
 
     let (aux, aux_len) = NwkAuxSecHeader::parse(&frame_bytes[hdr_len..])?;
+    if aux.key_type != ZigbeeKeyType::NetworkKey {
+        return Err(NwkError::InvalidKeyType(aux.key_type as u8));
+    }
     let body_start = hdr_len + aux_len;
     let mic_len = SecurityLevel::EncMic32.mic_len();
     if frame_bytes.len() < body_start + mic_len {
@@ -1101,6 +1114,9 @@ pub struct NeighborEntry {
     pub last_seen_us: u64,
 }
 
+/// Maximum entries retained in [`NeighborTable`].
+pub const MAX_NEIGHBORS: usize = 256;
+
 /// Neighbor & Router table for Zigbee PRO Link Status and topology tracking.
 #[derive(Clone, Debug, Default)]
 pub struct NeighborTable {
@@ -1112,8 +1128,43 @@ impl NeighborTable {
         Self::default()
     }
 
-    pub fn upsert(&mut self, entry: NeighborEntry) {
+    /// Insert or update a neighbor entry.
+    ///
+    /// When inserting a new entry at capacity ([`MAX_NEIGHBORS`]), evicts the stalest / worst-cost
+    /// non-end-device (router) entry (highest `age`, then worst `incoming_cost` where `0`/unknown
+    /// is worst, then oldest `last_seen_us`) and returns its `short_addr`. Never evicts
+    /// [`DeviceType::EndDevice`] children.
+    pub fn upsert(&mut self, entry: NeighborEntry) -> Option<u16> {
+        if let Some(existing) = self.entries.get_mut(&entry.short_addr) {
+            *existing = entry;
+            return None;
+        }
+        let mut evicted = None;
+        if self.entries.len() >= MAX_NEIGHBORS {
+            let victim = self
+                .entries
+                .values()
+                .filter(|e| e.device_type != DeviceType::EndDevice)
+                .max_by_key(|e| {
+                    let cost_rank = if e.incoming_cost == 0 {
+                        8
+                    } else {
+                        e.incoming_cost
+                    };
+                    (
+                        e.age,
+                        cost_rank,
+                        core::cmp::Reverse(e.last_seen_us),
+                        core::cmp::Reverse(e.short_addr),
+                    )
+                })
+                .map(|e| e.short_addr);
+            let victim_short = victim?;
+            self.entries.remove(&victim_short);
+            evicted = Some(victim_short);
+        }
         self.entries.insert(entry.short_addr, entry);
+        evicted
     }
 
     pub fn get(&self, short_addr: u16) -> Option<&NeighborEntry> {
@@ -1234,8 +1285,16 @@ impl NeighborTable {
         &self,
         out: &mut [LinkStatusEntry; LINK_STATUS_MAX_ENTRIES],
     ) -> usize {
+        #[derive(Clone, Copy)]
+        struct LinkCand {
+            short_addr: u16,
+            incoming_cost: u8,
+            outgoing_cost: u8,
+            lqi: u8,
+        }
+
         #[inline]
-        fn router_rank(e: &NeighborEntry) -> (u8, core::cmp::Reverse<u8>, u16) {
+        fn router_rank(e: &LinkCand) -> (u8, core::cmp::Reverse<u8>, u16) {
             let cost = if e.incoming_cost == 0 {
                 8
             } else {
@@ -1244,37 +1303,39 @@ impl NeighborTable {
             (cost, core::cmp::Reverse(e.lqi), e.short_addr)
         }
 
-        let mut selected = [NeighborEntry {
+        let mut selected = [LinkCand {
             short_addr: 0,
-            ext_addr: None,
-            device_type: DeviceType::Router,
             incoming_cost: 0,
             outgoing_cost: 0,
-            age: 0,
             lqi: 0,
-            last_seen_us: 0,
         }; LINK_STATUS_MAX_ENTRIES];
         let mut count = 0usize;
 
-        for &entry in self.entries.values() {
+        for entry in self.entries.values() {
             if entry.device_type != DeviceType::Router {
                 continue;
             }
+            let cand = LinkCand {
+                short_addr: entry.short_addr,
+                incoming_cost: entry.incoming_cost,
+                outgoing_cost: entry.outgoing_cost,
+                lqi: entry.lqi,
+            };
             if count < LINK_STATUS_MAX_ENTRIES {
-                selected[count] = entry;
+                selected[count] = cand;
                 count += 1;
             } else {
                 let mut worst_idx = 0usize;
                 let mut worst_rank = router_rank(&selected[0]);
-                for (i, cand) in selected.iter().enumerate().skip(1) {
-                    let r = router_rank(cand);
+                for (i, s) in selected.iter().enumerate().skip(1) {
+                    let r = router_rank(s);
                     if r > worst_rank {
                         worst_rank = r;
                         worst_idx = i;
                     }
                 }
-                if router_rank(&entry) < worst_rank {
-                    selected[worst_idx] = entry;
+                if router_rank(&cand) < worst_rank {
+                    selected[worst_idx] = cand;
                 }
             }
         }
@@ -1375,7 +1436,11 @@ pub struct SourceRouteEntry {
     pub updated_us: u64,
 }
 
-/// Bounded Many-to-One Multi-Route Source Route cache (`K <= MAX_SOURCE_ROUTES_PER_DEST` per dest).
+/// Maximum number of distinct destination short addresses retained in [`SourceRouteCache`].
+pub const MAX_SOURCE_ROUTE_DESTS: usize = 256;
+
+/// Bounded Many-to-One Multi-Route Source Route cache (`K <= MAX_SOURCE_ROUTES_PER_DEST` per dest,
+/// capped at [`MAX_SOURCE_ROUTE_DESTS`] distinct destinations).
 #[derive(Clone, Debug, Default)]
 pub struct SourceRouteCache {
     routes: FxHashMap<u16, Vec<SourceRouteEntry>>,
@@ -1390,16 +1455,34 @@ impl SourceRouteCache {
     /// `dst_addr`, promoting it to the primary slot (index 0) while retaining up to
     /// [`MAX_SOURCE_ROUTES_PER_DEST`] (`3`) distinct backup routes.
     ///
-    /// Routes exceeding [`MAX_SOURCE_ROUTE_HOPS`] (`12`) are ignored.
+    /// Routes exceeding [`MAX_SOURCE_ROUTE_HOPS`] (`12`) are ignored. When inserting a new
+    /// destination at [`MAX_SOURCE_ROUTE_DESTS`], the oldest primary entry (`min updated_us`)
+    /// is evicted.
     pub fn insert_slice(&mut self, dst_addr: u16, relays: &[u16], now_us: u64) {
         if relays.len() > MAX_SOURCE_ROUTE_HOPS {
             return;
         }
-        let inline = InlineRelays::from_slice(relays);
+        if !self.routes.contains_key(&dst_addr) && self.routes.len() >= MAX_SOURCE_ROUTE_DESTS {
+            if let Some(oldest_dst) = self
+                .routes
+                .iter()
+                .min_by_key(|(_, list)| list.first().map_or(0, |e| e.updated_us))
+                .map(|(&dst, _)| dst)
+            {
+                self.routes.remove(&oldest_dst);
+            }
+        }
         let list = self
             .routes
             .entry(dst_addr)
             .or_insert_with(|| Vec::with_capacity(1));
+        if let Some(primary) = list.first_mut() {
+            if primary.relays.as_slice() == relays {
+                primary.updated_us = now_us;
+                return;
+            }
+        }
+        let inline = InlineRelays::from_slice(relays);
         if let Some(pos) = list.iter().position(|e| e.relays.as_slice() == relays) {
             list.remove(pos);
         } else if list.len() >= MAX_SOURCE_ROUTES_PER_DEST {
@@ -1576,20 +1659,19 @@ pub fn find_link_status_entry_for_addr(
     if bytes.len() < 2 + count * 3 {
         return Err(NwkError::TooShort);
     }
-    let mut found = None;
     for i in 0..count {
         let base = 2 + i * 3;
         let neighbor_addr = u16::from_le_bytes([bytes[base], bytes[base + 1]]);
         if neighbor_addr == target {
             let cost = bytes[base + 2];
-            found = Some(LinkStatusEntry {
+            return Ok(Some(LinkStatusEntry {
                 neighbor_addr,
                 incoming_cost: cost & 0x07,
                 outgoing_cost: (cost >> 4) & 0x07,
-            });
+            }));
         }
     }
-    Ok(found)
+    Ok(None)
 }
 
 /// Build a Zigbee NWK Many-to-One Route Request (`MTORR`, command `0x01`) payload.

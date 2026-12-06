@@ -608,7 +608,9 @@ fn nwk_end_device_timeout_req_rsp_valid_indices_0_to_14_and_invalid_15() {
     assert_eq!(end_device_timeout_secs(255), None);
 
     // End-to-end host handling for every valid index 0..=14.
-    let mut host = new_host();
+    let mut cfg = ZigbeeHostConfig::new(TEST_PAN_ID, COORD_IEEE, TEST_NWK_KEY, TEST_CHANNEL);
+    cfg.max_end_device_children = 4;
+    let mut host = ZigbeeHost::new(cfg);
     let sed_short = 0x5100;
     let sed_ieee = 0x0015_8D00_3333_0001;
     let expected_parent_info = ED_TIMEOUT_PARENT_MAC_DATA_POLL_KEEPALIVE
@@ -783,7 +785,9 @@ fn periodic_15s_link_status_top20_ffds_sorted_excludes_rfds_and_evicts_silent_af
     assert_eq!(selected_addrs, expected_strong);
 
     // Part B: End-to-end ZigbeeHost periodic 15 s Link Status with 30 routers + 5 RFDs.
-    let mut host = new_host();
+    let mut cfg = ZigbeeHostConfig::new(TEST_PAN_ID, COORD_IEEE, TEST_NWK_KEY, TEST_CHANNEL);
+    cfg.max_end_device_children = 8;
+    let mut host = ZigbeeHost::new(cfg);
     host.set_periodic_link_status(true);
 
     // Register 30 routers (inserted out of order) and 5 RFDs via ZDO Device_annce.
@@ -1155,7 +1159,13 @@ fn fallback_source_route_seeding_from_mac_src_short_and_update_device() {
     let ev1 = host
         .handle_update_device(p1_short, upd1, 510_000)
         .expect("Update-Device from 1-hop parent succeeds");
-    assert_eq!(ev1, HostEvent::UpdateDevice(upd1));
+    assert_eq!(
+        ev1,
+        HostEvent::UpdateDevice {
+            parent_short: p1_short,
+            cmd: upd1,
+        }
+    );
     assert_eq!(
         host.source_routes().get_relays(child1_short),
         Some(&[p1_short][..])
@@ -1203,7 +1213,13 @@ fn fallback_source_route_seeding_from_mac_src_short_and_update_device() {
     let ev2 = host
         .handle_spinel_rx(&upd2_rx, 530_000)
         .expect("multi-hop Update-Device via Spinel succeeds");
-    assert_eq!(ev2, HostEvent::UpdateDevice(upd2));
+    assert_eq!(
+        ev2,
+        HostEvent::UpdateDevice {
+            parent_short: p2_short,
+            cmd: upd2,
+        }
+    );
     assert_eq!(
         host.source_routes().get_relays(child2_short),
         Some(&[p2_short, p1_short][..]),

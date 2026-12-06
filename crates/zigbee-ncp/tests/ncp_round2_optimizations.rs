@@ -316,14 +316,13 @@ fn storm_shaper_broadcast_backpressure_returns_buffer_full() {
     let mut ncp = ZigbeeNcp::new(InMemoryNvStore::new(), COORD_IEEE, Some(TEST_TCLK_SEED));
     boot_and_form(&mut ncp);
 
-    let mut dst = [0u8; 8];
-    dst[0..2].copy_from_slice(&0x1001u16.to_le_bytes());
-
     let mut saw_success = false;
     let mut saw_buffer_full = false;
-    // Burst 40 groupcasts at the exact same timestamp (broadcast bucket holds 1 token,
-    // queue capacity is bounded -> later requests must return BufferFull).
+    // Burst 40 distinct-group groupcasts at the exact same timestamp (distinct group_ids do not
+    // coalesce, so queue capacity is saturated -> later requests must return BufferFull).
     for i in 0..40u8 {
+        let mut dst = [0u8; 8];
+        dst[0..2].copy_from_slice(&(0x1001u16 + u16::from(i)).to_le_bytes());
         let req = AfDataRequestExt {
             dst_addr_mode: 0x01,
             dst_addr: dst,

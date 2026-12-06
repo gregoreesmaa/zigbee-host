@@ -100,22 +100,12 @@ impl FfiNvCache {
                 .entries
                 .iter()
                 .find_map(|(&k, v)| matches!(v, CacheEntry::Missing).then_some(k))
-                .or_else(|| self.entries.keys().next().copied());
+                .or_else(|| self.entries.keys().next_back().copied());
             if let Some(k) = evict_key {
                 self.entries.remove(&k);
             }
         }
         self.entries.insert(key, entry);
-    }
-}
-
-impl Drop for FfiNvCache {
-    fn drop(&mut self) {
-        for entry in self.entries.values_mut() {
-            if let CacheEntry::Present(ref mut v) = entry {
-                v.zeroize();
-            }
-        }
     }
 }
 
@@ -250,16 +240,45 @@ impl NvStore for FfiNvStore {
                 // SAFETY: Caller guarantees `vtable.len` and `vtable.ctx` are valid.
                 let full = unsafe { len_fn(self.vtable.ctx, sys_id, item_id, sub_id) };
                 if full >= 0 && (full as usize) > out.len() {
+                    let full_usize = full as usize;
                     if out.is_empty() {
-                        return Some(full as usize);
+                        return Some(full_usize);
                     }
-                    let mut data = self.get(sys_id, item_id, sub_id)?;
-                    let copy_len = data.len().min(out.len());
+                    let mut data = vec![0u8; full_usize.max(1)];
+                    // SAFETY: `data` is valid for `data.len()` writable bytes.
+                    let m = unsafe {
+                        get_fn(
+                            self.vtable.ctx,
+                            sys_id,
+                            item_id,
+                            sub_id,
+                            data.as_mut_ptr(),
+                            data.len(),
+                        )
+                    };
+                    if m < 0 {
+                        data.zeroize();
+                        return None;
+                    }
+                    let written = (m as usize).min(data.len());
+                    data.truncate(written);
+                    if written <= MAX_CACHED_ITEM_BYTES {
+                        self.cache
+                            .borrow_mut()
+                            .insert(key, CacheEntry::Present(data.clone()));
+                    }
+                    let copy_len = written.min(out.len());
                     out[..copy_len].copy_from_slice(&data[..copy_len]);
-                    let full_len = data.len();
                     data.zeroize();
-                    return Some(full_len);
+                    return Some(written);
                 }
+            } else if out.len() < DEFAULT_NV_READ_CAP {
+                let mut data = self.get(sys_id, item_id, sub_id)?;
+                let full_len = data.len();
+                let copy_len = full_len.min(out.len());
+                out[..copy_len].copy_from_slice(&data[..copy_len]);
+                data.zeroize();
+                return Some(full_len);
             }
             return None;
         }
@@ -290,36 +309,46 @@ impl NvStore for FfiNvStore {
     }
 
     fn set(&mut self, sys_id: u8, item_id: u16, sub_id: u16, value: &[u8]) {
+        let _ = self.try_set(sys_id, item_id, sub_id, value);
+    }
+
+    fn try_set(&mut self, sys_id: u8, item_id: u16, sub_id: u16, value: &[u8]) -> bool {
         #[cfg(feature = "ffi-nv-fallback")]
         if let Some(ref mut mem) = self.fallback {
-            mem.set(sys_id, item_id, sub_id, value);
-            return;
+            return mem.try_set(sys_id, item_id, sub_id, value);
         }
+        let Some(set_fn) = self.vtable.set else {
+            return false;
+        };
         let key = pack_key(sys_id, item_id, sub_id);
         if let Some(CacheEntry::Present(cached)) = self.cache.borrow().entries.get(&key) {
             if cached.as_slice() == value {
-                return;
+                return true;
             }
         }
-        if let Some(set_fn) = self.vtable.set {
-            // SAFETY: `value` is valid for `value.len()` readable bytes.
-            let rc = unsafe {
-                set_fn(
-                    self.vtable.ctx,
-                    sys_id,
-                    item_id,
-                    sub_id,
-                    value.as_ptr(),
-                    value.len(),
-                )
-            };
-            if rc == 0 && value.len() <= MAX_CACHED_ITEM_BYTES {
+        // SAFETY: `value` is valid for `value.len()` readable bytes.
+        let rc = unsafe {
+            set_fn(
+                self.vtable.ctx,
+                sys_id,
+                item_id,
+                sub_id,
+                value.as_ptr(),
+                value.len(),
+            )
+        };
+        if rc == 0 {
+            if value.len() <= MAX_CACHED_ITEM_BYTES {
                 self.cache
                     .borrow_mut()
                     .insert(key, CacheEntry::Present(value.to_vec()));
             } else {
                 self.cache.borrow_mut().entries.remove(&key);
             }
+            true
+        } else {
+            self.cache.borrow_mut().entries.remove(&key);
+            false
         }
     }
 
@@ -396,10 +425,11 @@ impl NvStore for FfiNvStore {
                 let n_usize = n as usize;
                 let written = n_usize.min(buf.len());
                 if n_usize < buf.len() && written <= MAX_CACHED_ITEM_BYTES {
-                    buf.truncate(written);
+                    let exact = buf[..written].to_vec();
+                    buf.zeroize();
                     self.cache
                         .borrow_mut()
-                        .insert(key, CacheEntry::Present(buf));
+                        .insert(key, CacheEntry::Present(exact));
                 } else {
                     buf.zeroize();
                 }
@@ -575,6 +605,7 @@ pub unsafe extern "C" fn zigbee_ncp_on_host_disconnect(handle: *mut ZigbeeNcpHan
     // SAFETY: Non-null handle from `zigbee_ncp_create`.
     let h = unsafe { &mut *handle };
     h.ncp.on_host_disconnect();
+    h.flush_outputs();
 }
 
 /// Enable or disable OpenThread `StreamRaw` TX metadata framing on outbound
@@ -593,4 +624,124 @@ pub unsafe extern "C" fn zigbee_ncp_set_ot_stream_raw_meta(
     // SAFETY: Non-null handle from `zigbee_ncp_create`.
     let h = unsafe { &mut *handle };
     h.ncp.set_ot_stream_raw_meta(enabled);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::ffi::c_void;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TestNvCtx {
+        data: Vec<u8>,
+        len_calls: AtomicUsize,
+        get_calls: AtomicUsize,
+    }
+
+    unsafe extern "C" fn test_get(
+        ctx: *mut c_void,
+        _sys_id: u8,
+        _item_id: u16,
+        _sub_id: u16,
+        buf: *mut u8,
+        buf_cap: usize,
+    ) -> i32 {
+        let state = unsafe { &*(ctx as *const TestNvCtx) };
+        state.get_calls.fetch_add(1, Ordering::Relaxed);
+        if buf_cap < state.data.len() {
+            return -2; // buffer too small
+        }
+        unsafe {
+            core::ptr::copy_nonoverlapping(state.data.as_ptr(), buf, state.data.len());
+        }
+        state.data.len() as i32
+    }
+
+    unsafe extern "C" fn test_len(
+        ctx: *mut c_void,
+        _sys_id: u8,
+        _item_id: u16,
+        _sub_id: u16,
+    ) -> i32 {
+        let state = unsafe { &*(ctx as *const TestNvCtx) };
+        state.len_calls.fetch_add(1, Ordering::Relaxed);
+        state.data.len() as i32
+    }
+
+    #[test]
+    fn ffi_nv_store_get_into_falls_back_when_vtable_len_is_none() {
+        let payload: Vec<u8> = (0u8..40).collect();
+        let mut ctx = TestNvCtx {
+            data: payload.clone(),
+            len_calls: AtomicUsize::new(0),
+            get_calls: AtomicUsize::new(0),
+        };
+        let store = unsafe {
+            FfiNvStore::new(ZigbeeNcpNvVtable {
+                ctx: (&mut ctx as *mut TestNvCtx).cast(),
+                get: Some(test_get),
+                set: None,
+                del: None,
+                len: None,
+            })
+        };
+
+        let mut small = [0u8; 16];
+        let full_len = store.get_into(0x01, 0x004C, 0, &mut small);
+        assert_eq!(full_len, Some(40));
+        assert_eq!(&small[..], &payload[..16]);
+        assert_eq!(ctx.len_calls.load(Ordering::Relaxed), 0);
+        // 1st call fails with -2 on 16-byte buffer, 2nd call via self.get succeeds with DEFAULT_NV_READ_CAP.
+        assert_eq!(ctx.get_calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn ffi_nv_store_get_into_with_len_fn_avoids_duplicate_len_call() {
+        let payload: Vec<u8> = (0u8..64).collect();
+        let mut ctx = TestNvCtx {
+            data: payload.clone(),
+            len_calls: AtomicUsize::new(0),
+            get_calls: AtomicUsize::new(0),
+        };
+        let store = unsafe {
+            FfiNvStore::new(ZigbeeNcpNvVtable {
+                ctx: (&mut ctx as *mut TestNvCtx).cast(),
+                get: Some(test_get),
+                set: None,
+                del: None,
+                len: Some(test_len),
+            })
+        };
+
+        let mut small = [0u8; 16];
+        let full_len = store.get_into(0x01, 0x004C, 0, &mut small);
+        assert_eq!(full_len, Some(64));
+        assert_eq!(&small[..], &payload[..16]);
+        // Only a single `len_fn` call (no duplicate call via `self.get`).
+        assert_eq!(ctx.len_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn ffi_nv_store_try_set_returns_false_on_readonly_vtable_even_on_cache_hit() {
+        let payload: Vec<u8> = vec![0x11, 0x22, 0x33, 0x44];
+        let mut ctx = TestNvCtx {
+            data: payload.clone(),
+            len_calls: AtomicUsize::new(0),
+            get_calls: AtomicUsize::new(0),
+        };
+        let mut store = unsafe {
+            FfiNvStore::new(ZigbeeNcpNvVtable {
+                ctx: (&mut ctx as *mut TestNvCtx).cast(),
+                get: Some(test_get),
+                set: None,
+                del: None,
+                len: Some(test_len),
+            })
+        };
+
+        // Prime the read cache with `payload`.
+        assert_eq!(store.get(0x01, 0x004C, 0), Some(payload.clone()));
+        // Writing the exact same cached bytes on a read-only vtable (`set: None`) MUST fail.
+        assert!(!store.try_set(0x01, 0x004C, 0, &payload));
+    }
 }

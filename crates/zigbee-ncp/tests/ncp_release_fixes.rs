@@ -300,12 +300,13 @@ fn mg24_unsolicited_status_reset_triggers_automatic_radio_recovery() {
             Some(SpinelProp::Mac154Saddr),
             Some(SpinelProp::Mac154Laddr),
             Some(SpinelProp::MaxChildren),
+            Some(SpinelProp::MacSrcMatchEnabled),
             Some(SpinelProp::PhyTxPower),
             Some(SpinelProp::PhyEnabled),
             Some(SpinelProp::MacRawStreamEnabled),
         ]
     );
-    assert_eq!(decode_spinel_frame(&recovery[5]).unwrap().payload, &[8]);
+    assert_eq!(decode_spinel_frame(&recovery[6]).unwrap().payload, &[8]);
 }
 
 #[test]

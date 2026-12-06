@@ -11,3 +11,4 @@ keywords = ["zigbee", "znp", "mt", "no-std", "embedded"]
 categories = ["embedded", "no-std", "network-programming"]
 
 [dependencies]
+zeroize = { version = "1.8", default-features = false }

@@ -100,10 +100,11 @@ pub mod mt_cap {
     pub const UTIL: u16 = 0x0040;
     pub const DEBUG: u16 = 0x0080;
     pub const APP: u16 = 0x0100;
-    pub const APP_CNF: u16 = 0x0200;
+    pub const GP: u16 = 0x0200;
+    pub const APP_CNF: u16 = 0x0400;
 
     /// Default capability bitmask advertised by this ZNP server.
-    pub const DEFAULT: u16 = SYS | AF | ZDO | SAPI | UTIL | APP_CNF;
+    pub const DEFAULT: u16 = SYS | AF | ZDO | SAPI | UTIL | GP | APP_CNF;
 }
 
 /// `AF` (`0x04`) command IDs.

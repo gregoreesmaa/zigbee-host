@@ -5,6 +5,9 @@
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+use core::fmt;
+
+use zeroize::Zeroize;
 
 // ---------------------------------------------------------------------------
 // Extended NV System IDs
@@ -45,7 +48,7 @@ pub const NV_NWK_ALTERN_KEY_INFO: u16 = 0x003B;
 pub const NV_APS_USE_EXT_PANID: u16 = 0x0047;
 /// APS allow insecure join flag (1 byte).
 pub const NV_APS_USE_INSECURE_JOIN: u16 = 0x0048;
-/// Legacy APS link key table (2-byte LE count header + 16 entries × 5 B = 82 bytes).
+/// Legacy APS link key table (2-byte LE count header + 64 entries × 5 B = 322 bytes).
 pub const NV_APS_LINK_KEY_TABLE: u16 = 0x004C;
 /// BDB node-is-on-a-network flag (1 byte).
 pub const NV_BDBNODEISONANETWORK: u16 = 0x0055;
@@ -69,6 +72,8 @@ pub const NV_CHANLIST: u16 = 0x0084;
 pub const NV_LOGICAL_TYPE: u16 = 0x0087;
 /// Enable direct ZDO callbacks to host (1 byte).
 pub const NV_ZDO_DIRECT_CB: u16 = 0x008F;
+/// Trust Center link key random seed (16 bytes, Z-Stack 3.x `ZCD_NV_TCLK_SEED`).
+pub const NV_TCLK_SEED: u16 = 0x0101;
 /// Host-managed Z-Stack 1.2 configuration sentinel.
 pub const NV_ZNP_HAS_CONFIGURED_ZSTACK1: u16 = 0x0F00;
 
@@ -101,14 +106,26 @@ pub trait NvStore {
     /// Copy up to `out.len()` bytes of `(sys_id, item_id, sub_id)` into `out`,
     /// returning the full stored byte length if present.
     fn get_into(&self, sys_id: u8, item_id: u16, sub_id: u16, out: &mut [u8]) -> Option<usize> {
-        let data = self.get(sys_id, item_id, sub_id)?;
-        let n = data.len().min(out.len());
+        let mut data = self.get(sys_id, item_id, sub_id)?;
+        let total_len = data.len();
+        let n = total_len.min(out.len());
         out[..n].copy_from_slice(&data[..n]);
-        Some(data.len())
+        data.as_mut_slice().zeroize();
+        Some(total_len)
     }
 
     /// Insert or replace `(sys_id, item_id, sub_id)` with `value`.
     fn set(&mut self, sys_id: u8, item_id: u16, sub_id: u16, value: &[u8]);
+
+    /// Fallible insert or replace of `(sys_id, item_id, sub_id)` with `value`.
+    ///
+    /// Returns `true` when the backing store persisted the write, or `false` on
+    /// write failure so security-critical callers (e.g. monotonic frame counters)
+    /// can avoid advancing persisted watermarks on storage errors.
+    fn try_set(&mut self, sys_id: u8, item_id: u16, sub_id: u16, value: &[u8]) -> bool {
+        self.set(sys_id, item_id, sub_id, value);
+        true
+    }
 
     /// Delete `(sys_id, item_id, sub_id)`, returning `true` if it existed.
     fn delete(&mut self, sys_id: u8, item_id: u16, sub_id: u16) -> bool;
@@ -158,9 +175,25 @@ const fn unpack_key(key: u64) -> (u8, u16, u16) {
 }
 
 /// Pure-Rust `BTreeMap`-backed [`NvStore`] implementation.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct InMemoryNvStore {
     entries: BTreeMap<u64, Vec<u8>>,
+}
+
+impl fmt::Debug for InMemoryNvStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InMemoryNvStore")
+            .field("entry_count", &self.entries.len())
+            .finish()
+    }
+}
+
+impl Drop for InMemoryNvStore {
+    fn drop(&mut self) {
+        for v in self.entries.values_mut() {
+            v.as_mut_slice().zeroize();
+        }
+    }
 }
 
 impl InMemoryNvStore {
@@ -176,8 +209,11 @@ impl InMemoryNvStore {
         self.entries.len()
     }
 
-    /// Remove all entries from the store.
+    /// Remove all entries from the store, zeroizing stored byte buffers.
     pub fn clear(&mut self) {
+        for v in self.entries.values_mut() {
+            v.as_mut_slice().zeroize();
+        }
         self.entries.clear();
     }
 
@@ -207,6 +243,7 @@ impl NvStore for InMemoryNvStore {
         self.entries
             .entry(pack_key(sys_id, item_id, sub_id))
             .and_modify(|v| {
+                v.as_mut_slice().zeroize();
                 v.clear();
                 v.extend_from_slice(value);
             })
@@ -214,9 +251,12 @@ impl NvStore for InMemoryNvStore {
     }
 
     fn delete(&mut self, sys_id: u8, item_id: u16, sub_id: u16) -> bool {
-        self.entries
-            .remove(&pack_key(sys_id, item_id, sub_id))
-            .is_some()
+        if let Some(mut v) = self.entries.remove(&pack_key(sys_id, item_id, sub_id)) {
+            v.as_mut_slice().zeroize();
+            true
+        } else {
+            false
+        }
     }
 
     fn len(&self, sys_id: u8, item_id: u16, sub_id: u16) -> Option<usize> {
@@ -272,6 +312,35 @@ mod tests {
         assert_eq!(
             items,
             alloc::vec![((NV_SYS_ID_ZSTACK, EX_TCLK_TABLE, 0x0042), &[9u8, 8][..])]
+        );
+    }
+
+    #[test]
+    fn debug_redacts_values_and_clear_delete_overwrite_work() {
+        let mut store = InMemoryNvStore::new();
+        let secret = [0xDE, 0xAD, 0xBE, 0xEF, 0x42, 0x99];
+        store.set_osal(NV_PRECFGKEY, &secret);
+
+        let dbg = alloc::format!("{store:?}");
+        assert_eq!(dbg, "InMemoryNvStore { entry_count: 1 }");
+        assert!(!dbg.contains("222"));
+        assert!(!dbg.contains("173"));
+
+        store.set_osal(NV_PRECFGKEY, &[0x11, 0x22]);
+        assert_eq!(
+            store.get_osal(NV_PRECFGKEY).as_deref(),
+            Some(&[0x11, 0x22][..])
+        );
+
+        assert!(store.delete_osal(NV_PRECFGKEY));
+        assert_eq!(store.entry_count(), 0);
+
+        store.set_osal(NV_PANID, &[0x62, 0x1A]);
+        store.clear();
+        assert_eq!(store.entry_count(), 0);
+        assert_eq!(
+            alloc::format!("{store:?}"),
+            "InMemoryNvStore { entry_count: 0 }"
         );
     }
 }

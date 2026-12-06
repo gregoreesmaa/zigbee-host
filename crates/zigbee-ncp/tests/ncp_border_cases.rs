@@ -241,7 +241,7 @@ fn send_permit_join(
 fn timestamp_boundary_zero_feed_znp_spinel_and_tick() {
     let mut ncp = ZigbeeNcp::new(InMemoryNvStore::new(), COORD_IEEE, Some(TEST_TCLK_SEED));
     let (_znp, spinel) = form_network_at(&mut ncp, 15, None, 0);
-    assert_eq!(spinel.len(), 7);
+    assert_eq!(spinel.len(), 8);
 
     let (pj_znp, pj_sp) = send_permit_join(&mut ncp, 60, 0);
     assert!(pj_znp
@@ -428,10 +428,12 @@ fn permit_join_duration_254_max_timed_boundary() {
 }
 
 #[test]
-fn permit_join_duration_255_always_open_never_expires() {
+fn permit_join_duration_255_clamped_to_254_and_expires() {
     let mut ncp = ZigbeeNcp::new(InMemoryNvStore::new(), COORD_IEEE, Some(TEST_TCLK_SEED));
     let _ = form_network_at(&mut ncp, 15, None, 0);
 
+    // Zigbee 3.0 (BDB 3.0.1 §8.2/§9.5) caps permit-join at 254 s (0xFE) and
+    // forbids permanent open joining (0xFF is clamped to 254).
     let t0 = 1_000_000u64;
     let (znp, _) = send_permit_join(&mut ncp, 255, t0);
     let ind = znp
@@ -440,29 +442,28 @@ fn permit_join_duration_255_always_open_never_expires() {
         .unwrap();
     assert_eq!(
         ZdoPermitJoinInd::decode(&ind.payload).unwrap().duration,
-        255
+        254
     );
 
-    // Tick far into the future — including u64::MAX — must NEVER expire 255.
-    for &future in &[t0 + 1_000_000_000_000, u64::MAX / 2, u64::MAX - 1, u64::MAX] {
-        assert!(
-            ncp.host().unwrap().is_permit_join_open(future),
-            "duration=255 must stay open at t={future}"
-        );
-        ncp.tick(future);
-        let znp_out = decode_znp_frames(&ncp.drain_znp_tx());
-        assert!(
-            znp_out
-                .iter()
-                .all(|f| !(f.subsys == MtSubsys::Zdo && f.cmd1 == zdo_cmd::PERMIT_JOIN_IND)),
-            "duration=255 must not emit ZDO_PERMIT_JOIN_IND(0) at t={future}"
-        );
-        let _ = ncp.drain_spinel_tx();
-    }
+    // Still open just before 254 s.
+    assert!(ncp
+        .host()
+        .unwrap()
+        .is_permit_join_open(t0 + 254_000_000 - 1));
 
-    // Explicit close with duration = 0 still closes it cleanly.
-    let _ = send_permit_join(&mut ncp, 0, u64::MAX);
-    assert!(!ncp.host().unwrap().is_permit_join_open(u64::MAX));
+    // Expires cleanly at 254 s and emits ZDO_PERMIT_JOIN_IND(0).
+    let t_exp = t0 + 254_000_000;
+    assert!(!ncp.host().unwrap().is_permit_join_open(t_exp));
+    ncp.tick(t_exp);
+    let exp_znp = decode_znp_frames(&ncp.drain_znp_tx());
+    let exp_ind = exp_znp
+        .iter()
+        .find(|f| f.subsys == MtSubsys::Zdo && f.cmd1 == zdo_cmd::PERMIT_JOIN_IND)
+        .expect("expected ZDO_PERMIT_JOIN_IND(0) at clamped 254s boundary");
+    assert_eq!(
+        ZdoPermitJoinInd::decode(&exp_ind.payload).unwrap().duration,
+        0
+    );
 }
 
 // ===========================================================================
@@ -815,6 +816,8 @@ fn tlv_snapshot_zero_device_encode_decode_and_truncation() {
         tc_link_key: TEST_TC_KEY,
         outgoing_aps_fc: 1,
         devices: Vec::new(),
+        gp_keys: Vec::new(),
+        gp_replay: Vec::new(),
     };
 
     let expected_len = snapshot_encoded_len(&snap);

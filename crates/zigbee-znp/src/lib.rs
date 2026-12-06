@@ -42,12 +42,13 @@ pub use frame::{
 pub use nv::{
     pack_key, InMemoryNvStore, NvStore, EX_ADDRMGR, EX_APS_KEY_DATA_TABLE, EX_BINDING_TABLE,
     EX_DEVICE_LIST, EX_LEGACY_ZNP, EX_NWK_SEC_MATERIAL_TABLE, EX_TCLK_IC_TABLE, EX_TCLK_TABLE,
-    NV_ADDRMGR, NV_APS_USE_EXT_PANID, NV_APS_USE_INSECURE_JOIN, NV_BDBNODEISONANETWORK,
-    NV_BOOTCOUNTER, NV_CHANLIST, NV_DEVICE_LIST, NV_EXTADDR, NV_EXTENDED_PAN_ID, NV_LOGICAL_TYPE,
-    NV_NIB, NV_NWKKEY, NV_NWK_ACTIVE_KEY_INFO, NV_NWK_ALTERN_KEY_INFO, NV_OSAL_SUB_ID, NV_PANID,
-    NV_POLLRATE, NV_PRECFGKEY, NV_PRECFGKEYS_ENABLE, NV_SECURITY_LEVEL, NV_STARTUP_OPTION,
-    NV_SYS_ID_OSAL, NV_SYS_ID_ZSTACK, NV_USE_DEFAULT_TCLK, NV_ZDO_DIRECT_CB,
-    NV_ZNP_HAS_CONFIGURED_ZSTACK1, NV_ZNP_HAS_CONFIGURED_ZSTACK3,
+    NV_ADDRMGR, NV_APS_LINK_KEY_TABLE, NV_APS_USE_EXT_PANID, NV_APS_USE_INSECURE_JOIN,
+    NV_BDBNODEISONANETWORK, NV_BOOTCOUNTER, NV_CHANLIST, NV_DEVICE_LIST, NV_EXTADDR,
+    NV_EXTENDED_PAN_ID, NV_LOGICAL_TYPE, NV_NIB, NV_NWKKEY, NV_NWK_ACTIVE_KEY_INFO,
+    NV_NWK_ALTERN_KEY_INFO, NV_OSAL_SUB_ID, NV_PANID, NV_POLLRATE, NV_PRECFGKEY,
+    NV_PRECFGKEYS_ENABLE, NV_SECURITY_LEVEL, NV_STARTUP_OPTION, NV_SYS_ID_OSAL, NV_SYS_ID_ZSTACK,
+    NV_TCLK_SEED, NV_USE_DEFAULT_TCLK, NV_ZDO_DIRECT_CB, NV_ZNP_HAS_CONFIGURED_ZSTACK1,
+    NV_ZNP_HAS_CONFIGURED_ZSTACK3,
 };
 pub use server::{
     AfEndpoint, AfSendRequest, AfSendRequestRef, ZnpAction, ZnpActionRef, ZnpOutput, ZnpServer,
@@ -462,7 +463,14 @@ mod tests {
 
         // Soft reset clears endpoints and emits SYS_RESET_IND + SoftReset action
         let out = wire_roundtrip(&mut server, SysResetReq { reset_type: 1 }.to_frame());
-        assert_eq!(out.actions, vec![ZnpAction::SoftReset { reset_type: 1 }]);
+        assert_eq!(
+            out.actions,
+            vec![ZnpAction::SoftReset {
+                reset_type: 1,
+                clear_config: false,
+                clear_state: false,
+            }]
+        );
         let reset_ind = SysResetInd::decode(&out.responses[0].payload).unwrap();
         assert_eq!(reset_ind.product, 1);
         assert_eq!(server.device_state(), ZdoDeviceState::Hold);

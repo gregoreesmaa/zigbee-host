@@ -244,6 +244,11 @@ fn reboot_without_precfgkey_preserves_derived_nonzero_key_and_devices() {
         incoming_nwk_fc: 7,
         incoming_aps_fc: 2,
         link_key: None,
+        has_nwk_fc: true,
+        has_aps_fc: true,
+        is_end_device: false,
+        rx_on_when_idle: true,
+        end_device_timeout_idx: None,
     });
     let encoded_snap = encode_snapshot(&snap);
     ncp.server_mut()

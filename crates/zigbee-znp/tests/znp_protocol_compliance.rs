@@ -457,7 +457,14 @@ fn sys_ping_version_extaddr_txpower_and_reset_roundtrip() {
 
     // SYS_RESET_REQ (soft reset = 1)
     let out = wire_dispatch(&mut server, SysResetReq { reset_type: 1 }.to_frame());
-    assert_eq!(out.actions, vec![ZnpAction::SoftReset { reset_type: 1 }]);
+    assert_eq!(
+        out.actions,
+        vec![ZnpAction::SoftReset {
+            reset_type: 1,
+            clear_config: true,
+            clear_state: true,
+        }]
+    );
     let ind = SysResetInd::decode(&out.responses[0].payload).unwrap();
     assert_eq!(ind.reason, 0x01);
     assert_eq!(ind.product, custom_ver.product);
@@ -473,7 +480,14 @@ fn sys_ping_version_extaddr_txpower_and_reset_roundtrip() {
 
     // SYS_RESET_REQ (hard reset = 0)
     let out = wire_dispatch(&mut server, SysResetReq { reset_type: 0 }.to_frame());
-    assert_eq!(out.actions, vec![ZnpAction::SoftReset { reset_type: 0 }]);
+    assert_eq!(
+        out.actions,
+        vec![ZnpAction::SoftReset {
+            reset_type: 0,
+            clear_config: false,
+            clear_state: false,
+        }]
+    );
     let ind = SysResetInd::decode(&out.responses[0].payload).unwrap();
     assert_eq!(ind.reason, 0x00);
 }
@@ -682,7 +696,10 @@ fn sys_extended_nv_create_length_read_write_update_delete_roundtrip() {
         }
         .to_frame(),
     );
-    assert_eq!(out.responses[0].payload, vec![ZnpStatus::Failure.as_u8()]);
+    assert_eq!(
+        out.responses[0].payload,
+        vec![ZnpStatus::NvOperFailed.as_u8()]
+    );
 
     // Length == 20 (u32 LE)
     let out = wire_dispatch(&mut server, key.to_frame(sys_cmd::NV_LENGTH));
@@ -1873,7 +1890,7 @@ fn zdo_ext_groups_sys_stack_tune_zdo_reqs_and_install_code_key_flag() {
         zdo_cmd::MGMT_LEAVE_REQ,
     ];
     for cmd1 in zdo_cmds {
-        let payload = vec![0x34, 0x12, 0x00];
+        let payload = vec![0x34, 0x12, 0x34, 0x12, 0x01];
         let out = wire_dispatch(
             &mut server,
             MtFrame::sreq(MtSubsys::Zdo, cmd1, payload.clone()),
@@ -1983,7 +2000,7 @@ fn review1_virtual_backup_restore_nv_table_defaults_and_key_fallback() {
     let mut server = new_server();
     let initial_entries = server.nv().entry_count();
 
-    // NV_APS_LINK_KEY_TABLE (0x004C): 82 B = [16, 0] + 16 x [0xFE, 0xFF, 0, 0, 0].
+    // NV_APS_LINK_KEY_TABLE (0x004C): 322 B = [64, 0] + 64 x [0xFE, 0xFF, 0xFF, 0xFF, 0x00].
     let out = wire_dispatch(
         &mut server,
         SysOsalNvLengthReq {
@@ -1991,8 +2008,9 @@ fn review1_virtual_backup_restore_nv_table_defaults_and_key_fallback() {
         }
         .to_frame(),
     );
-    assert_eq!(out.responses[0].payload, 82u16.to_le_bytes());
+    assert_eq!(out.responses[0].payload, 322u16.to_le_bytes());
 
+    // Chunked read > 256 B: offset 0 returns 248 B, offset 248 returns remaining 74 B.
     let out = wire_dispatch(
         &mut server,
         SysOsalNvReadReq {
@@ -2001,15 +2019,32 @@ fn review1_virtual_backup_restore_nv_table_defaults_and_key_fallback() {
         }
         .to_frame(),
     );
-    let rd = SysNvReadRsp::decode(&out.responses[0].payload).unwrap();
-    assert_eq!(rd.status, ZnpStatus::Success.as_u8());
-    assert_eq!(rd.value.len(), 82);
-    assert_eq!(&rd.value[0..2], &[16, 0]);
-    for entry in rd.value[2..].as_chunks::<5>().0 {
-        assert_eq!(entry, &[0xFE, 0xFF, 0x00, 0x00, 0x00]);
+    let rd0 = SysNvReadRsp::decode(&out.responses[0].payload).unwrap();
+    assert_eq!(rd0.status, ZnpStatus::Success.as_u8());
+    assert_eq!(rd0.value.len(), 248);
+
+    let out = wire_dispatch(
+        &mut server,
+        SysOsalNvReadReq {
+            id: zigbee_znp::nv::NV_APS_LINK_KEY_TABLE,
+            offset: 248,
+        }
+        .to_frame(),
+    );
+    let rd1 = SysNvReadRsp::decode(&out.responses[0].payload).unwrap();
+    assert_eq!(rd1.status, ZnpStatus::Success.as_u8());
+    assert_eq!(rd1.value.len(), 74);
+
+    let mut full_aps_tbl = Vec::with_capacity(322);
+    full_aps_tbl.extend_from_slice(&rd0.value);
+    full_aps_tbl.extend_from_slice(&rd1.value);
+    assert_eq!(full_aps_tbl.len(), 322);
+    assert_eq!(&full_aps_tbl[0..2], &[64, 0]);
+    for entry in full_aps_tbl[2..].as_chunks::<5>().0 {
+        assert_eq!(entry, &[0xFE, 0xFF, 0xFF, 0xFF, 0x00]);
     }
 
-    // Offset > 0 read shifts in-place cleanly.
+    // Offset > 0 read shifts cleanly.
     let out = wire_dispatch(
         &mut server,
         SysOsalNvReadReq {
@@ -2020,14 +2055,14 @@ fn review1_virtual_backup_restore_nv_table_defaults_and_key_fallback() {
     );
     let rd_off = SysNvReadRsp::decode(&out.responses[0].payload).unwrap();
     assert_eq!(rd_off.status, ZnpStatus::Success.as_u8());
-    assert_eq!(rd_off.value.len(), 80);
-    assert_eq!(&rd_off.value[0..5], &[0xFE, 0xFF, 0x00, 0x00, 0x00]);
+    assert_eq!(rd_off.value.len(), 248);
+    assert_eq!(&rd_off.value[0..5], &[0xFE, 0xFF, 0xFF, 0xFF, 0x00]);
 
     // Extended Z-Stack 3.x.0 backup-restore tables: virtual defaults in-range, 0 out-of-range.
     let tables: &[(u16, u16, u32)] = &[
-        (EX_ADDRMGR, 16, 11),
-        (EX_TCLK_TABLE, 16, 19),
-        (EX_APS_KEY_DATA_TABLE, 16, 24),
+        (EX_ADDRMGR, 64, 11),
+        (EX_TCLK_TABLE, 64, 19),
+        (EX_APS_KEY_DATA_TABLE, 64, 24),
         (EX_NWK_SEC_MATERIAL_TABLE, 2, 12),
     ];
     for &(item_id, cap, expected_len) in tables {
@@ -2171,12 +2206,12 @@ fn review2_virtual_nv_tombstone_and_osal_nv_item_init_preserves_default() {
     let initial_entries = server.nv().entry_count();
 
     // OSAL_NV_ITEM_INIT on virtual NV_APS_LINK_KEY_TABLE returns Success and must NOT overwrite
-    // the [16, 0, 0xFE, 0xFF, ...] default table with zeros.
+    // the [64, 0, 0xFE, 0xFF, 0xFF, 0xFF, 0x00, ...] default table with zeros.
     let out = wire_dispatch(
         &mut server,
         SysOsalNvItemInitReq {
             id: aps_id,
-            item_len: 82,
+            item_len: 322,
             init_data: vec![0u8; 82],
         }
         .to_frame(),
@@ -2194,14 +2229,14 @@ fn review2_virtual_nv_tombstone_and_osal_nv_item_init_preserves_default() {
     );
     let rd = SysNvReadRsp::decode(&out.responses[0].payload).unwrap();
     assert_eq!(rd.status, ZnpStatus::Success.as_u8());
-    assert_eq!(&rd.value[0..7], &[16, 0, 0xFE, 0xFF, 0x00, 0x00, 0x00]);
+    assert_eq!(&rd.value[0..7], &[64, 0, 0xFE, 0xFF, 0xFF, 0xFF, 0x00]);
 
     // Deleting a virtual OSAL NV item tombstones it: first delete -> Success, second -> NvOperFailed.
     let out = wire_dispatch(
         &mut server,
         SysOsalNvDeleteReq {
             id: aps_id,
-            item_len: 82,
+            item_len: 322,
         }
         .to_frame(),
     );
@@ -2211,7 +2246,7 @@ fn review2_virtual_nv_tombstone_and_osal_nv_item_init_preserves_default() {
         &mut server,
         SysOsalNvDeleteReq {
             id: aps_id,
-            item_len: 82,
+            item_len: 322,
         }
         .to_frame(),
     );
@@ -2728,4 +2763,1151 @@ fn gp_subsystem_sreq_and_gp_data_ind_wire_encoding() {
         oversized.encode_payload_into(&mut buf),
         Err(FrameError::PayloadTooLong(27 + MAX_PAYLOAD_LEN))
     );
+}
+
+#[test]
+fn nv_nib_backup_restore_and_key_seq_num_preservation() {
+    let mut nv = InMemoryNvStore::new();
+    let mut nib = [0u8; 110];
+    nib[22] = 20; // nwkLogicalChannel
+    nib[33..35].copy_from_slice(&0xBEEFu16.to_le_bytes()); // nwkPanId
+    nib[36..40].copy_from_slice(&(1u32 << 20).to_le_bytes()); // channelList
+    let ext_pan = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+    nib[53..61].copy_from_slice(&ext_pan);
+    nv.set_osal(NV_NIB, &nib);
+
+    let mut active_info = [0u8; 17];
+    active_info[0] = 0x07; // non-zero keySeqNum
+    active_info[1..17].copy_from_slice(&[0xAA; 16]);
+    nv.set_osal(NV_NWK_ACTIVE_KEY_INFO, &active_info);
+
+    let mut altern_info = [0u8; 17];
+    altern_info[0] = 0x06;
+    altern_info[1..17].copy_from_slice(&[0xBB; 16]);
+    nv.set_osal(NV_NWK_ALTERN_KEY_INFO, &altern_info);
+
+    let coord_ieee = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
+    let mut server = ZnpServer::new(nv, coord_ieee);
+    assert_eq!(server.channel(), 20);
+    assert_eq!(server.pan_id(), 0xBEEF);
+    assert_eq!(server.extended_pan_id(), ext_pan);
+
+    let _ = server.set_network_formed(0xBEEF, ext_pan, 20);
+    let stored_active = server.nv().get_osal(NV_NWK_ACTIVE_KEY_INFO).unwrap();
+    assert_eq!(stored_active[0], 0x07, "keySeqNum must be preserved");
+    assert_eq!(&stored_active[1..17], &[0xAA; 16]);
+
+    let stored_nwk_key = server.nv().get_osal(NV_NWKKEY).unwrap();
+    assert_eq!(stored_nwk_key[0], 0x07, "NV_NWKKEY keySeqNum must match");
+
+    let stored_altern = server.nv().get_osal(NV_NWK_ALTERN_KEY_INFO).unwrap();
+    assert_eq!(
+        stored_altern.as_slice(),
+        &altern_info[..],
+        "existing NV_NWK_ALTERN_KEY_INFO must not be overwritten"
+    );
+}
+
+#[test]
+fn util_get_device_info_and_simple_desc_clamp_to_max_payload() {
+    let mut server = new_server();
+    // Register 130 associated devices (> 118 max that fit in 250 B MT payload).
+    for i in 1u16..=130 {
+        let mut ieee = [0u8; 8];
+        ieee[0..2].copy_from_slice(&i.to_le_bytes());
+        ieee[7] = 0x01;
+        server.register_device_addr(ieee, 0x1000 + i);
+    }
+
+    let out = wire_dispatch(
+        &mut server,
+        MtFrame::sreq(MtSubsys::Util, util_cmd::GET_DEVICE_INFO, vec![]),
+    );
+    assert_eq!(out.responses.len(), 1);
+    let rsp = &out.responses[0];
+    assert_eq!(rsp.payload.len(), MAX_PAYLOAD_LEN);
+    assert_eq!(rsp.payload[13], 118, "assoc count must clamp to 118");
+    let wire = rsp.try_encode().expect("clamped frame must fit MT wire");
+    let mut dec = MtFrameDecoder::new();
+    assert_eq!(dec.feed(&wire), vec![rsp.clone()]);
+
+    // Register endpoint with 100 in_clusters + 20 out_clusters (249 B fits AF_REGISTER,
+    // but 254 B exceeds 250 B MT payload for SIMPLE_DESC_RSP -> clamps to 100 + 18 = 118).
+    let reg = AfRegisterReq {
+        endpoint: 1,
+        app_prof_id: 0x0104,
+        app_device_id: 0x0005,
+        app_dev_ver: 0,
+        latency_req: 0,
+        in_clusters: (0..100).collect(),
+        out_clusters: (100..120).collect(),
+    };
+    let _ = wire_dispatch(&mut server, reg.to_frame());
+
+    let mut sd_req = Vec::new();
+    sd_req.extend_from_slice(&0x0000u16.to_le_bytes()); // dst_addr
+    sd_req.extend_from_slice(&0x0000u16.to_le_bytes()); // nwk_addr_of_interest
+    sd_req.push(1); // endpoint
+    let out = wire_dispatch(
+        &mut server,
+        MtFrame::sreq(MtSubsys::Zdo, zdo_cmd::SIMPLE_DESC_REQ, sd_req),
+    );
+    let sd_rsp = out
+        .responses
+        .iter()
+        .find(|f| f.subsys == MtSubsys::Zdo && f.cmd1 == zdo_cmd::SIMPLE_DESC_RSP)
+        .expect("missing SIMPLE_DESC_RSP");
+    assert!(sd_rsp.payload.len() <= MAX_PAYLOAD_LEN);
+    assert_eq!(sd_rsp.payload[5], (8 + 118 * 2) as u8);
+    assert_eq!(sd_rsp.payload[12], 100);
+    assert_eq!(sd_rsp.payload[13 + 100 * 2], 18);
+    let wire = sd_rsp
+        .try_encode()
+        .expect("clamped simple desc must encode");
+    assert_eq!(dec.feed(&wire), vec![sd_rsp.clone()]);
+}
+
+#[test]
+fn round2_clear_config_reseeds_nwkkey_and_resets_ram_defaults_and_clear_state_wipes_ex_tables() {
+    let mut server = new_server();
+    let orig_ieee = server.ieee_addr();
+
+    // Configure non-default PAN ID, extended PAN ID, channel, and populate state tables.
+    let custom_ext_pan = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x11, 0x22];
+    let _ = wire_dispatch(
+        &mut server,
+        SysOsalNvWriteReq {
+            id: NV_PANID,
+            offset: 0,
+            value: 0x4242u16.to_le_bytes().to_vec(),
+        }
+        .to_frame(),
+    );
+    let _ = wire_dispatch(
+        &mut server,
+        SysOsalNvWriteReq {
+            id: NV_EXTENDED_PAN_ID,
+            offset: 0,
+            value: custom_ext_pan.to_vec(),
+        }
+        .to_frame(),
+    );
+    let _ = wire_dispatch(
+        &mut server,
+        SysOsalNvWriteReq {
+            id: NV_CHANLIST,
+            offset: 0,
+            value: (1u32 << 20).to_le_bytes().to_vec(),
+        }
+        .to_frame(),
+    );
+    assert_eq!(server.pan_id(), 0x4242);
+    assert_eq!(server.extended_pan_id(), custom_ext_pan);
+    assert_eq!(server.channel(), 20);
+
+    // Populate NV_APS_LINK_KEY_TABLE, NV_TCLK_SEED, EX_ADDRMGR, EX_TCLK_TABLE, EX_APS_KEY_DATA_TABLE.
+    server.nv_mut().set_osal(
+        zigbee_znp::nv::NV_APS_LINK_KEY_TABLE,
+        &[1, 0, 0, 0, 0, 0, 0],
+    );
+    server
+        .nv_mut()
+        .set_osal(zigbee_znp::nv::NV_TCLK_SEED, &[0x77; 16]);
+    for (item_id, sub_id, val) in [
+        (EX_ADDRMGR, 3u16, vec![0x01u8; 11]),
+        (EX_TCLK_TABLE, 5u16, vec![0x02u8; 19]),
+        (EX_APS_KEY_DATA_TABLE, 7u16, vec![0x03u8; 24]),
+    ] {
+        let _ = wire_dispatch(
+            &mut server,
+            SysNvWriteReq {
+                sys_id: NV_SYS_ID_ZSTACK,
+                item_id,
+                sub_id,
+                offset: 0,
+                value: val,
+            }
+            .to_frame(),
+        );
+    }
+
+    // Trigger SYS_RESET_REQ with NV_STARTUP_OPTION = 0x03 (clear_config | clear_state).
+    let _ = wire_dispatch(
+        &mut server,
+        SysOsalNvWriteReq {
+            id: NV_STARTUP_OPTION,
+            offset: 0,
+            value: vec![0x03],
+        }
+        .to_frame(),
+    );
+    let _ = wire_dispatch(&mut server, SysResetReq { reset_type: 0x01 }.to_frame());
+
+    // Item 1: NV_NWKKEY must be re-seeded to 21 zero bytes and RAM fields reset to defaults.
+    assert_eq!(server.nv().get_osal(NV_NWKKEY), Some(vec![0u8; 21]));
+    assert_eq!(server.pan_id(), zigbee_znp::server::DEFAULT_PAN_ID);
+    assert_eq!(server.extended_pan_id(), orig_ieee);
+    assert_eq!(server.channel(), zigbee_znp::server::DEFAULT_CHANNEL);
+    let startup_out = wire_dispatch(
+        &mut server,
+        ZdoStartupFromAppReq { start_delay: 0 }.to_frame(),
+    );
+    match &startup_out.actions[0] {
+        ZnpAction::FormNetwork {
+            channel_mask,
+            pan_id,
+            extended_pan_id,
+            ..
+        } => {
+            assert_eq!(*channel_mask, zigbee_znp::server::DEFAULT_CHANNEL_MASK);
+            assert_eq!(*pan_id, zigbee_znp::server::DEFAULT_PAN_ID);
+            assert_eq!(*extended_pan_id, orig_ieee);
+        }
+        other => panic!("unexpected action after clear_config reset: {other:?}"),
+    }
+
+    // Item 2: clear_state must wipe NV_APS_LINK_KEY_TABLE, NV_TCLK_SEED, and EX_* tables from raw NV.
+    assert_eq!(
+        server.nv().get_osal(zigbee_znp::nv::NV_APS_LINK_KEY_TABLE),
+        None
+    );
+    assert_eq!(server.nv().get_osal(zigbee_znp::nv::NV_TCLK_SEED), None);
+    assert_eq!(server.nv().get(NV_SYS_ID_ZSTACK, EX_ADDRMGR, 3), None);
+    assert_eq!(server.nv().get(NV_SYS_ID_ZSTACK, EX_TCLK_TABLE, 5), None);
+    assert_eq!(
+        server.nv().get(NV_SYS_ID_ZSTACK, EX_APS_KEY_DATA_TABLE, 7),
+        None
+    );
+}
+
+#[test]
+fn round3_sys_nv_ex_legacy_znp_aliases_to_osal() {
+    let mut server = new_server();
+
+    // NV_CREATE via (NV_SYS_ID_ZSTACK, EX_LEGACY_ZNP, 0x0405) creates OSAL 0x0405.
+    let out = wire_dispatch(
+        &mut server,
+        SysNvCreateReq {
+            sys_id: NV_SYS_ID_ZSTACK,
+            item_id: EX_LEGACY_ZNP,
+            sub_id: 0x0405,
+            length: 4,
+        }
+        .to_frame(),
+    );
+    assert_eq!(out.responses[0].payload, vec![ZnpStatus::Success.as_u8()]);
+    assert_eq!(server.nv().get_osal(0x0405), Some(vec![0, 0, 0, 0]));
+    assert_eq!(
+        server.nv().get(NV_SYS_ID_ZSTACK, EX_LEGACY_ZNP, 0x0405),
+        None
+    );
+
+    // NV_LENGTH via alias sees the OSAL item.
+    let out = wire_dispatch(
+        &mut server,
+        SysNvKeyReq {
+            sys_id: NV_SYS_ID_ZSTACK,
+            item_id: EX_LEGACY_ZNP,
+            sub_id: 0x0405,
+        }
+        .to_frame(sys_cmd::NV_LENGTH),
+    );
+    assert_eq!(out.responses[0].payload, 4u32.to_le_bytes());
+
+    // NV_WRITE via alias writes into OSAL item.
+    let out = wire_dispatch(
+        &mut server,
+        SysNvWriteReq {
+            sys_id: NV_SYS_ID_ZSTACK,
+            item_id: EX_LEGACY_ZNP,
+            sub_id: 0x0405,
+            offset: 1,
+            value: vec![0xAA, 0xBB],
+        }
+        .to_frame(),
+    );
+    assert_eq!(out.responses[0].payload, vec![ZnpStatus::Success.as_u8()]);
+    assert_eq!(server.nv().get_osal(0x0405), Some(vec![0, 0xAA, 0xBB, 0]));
+
+    // NV_READ via alias reads back the OSAL item.
+    let out = wire_dispatch(
+        &mut server,
+        SysNvReadReq {
+            sys_id: NV_SYS_ID_ZSTACK,
+            item_id: EX_LEGACY_ZNP,
+            sub_id: 0x0405,
+            offset: 0,
+            len: 4,
+        }
+        .to_frame(),
+    );
+    let rsp = SysNvReadRsp::decode(&out.responses[0].payload).unwrap();
+    assert_eq!(rsp.status, ZnpStatus::Success.as_u8());
+    assert_eq!(rsp.value, vec![0, 0xAA, 0xBB, 0]);
+
+    // NV_UPDATE via alias for NV_PANID syncs RAM pan_id as well as OSAL storage.
+    let out = wire_dispatch(
+        &mut server,
+        SysNvUpdateReq {
+            sys_id: NV_SYS_ID_ZSTACK,
+            item_id: EX_LEGACY_ZNP,
+            sub_id: NV_PANID,
+            value: 0x3344u16.to_le_bytes().to_vec(),
+        }
+        .to_frame(),
+    );
+    assert_eq!(out.responses[0].payload, vec![ZnpStatus::Success.as_u8()]);
+    assert_eq!(server.pan_id(), 0x3344);
+    assert_eq!(
+        server.nv().get_osal(NV_PANID).as_deref(),
+        Some(&0x3344u16.to_le_bytes()[..])
+    );
+
+    // NV_DELETE via alias deletes the OSAL item.
+    let out = wire_dispatch(
+        &mut server,
+        SysNvKeyReq {
+            sys_id: NV_SYS_ID_ZSTACK,
+            item_id: EX_LEGACY_ZNP,
+            sub_id: 0x0405,
+        }
+        .to_frame(sys_cmd::NV_DELETE),
+    );
+    assert_eq!(out.responses[0].payload, vec![ZnpStatus::Success.as_u8()]);
+    assert_eq!(server.nv().get_osal(0x0405), None);
+}
+
+#[test]
+fn round3_clear_state_only_clears_network_state_but_keeps_config() {
+    let mut server = new_server();
+    let precfg_key = [0xAB; 16];
+    let ext_pan = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+    server.nv_mut().set_osal(NV_PRECFGKEY, &precfg_key);
+    let _ = wire_dispatch(
+        &mut server,
+        SysOsalNvWriteReq {
+            id: NV_PANID,
+            offset: 0,
+            value: 0x5566u16.to_le_bytes().to_vec(),
+        }
+        .to_frame(),
+    );
+    let _ = wire_dispatch(
+        &mut server,
+        SysOsalNvWriteReq {
+            id: NV_EXTENDED_PAN_ID,
+            offset: 0,
+            value: ext_pan.to_vec(),
+        }
+        .to_frame(),
+    );
+    let _ = wire_dispatch(
+        &mut server,
+        SysOsalNvWriteReq {
+            id: NV_CHANLIST,
+            offset: 0,
+            value: (1u32 << 25).to_le_bytes().to_vec(),
+        }
+        .to_frame(),
+    );
+    let _ = server.set_network_formed(0x5566, ext_pan, 25);
+    server
+        .nv_mut()
+        .set(NV_SYS_ID_ZSTACK, EX_NWK_SEC_MATERIAL_TABLE, 1, &[0xEE; 12]);
+
+    // Trigger SYS_RESET_REQ with NV_STARTUP_OPTION = 0x02 (CLEAR_STATE only).
+    let _ = wire_dispatch(
+        &mut server,
+        SysOsalNvWriteReq {
+            id: NV_STARTUP_OPTION,
+            offset: 0,
+            value: vec![0x02],
+        }
+        .to_frame(),
+    );
+    let _ = wire_dispatch(&mut server, SysResetReq { reset_type: 0x01 }.to_frame());
+
+    // Network state items must be cleared & NV_NWKKEY re-seeded to 21 zero bytes.
+    assert_eq!(server.nv().get_osal(NV_NIB), None);
+    assert_eq!(server.nv().get_osal(NV_NWK_ACTIVE_KEY_INFO), None);
+    assert_eq!(server.nv().get_osal(NV_NWK_ALTERN_KEY_INFO), None);
+    assert_eq!(server.nv().get_osal(NV_NWKKEY), Some(vec![0u8; 21]));
+    assert_eq!(
+        server
+            .nv()
+            .get(NV_SYS_ID_ZSTACK, EX_NWK_SEC_MATERIAL_TABLE, 0),
+        None
+    );
+    assert_eq!(
+        server
+            .nv()
+            .get(NV_SYS_ID_ZSTACK, EX_NWK_SEC_MATERIAL_TABLE, 1),
+        None
+    );
+
+    // Config items & RAM config must be preserved.
+    assert_eq!(
+        server.nv().get_osal(NV_PRECFGKEY).as_deref(),
+        Some(&precfg_key[..])
+    );
+    assert_eq!(
+        server.nv().get_osal(NV_PANID).as_deref(),
+        Some(&0x5566u16.to_le_bytes()[..])
+    );
+    assert_eq!(
+        server.nv().get_osal(NV_EXTENDED_PAN_ID).as_deref(),
+        Some(&ext_pan[..])
+    );
+    assert_eq!(
+        server.nv().get_osal(NV_CHANLIST).as_deref(),
+        Some(&(1u32 << 25).to_le_bytes()[..])
+    );
+    assert_eq!(server.pan_id(), 0x5566);
+    assert_eq!(server.extended_pan_id(), ext_pan);
+    assert_eq!(server.channel(), 25);
+}
+
+#[test]
+fn round3_set_network_formed_preserves_restored_nib_fields() {
+    let mut server = new_server();
+    let mut restored_nib = [0u8; 110];
+    restored_nib[105..107].copy_from_slice(&0x1234u16.to_le_bytes()); // nwkManagerAddr
+    restored_nib[109] = 0x07; // nwkUpdateId
+    server.nv_mut().set_osal(NV_NIB, &restored_nib);
+
+    let ext_pan = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x01, 0x02];
+    let _ = server.set_network_formed(0x2345, ext_pan, 20);
+
+    let nib = server.nv().get_osal(NV_NIB).unwrap();
+    assert_eq!(nib.len(), 110);
+    // Restored fields preserved:
+    assert_eq!(&nib[105..107], &0x1234u16.to_le_bytes());
+    assert_eq!(nib[109], 0x07);
+    // Live fields updated:
+    assert_eq!(nib[22], 20);
+    assert_eq!(&nib[33..35], &0x2345u16.to_le_bytes());
+    assert_eq!(&nib[53..61], &ext_pan);
+    assert_eq!(nib[61], 1);
+}
+
+#[test]
+fn round3_write_nv_slice_skips_write_when_matching_virtual_default() {
+    let mut server = new_server();
+    assert_eq!(server.nv().get(NV_SYS_ID_ZSTACK, EX_ADDRMGR, 0), None);
+
+    // Writing the virtual default (11 zero bytes) must succeed without persisting to NV.
+    let out = wire_dispatch(
+        &mut server,
+        SysNvWriteReq {
+            sys_id: NV_SYS_ID_ZSTACK,
+            item_id: EX_ADDRMGR,
+            sub_id: 0,
+            offset: 0,
+            value: vec![0u8; 11],
+        }
+        .to_frame(),
+    );
+    assert_eq!(out.responses[0].payload, vec![ZnpStatus::Success.as_u8()]);
+    assert_eq!(
+        server.nv().get(NV_SYS_ID_ZSTACK, EX_ADDRMGR, 0),
+        None,
+        "matching virtual default write must skip backing NV write"
+    );
+
+    // Writing a non-default byte must persist.
+    let out = wire_dispatch(
+        &mut server,
+        SysNvWriteReq {
+            sys_id: NV_SYS_ID_ZSTACK,
+            item_id: EX_ADDRMGR,
+            sub_id: 0,
+            offset: 0,
+            value: vec![0x01],
+        }
+        .to_frame(),
+    );
+    assert_eq!(out.responses[0].payload, vec![ZnpStatus::Success.as_u8()]);
+    assert!(server.nv().get(NV_SYS_ID_ZSTACK, EX_ADDRMGR, 0).is_some());
+}
+
+#[test]
+fn round3_permit_join_clamps_0xff_to_254_and_node_desc_server_mask_0x2c41() {
+    let mut server = new_server();
+
+    // PermitJoin 0xFF must be clamped to 254 (Zigbee 3.0 maximum).
+    let out = wire_dispatch(
+        &mut server,
+        ZdoMgmtPermitJoinReq {
+            addr_mode: 0x0F,
+            dst_addr: 0xFFFC,
+            duration: 0xFF,
+            tc_significance: 0x01,
+        }
+        .to_frame(),
+    );
+    assert_eq!(out.responses[0].payload, vec![ZnpStatus::Success.as_u8()]);
+    assert_eq!(
+        out.actions,
+        vec![ZnpAction::PermitJoin {
+            addr_mode: 0x0F,
+            dst_addr: 0xFFFC,
+            duration: 254,
+            tc_significance: 0x01,
+        }]
+    );
+
+    // Local ZDO_NODE_DESC_REQ for coordinator 0x0000 must report server_mask 0x2C41.
+    let out = wire_dispatch(
+        &mut server,
+        MtFrame::sreq(
+            MtSubsys::Zdo,
+            zdo_cmd::NODE_DESC_REQ,
+            vec![0x00, 0x00, 0x00, 0x00],
+        ),
+    );
+    let node_desc_rsp = out
+        .responses
+        .iter()
+        .find(|f| f.subsys == MtSubsys::Zdo && f.cmd1 == zdo_cmd::NODE_DESC_RSP)
+        .expect("local ZDO_NODE_DESC_RSP");
+    assert_eq!(&node_desc_rsp.payload[13..15], &0x2C41u16.to_le_bytes());
+}
+
+#[test]
+fn round3_add_installcode_validates_format_01_and_02() {
+    let mut server = new_server();
+    let ieee = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
+
+    // Format 0x01 (install code + 2-byte CRC): valid lengths 8, 10, 14, 18.
+    for len in [8usize, 10, 14, 18] {
+        let mut payload = vec![0x01];
+        payload.extend_from_slice(&ieee);
+        payload.extend(std::iter::repeat_n(0x5A, len));
+        let out = wire_dispatch(
+            &mut server,
+            MtFrame::sreq(MtSubsys::AppCnf, app_cnf_cmd::BDB_ADD_INSTALLCODE, payload),
+        );
+        assert_eq!(out.responses[0].payload, vec![ZnpStatus::Success.as_u8()]);
+        assert_eq!(out.actions.len(), 1);
+    }
+
+    // Format 0x01 with invalid length 16 -> InvalidParam, no action.
+    let mut bad_fmt1 = vec![0x01];
+    bad_fmt1.extend_from_slice(&ieee);
+    bad_fmt1.extend_from_slice(&[0x5A; 16]);
+    let out = wire_dispatch(
+        &mut server,
+        MtFrame::sreq(MtSubsys::AppCnf, app_cnf_cmd::BDB_ADD_INSTALLCODE, bad_fmt1),
+    );
+    assert_eq!(
+        out.responses[0].payload,
+        vec![ZnpStatus::InvalidParam.as_u8()]
+    );
+    assert!(out.actions.is_empty());
+
+    // Format 0x02 (pre-derived 16-byte link key): valid length 16.
+    let mut good_fmt2 = vec![0x02];
+    good_fmt2.extend_from_slice(&ieee);
+    good_fmt2.extend_from_slice(&[0x77; 16]);
+    let out = wire_dispatch(
+        &mut server,
+        MtFrame::sreq(
+            MtSubsys::AppCnf,
+            app_cnf_cmd::BDB_ADD_INSTALLCODE,
+            good_fmt2,
+        ),
+    );
+    assert_eq!(out.responses[0].payload, vec![ZnpStatus::Success.as_u8()]);
+    assert_eq!(
+        out.actions,
+        vec![ZnpAction::AddInstallCode {
+            format: 0x02,
+            ieee_addr: ieee,
+            code: vec![0x77; 16],
+        }]
+    );
+
+    // Format 0x02 with invalid length 18 -> InvalidParam.
+    let mut bad_fmt2 = vec![0x02];
+    bad_fmt2.extend_from_slice(&ieee);
+    bad_fmt2.extend_from_slice(&[0x77; 18]);
+    let out = wire_dispatch(
+        &mut server,
+        MtFrame::sreq(MtSubsys::AppCnf, app_cnf_cmd::BDB_ADD_INSTALLCODE, bad_fmt2),
+    );
+    assert_eq!(
+        out.responses[0].payload,
+        vec![ZnpStatus::InvalidParam.as_u8()]
+    );
+    assert!(out.actions.is_empty());
+
+    // Unknown format 0x03 -> InvalidParam.
+    let mut bad_fmt3 = vec![0x03];
+    bad_fmt3.extend_from_slice(&ieee);
+    bad_fmt3.extend_from_slice(&[0x77; 16]);
+    let out = wire_dispatch(
+        &mut server,
+        MtFrame::sreq(MtSubsys::AppCnf, app_cnf_cmd::BDB_ADD_INSTALLCODE, bad_fmt3),
+    );
+    assert_eq!(
+        out.responses[0].payload,
+        vec![ZnpStatus::InvalidParam.as_u8()]
+    );
+    assert!(out.actions.is_empty());
+}
+
+#[test]
+fn round4_nv_write_failure_returns_nv_oper_failed_and_skips_sync() {
+    use core::cell::Cell;
+
+    struct FailingNvStore {
+        inner: InMemoryNvStore,
+        fail_writes: bool,
+        get_calls: Cell<usize>,
+    }
+
+    impl NvStore for FailingNvStore {
+        fn get(&self, sys_id: u8, item_id: u16, sub_id: u16) -> Option<Vec<u8>> {
+            self.get_calls.set(self.get_calls.get() + 1);
+            self.inner.get(sys_id, item_id, sub_id)
+        }
+        fn get_into(&self, sys_id: u8, item_id: u16, sub_id: u16, out: &mut [u8]) -> Option<usize> {
+            self.inner.get_into(sys_id, item_id, sub_id, out)
+        }
+        fn set(&mut self, sys_id: u8, item_id: u16, sub_id: u16, value: &[u8]) {
+            if !self.fail_writes {
+                self.inner.set(sys_id, item_id, sub_id, value);
+            }
+        }
+        fn try_set(&mut self, sys_id: u8, item_id: u16, sub_id: u16, value: &[u8]) -> bool {
+            if self.fail_writes {
+                false
+            } else {
+                self.inner.set(sys_id, item_id, sub_id, value);
+                true
+            }
+        }
+        fn delete(&mut self, sys_id: u8, item_id: u16, sub_id: u16) -> bool {
+            self.inner.delete(sys_id, item_id, sub_id)
+        }
+        fn len(&self, sys_id: u8, item_id: u16, sub_id: u16) -> Option<usize> {
+            self.inner.len(sys_id, item_id, sub_id)
+        }
+    }
+
+    let mut nv = FailingNvStore {
+        inner: InMemoryNvStore::new(),
+        fail_writes: false,
+        get_calls: Cell::new(0),
+    };
+    // Seed a 322-byte item to also test single-read fast path in read_nv_slice_into.
+    let big_item: Vec<u8> = (0u16..322).map(|i| (i & 0xFF) as u8).collect();
+    nv.inner.set(NV_SYS_ID_ZSTACK, 0x0020, 0x0001, &big_item);
+
+    let mut server = ZnpServer::new(nv, [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]);
+    let orig_pan_id = server.pan_id();
+
+    // Fast path for > 256 B item when offset + take <= 257 must NOT call nv.get().
+    server.nv().get_calls.set(0);
+    let out = server.handle_frame(
+        &SysNvReadReq {
+            sys_id: NV_SYS_ID_ZSTACK,
+            item_id: 0x0020,
+            sub_id: 0x0001,
+            offset: 10,
+            len: 200,
+        }
+        .to_frame(),
+    );
+    let rd = SysNvReadRsp::decode(&out.responses[0].payload).unwrap();
+    assert_eq!(rd.status, ZnpStatus::Success.as_u8());
+    assert_eq!(rd.value, &big_item[10..210]);
+    assert_eq!(
+        server.nv().get_calls.get(),
+        0,
+        "offset+take <= 257 must serve from get_into without calling nv.get()"
+    );
+
+    // Enable write failures and verify all NV write commands return NvOperFailed and skip sync.
+    server.nv_mut().fail_writes = true;
+
+    // 1. OSAL_NV_ITEM_INIT
+    let out = server.handle_frame(
+        &SysOsalNvItemInitReq {
+            id: 0x0201,
+            item_len: 4,
+            init_data: vec![1, 2, 3, 4],
+        }
+        .to_frame(),
+    );
+    assert_eq!(
+        out.responses[0].payload,
+        vec![ZnpStatus::NvOperFailed.as_u8()]
+    );
+
+    // 2. OSAL_NV_WRITE to NV_PANID must return NvOperFailed and NOT update server.pan_id()
+    let out = server.handle_frame(
+        &SysOsalNvWriteReq {
+            id: NV_PANID,
+            offset: 0,
+            value: 0x4321u16.to_le_bytes().to_vec(),
+        }
+        .to_frame(),
+    );
+    assert_eq!(
+        out.responses[0].payload,
+        vec![ZnpStatus::NvOperFailed.as_u8()]
+    );
+    assert_eq!(server.pan_id(), orig_pan_id);
+
+    // 3. NV_CREATE
+    let out = server.handle_frame(
+        &SysNvCreateReq {
+            sys_id: NV_SYS_ID_ZSTACK,
+            item_id: 0x0030,
+            sub_id: 0,
+            length: 8,
+        }
+        .to_frame(),
+    );
+    assert_eq!(
+        out.responses[0].payload,
+        vec![ZnpStatus::NvOperFailed.as_u8()]
+    );
+
+    // 4. NV_UPDATE on OSAL NV_PANID must return NvOperFailed and NOT update server.pan_id()
+    let out = server.handle_frame(
+        &SysNvUpdateReq {
+            sys_id: NV_SYS_ID_OSAL,
+            item_id: NV_PANID,
+            sub_id: 0,
+            value: 0x4321u16.to_le_bytes().to_vec(),
+        }
+        .to_frame(),
+    );
+    assert_eq!(
+        out.responses[0].payload,
+        vec![ZnpStatus::NvOperFailed.as_u8()]
+    );
+    assert_eq!(server.pan_id(), orig_pan_id);
+}
+
+#[test]
+fn round4_zdo_short_payload_validation_srsp_before_action_and_install_code_action() {
+    let mut server = new_server();
+
+    // Short payloads for ACTIVE_EP_REQ (< 4), NODE_DESC_REQ (< 4), SIMPLE_DESC_REQ (< 5) -> InvalidParam
+    for (cmd1, short_payload) in [
+        (zdo_cmd::ACTIVE_EP_REQ, vec![0x00, 0x00, 0x00]),
+        (zdo_cmd::NODE_DESC_REQ, vec![0x00, 0x00, 0x00]),
+        (zdo_cmd::SIMPLE_DESC_REQ, vec![0x00, 0x00, 0x00, 0x00]),
+    ] {
+        let out = wire_dispatch(
+            &mut server,
+            MtFrame::sreq(MtSubsys::Zdo, cmd1, short_payload),
+        );
+        assert_eq!(out.responses.len(), 1);
+        assert_eq!(
+            out.responses[0].payload,
+            vec![ZnpStatus::InvalidParam.as_u8()]
+        );
+        assert!(out.actions.is_empty());
+    }
+
+    // APP_CNF_BDB_SET_JOIN_USES_INSTALL_CODE_KEY emits SRSP before SetJoinUsesInstallCodeKey action
+    let order = core::cell::RefCell::new(Vec::<&'static str>::new());
+    let req = AppCnfBdbSetJoinUsesInstallCodeKeyReq {
+        join_uses_install_code_key: true,
+    }
+    .to_frame();
+    server.handle_frame_ref_with(
+        zigbee_znp::MtFrameRef::new(req.cmd_type, req.subsys, req.cmd1, &req.payload),
+        |_rsp| order.borrow_mut().push("srsp"),
+        |act| {
+            assert!(matches!(
+                act,
+                zigbee_znp::ZnpActionRef::SetJoinUsesInstallCodeKey(true)
+            ));
+            order.borrow_mut().push("action");
+        },
+    );
+    assert_eq!(*order.borrow(), vec!["srsp", "action"]);
+    assert!(server.join_uses_install_code_key());
+}
+
+#[test]
+fn round5_sys_ping_advertises_gp_and_app_cnf_and_assoc_get_is_ieee_first() {
+    // 1. SYS_PING advertises MT_CAP_GP (0x0200) and MT_CAP_APP_CNF (0x0400) => 0x0679
+    assert_eq!(mt_cap::GP, 0x0200);
+    assert_eq!(mt_cap::APP_CNF, 0x0400);
+    assert_eq!(mt_cap::DEFAULT, 0x0679);
+
+    let mut server = new_server();
+    let out = wire_dispatch(
+        &mut server,
+        MtFrame::sreq(MtSubsys::Sys, sys_cmd::PING, vec![]),
+    );
+    assert_eq!(out.responses.len(), 1);
+    let ping = SysPingRsp::decode(&out.responses[0].payload).unwrap();
+    assert_eq!(ping.capabilities, 0x0679);
+    assert_ne!(ping.capabilities & mt_cap::GP, 0);
+    assert_ne!(ping.capabilities & mt_cap::APP_CNF, 0);
+
+    // 2. UTIL_ASSOC_GET_WITH_ADDRESS resolves by IEEE first even when nwkAddr == 0x0000
+    let dev_ieee: [u8; 8] = [0xAA, 0xBB, 0xCC, 0xDD, 0x11, 0x22, 0x33, 0x44];
+    server.register_device_addr(dev_ieee, 0x2345);
+
+    let mut payload_ieee_with_zero_nwk = Vec::with_capacity(10);
+    payload_ieee_with_zero_nwk.extend_from_slice(&dev_ieee);
+    payload_ieee_with_zero_nwk.extend_from_slice(&0x0000u16.to_le_bytes());
+    let out = wire_dispatch(
+        &mut server,
+        MtFrame::sreq(
+            MtSubsys::Util,
+            util_cmd::ASSOC_GET_WITH_ADDRESS,
+            payload_ieee_with_zero_nwk,
+        ),
+    );
+    let rsp = UtilAssocFindDeviceRsp::decode(&out.responses[0].payload).unwrap();
+    assert_eq!(rsp.short_addr, 0x2345);
+
+    // Fallback to req_nwk works when ext == [0; 8] and req_nwk is a valid unicast short address
+    let mut payload_nwk_only = Vec::with_capacity(10);
+    payload_nwk_only.extend_from_slice(&[0u8; 8]);
+    payload_nwk_only.extend_from_slice(&0x2345u16.to_le_bytes());
+    let out = wire_dispatch(
+        &mut server,
+        MtFrame::sreq(
+            MtSubsys::Util,
+            util_cmd::ASSOC_GET_WITH_ADDRESS,
+            payload_nwk_only,
+        ),
+    );
+    let rsp = UtilAssocFindDeviceRsp::decode(&out.responses[0].payload).unwrap();
+    assert_eq!(rsp.short_addr, 0x2345);
+
+    // Zero IEEE + 0x0000/0xFFFE/0xFFFF returns not_found
+    for invalid_nwk in [0x0000u16, 0xFFFE, 0xFFFF] {
+        let mut payload = Vec::with_capacity(10);
+        payload.extend_from_slice(&[0u8; 8]);
+        payload.extend_from_slice(&invalid_nwk.to_le_bytes());
+        let out = wire_dispatch(
+            &mut server,
+            MtFrame::sreq(MtSubsys::Util, util_cmd::ASSOC_GET_WITH_ADDRESS, payload),
+        );
+        let rsp = UtilAssocFindDeviceRsp::decode(&out.responses[0].payload).unwrap();
+        assert_eq!(rsp.short_addr, 0xFFFF);
+    }
+
+    // 3. SAPI_WRITE_CONFIGURATION checks set_osal_if_changed and skips sync on NV failure
+    struct FailingNvStore;
+    impl NvStore for FailingNvStore {
+        fn get(&self, _: u8, _: u16, _: u16) -> Option<Vec<u8>> {
+            None
+        }
+        fn set(&mut self, _: u8, _: u16, _: u16, _: &[u8]) {}
+        fn try_set(&mut self, _: u8, _: u16, _: u16, _: &[u8]) -> bool {
+            false
+        }
+        fn delete(&mut self, _: u8, _: u16, _: u16) -> bool {
+            false
+        }
+        fn len(&self, _: u8, _: u16, _: u16) -> Option<usize> {
+            None
+        }
+    }
+    let mut failing_server = ZnpServer::new(FailingNvStore, [0x01; 8]);
+    let orig_pan = failing_server.pan_id();
+    let mut sapi_payload = vec![NV_PANID as u8, 2];
+    sapi_payload.extend_from_slice(&0x4242u16.to_le_bytes());
+    let out = failing_server.handle_frame(&MtFrame::sreq(
+        MtSubsys::Sapi,
+        sapi_cmd::WRITE_CONFIGURATION,
+        sapi_payload,
+    ));
+    assert_eq!(
+        out.responses[0].payload,
+        vec![ZnpStatus::NvOperFailed.as_u8()]
+    );
+    assert_eq!(failing_server.pan_id(), orig_pan);
+}
+
+#[test]
+fn round6_nv_read_at_offset_ge_257_skips_get_into_probe() {
+    use std::cell::Cell;
+
+    struct CountingNv {
+        inner: InMemoryNvStore,
+        get_into_calls: Cell<usize>,
+        get_calls: Cell<usize>,
+    }
+    impl NvStore for CountingNv {
+        fn get(&self, sys_id: u8, item_id: u16, sub_id: u16) -> Option<Vec<u8>> {
+            self.get_calls.set(self.get_calls.get() + 1);
+            self.inner.get(sys_id, item_id, sub_id)
+        }
+        fn get_into(&self, sys_id: u8, item_id: u16, sub_id: u16, out: &mut [u8]) -> Option<usize> {
+            self.get_into_calls.set(self.get_into_calls.get() + 1);
+            self.inner.get_into(sys_id, item_id, sub_id, out)
+        }
+        fn set(&mut self, sys_id: u8, item_id: u16, sub_id: u16, value: &[u8]) {
+            self.inner.set(sys_id, item_id, sub_id, value);
+        }
+        fn delete(&mut self, sys_id: u8, item_id: u16, sub_id: u16) -> bool {
+            self.inner.delete(sys_id, item_id, sub_id)
+        }
+        fn len(&self, sys_id: u8, item_id: u16, sub_id: u16) -> Option<usize> {
+            self.inner.len(sys_id, item_id, sub_id)
+        }
+    }
+
+    let mut nv = CountingNv {
+        inner: InMemoryNvStore::new(),
+        get_into_calls: Cell::new(0),
+        get_calls: Cell::new(0),
+    };
+    let blob: Vec<u8> = (0..400u16).map(|i| (i & 0xFF) as u8).collect();
+    nv.set(NV_SYS_ID_ZSTACK, 0x0055, 0, &blob);
+
+    let mut server = ZnpServer::new(nv, [0x42; 8]);
+    server.nv().get_into_calls.set(0);
+    server.nv().get_calls.set(0);
+
+    let out = server.handle_frame(
+        &SysNvReadReq {
+            sys_id: NV_SYS_ID_ZSTACK,
+            item_id: 0x0055,
+            sub_id: 0,
+            offset: 300,
+            len: 50,
+        }
+        .to_frame(),
+    );
+    assert_eq!(out.responses[0].payload[0], ZnpStatus::Success.as_u8());
+    assert_eq!(out.responses[0].payload[1], 50);
+    assert_eq!(&out.responses[0].payload[2..], &blob[300..350]);
+    assert_eq!(
+        server.nv().get_into_calls.get(),
+        0,
+        "offset >= 257 must skip get_into probe"
+    );
+    assert_eq!(server.nv().get_calls.get(), 1);
+}
+
+#[test]
+fn round8_assoc_devices_bounded_and_prunes_old_short_on_rejoin() {
+    let mut server = new_server();
+    let _ = server.set_network_formed(0x1A62, [0xAA; 8], 15);
+
+    // Register a device, then re-register the same IEEE with a new short address (rejoin).
+    let rejoin_ieee = [0xA1, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01];
+    server.register_device_addr(rejoin_ieee, 0x1001);
+    server.register_device_addr(rejoin_ieee, 0x2002);
+
+    let out = wire_dispatch(
+        &mut server,
+        MtFrame::sreq(MtSubsys::Util, util_cmd::GET_DEVICE_INFO, vec![]),
+    );
+    let rsp = &out.responses[0].payload;
+    assert_eq!(rsp[0], ZnpStatus::Success.as_u8());
+    let num_assoc = usize::from(rsp[13]);
+    assert_eq!(num_assoc, 1, "rejoin must prune old short address 0x1001");
+    let assoc_0 = u16::from_le_bytes([rsp[14], rsp[15]]);
+    assert_eq!(assoc_0, 0x2002);
+
+    // Register 130 additional distinct devices (total > MAX_ASSOC_DEVICES = 118).
+    for i in 0u16..130 {
+        let mut ieee = [0xB0; 8];
+        ieee[0..2].copy_from_slice(&i.to_le_bytes());
+        server.register_device_addr(ieee, 0x3000 + i);
+    }
+
+    let out = wire_dispatch(
+        &mut server,
+        MtFrame::sreq(MtSubsys::Util, util_cmd::GET_DEVICE_INFO, vec![]),
+    );
+    let rsp = &out.responses[0].payload;
+    assert_eq!(rsp[0], ZnpStatus::Success.as_u8());
+    let num_assoc = usize::from(rsp[13]);
+    assert_eq!(
+        num_assoc, 118,
+        "assoc_devices must be capped at MAX_ASSOC_DEVICES (118)"
+    );
+    let devs: Vec<u16> = rsp[14..14 + num_assoc * 2]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
+        .collect();
+    // Oldest entries (0x2002 and 0x3000..=0x300B) evicted; newest 118 (0x300C..=0x3081) retained.
+    assert!(!devs.contains(&0x2002));
+    assert!(!devs.contains(&0x300B));
+    assert_eq!(devs[0], 0x300C);
+    assert_eq!(*devs.last().unwrap(), 0x3000 + 129);
+}
+
+#[test]
+fn round9_sys_reset_clears_zstack_sentinels_and_config_nv_items() {
+    use zigbee_znp::nv::{
+        NV_APS_USE_EXT_PANID, NV_LOGICAL_TYPE, NV_PRECFGKEYS_ENABLE, NV_ZDO_DIRECT_CB,
+        NV_ZNP_HAS_CONFIGURED_ZSTACK1,
+    };
+
+    // 1. clear_state (bit 1) wipes ZSTACK3 and ZSTACK1 sentinels but keeps config items.
+    let mut server = new_server();
+    server
+        .nv_mut()
+        .set_osal(NV_ZNP_HAS_CONFIGURED_ZSTACK3, &[0x55]);
+    server
+        .nv_mut()
+        .set_osal(NV_ZNP_HAS_CONFIGURED_ZSTACK1, &[0x55]);
+    server.nv_mut().set_osal(NV_APS_USE_EXT_PANID, &[0x11; 8]);
+    server.nv_mut().set_osal(NV_PRECFGKEYS_ENABLE, &[0x01]);
+    server.nv_mut().set_osal(NV_SECURITY_LEVEL, &[0x05]);
+    server.nv_mut().set_osal(NV_LOGICAL_TYPE, &[0x00]);
+    server.nv_mut().set_osal(NV_ZDO_DIRECT_CB, &[0x01]);
+    server.nv_mut().set_osal(NV_STARTUP_OPTION, &[0x02]); // clear_state only
+
+    let _ = wire_dispatch(&mut server, SysResetReq { reset_type: 0x01 }.to_frame());
+
+    assert!(server
+        .nv()
+        .get_osal(NV_ZNP_HAS_CONFIGURED_ZSTACK3)
+        .is_none());
+    assert!(server
+        .nv()
+        .get_osal(NV_ZNP_HAS_CONFIGURED_ZSTACK1)
+        .is_none());
+    // Config items survive clear_state-only reset.
+    assert!(server.nv().get_osal(NV_APS_USE_EXT_PANID).is_some());
+    assert!(server.nv().get_osal(NV_PRECFGKEYS_ENABLE).is_some());
+    assert!(server.nv().get_osal(NV_SECURITY_LEVEL).is_some());
+    assert!(server.nv().get_osal(NV_LOGICAL_TYPE).is_some());
+    assert!(server.nv().get_osal(NV_ZDO_DIRECT_CB).is_some());
+
+    // 2. clear_config (bit 0) wipes ZSTACK3/ZSTACK1 sentinels AND all 5 config NV items.
+    server
+        .nv_mut()
+        .set_osal(NV_ZNP_HAS_CONFIGURED_ZSTACK3, &[0x55]);
+    server
+        .nv_mut()
+        .set_osal(NV_ZNP_HAS_CONFIGURED_ZSTACK1, &[0x55]);
+    server.nv_mut().set_osal(NV_STARTUP_OPTION, &[0x01]); // clear_config
+
+    let _ = wire_dispatch(&mut server, SysResetReq { reset_type: 0x01 }.to_frame());
+
+    assert!(server
+        .nv()
+        .get_osal(NV_ZNP_HAS_CONFIGURED_ZSTACK3)
+        .is_none());
+    assert!(server
+        .nv()
+        .get_osal(NV_ZNP_HAS_CONFIGURED_ZSTACK1)
+        .is_none());
+    assert!(server.nv().get_osal(NV_APS_USE_EXT_PANID).is_none());
+    assert!(server.nv().get_osal(NV_PRECFGKEYS_ENABLE).is_none());
+    assert!(server.nv().get_osal(NV_SECURITY_LEVEL).is_none());
+    assert!(server.nv().get_osal(NV_LOGICAL_TYPE).is_none());
+    assert!(server.nv().get_osal(NV_ZDO_DIRECT_CB).is_none());
+}
+
+#[test]
+fn round9_sys_reset_clear_state_avoids_768_blind_ex_table_deletes() {
+    use core::cell::Cell;
+
+    struct DeleteCountingNv {
+        inner: InMemoryNvStore,
+        ex_table_deletes: Cell<usize>,
+    }
+
+    impl NvStore for DeleteCountingNv {
+        fn get(&self, sys_id: u8, item_id: u16, sub_id: u16) -> Option<Vec<u8>> {
+            self.inner.get(sys_id, item_id, sub_id)
+        }
+        fn set(&mut self, sys_id: u8, item_id: u16, sub_id: u16, value: &[u8]) {
+            self.inner.set(sys_id, item_id, sub_id, value);
+        }
+        fn delete(&mut self, sys_id: u8, item_id: u16, sub_id: u16) -> bool {
+            if sys_id == NV_SYS_ID_ZSTACK
+                && matches!(item_id, EX_ADDRMGR | EX_TCLK_TABLE | EX_APS_KEY_DATA_TABLE)
+            {
+                self.ex_table_deletes.set(self.ex_table_deletes.get() + 1);
+            }
+            self.inner.delete(sys_id, item_id, sub_id)
+        }
+        fn len(&self, sys_id: u8, item_id: u16, sub_id: u16) -> Option<usize> {
+            self.inner.len(sys_id, item_id, sub_id)
+        }
+    }
+
+    // Fresh boot: 0 ex-table deletes on clear_state.
+    let nv = DeleteCountingNv {
+        inner: InMemoryNvStore::new(),
+        ex_table_deletes: Cell::new(0),
+    };
+    let mut server = ZnpServer::new(nv, [0x42; 8]);
+    server.nv_mut().set_osal(NV_STARTUP_OPTION, &[0x02]);
+    let _ = server.handle_frame(&SysResetReq { reset_type: 0x01 }.to_frame());
+    assert_eq!(
+        server.nv().ex_table_deletes.get(),
+        0,
+        "fresh boot clear_state must perform 0 blind EX_* table deletes"
+    );
+
+    // After writing EX_ADDRMGR sub_id 2 via SYS_NV_WRITE: only 3 deletes (0..=2).
+    let _ = server.handle_frame(
+        &SysNvWriteReq {
+            sys_id: NV_SYS_ID_ZSTACK,
+            item_id: EX_ADDRMGR,
+            sub_id: 2,
+            offset: 0,
+            value: vec![0x01; 11],
+        }
+        .to_frame(),
+    );
+    server.nv_mut().set_osal(NV_STARTUP_OPTION, &[0x02]);
+    let _ = server.handle_frame(&SysResetReq { reset_type: 0x01 }.to_frame());
+    assert_eq!(server.nv().ex_table_deletes.get(), 3);
+    assert!(server.nv().get(NV_SYS_ID_ZSTACK, EX_ADDRMGR, 2).is_none());
+
+    // Persisted network boot (NV_BDBNODEISONANETWORK = 1): initializes dirty max to 64
+    // so pre-existing entries from a prior boot are still wiped.
+    let mut persisted = InMemoryNvStore::new();
+    persisted.set_osal(NV_BDBNODEISONANETWORK, &[0x01]);
+    persisted.set(NV_SYS_ID_ZSTACK, EX_ADDRMGR, 5, &[0x02; 11]);
+    persisted.set(NV_SYS_ID_ZSTACK, EX_TCLK_TABLE, 10, &[0x03; 19]);
+    persisted.set(NV_SYS_ID_ZSTACK, EX_APS_KEY_DATA_TABLE, 15, &[0x04; 24]);
+    let nv2 = DeleteCountingNv {
+        inner: persisted,
+        ex_table_deletes: Cell::new(0),
+    };
+    let mut server2 = ZnpServer::new(nv2, [0x42; 8]);
+    server2.nv_mut().set_osal(NV_STARTUP_OPTION, &[0x02]);
+    let _ = server2.handle_frame(&SysResetReq { reset_type: 0x01 }.to_frame());
+    assert_eq!(server2.nv().ex_table_deletes.get(), 64 * 3);
+    assert!(server2.nv().get(NV_SYS_ID_ZSTACK, EX_ADDRMGR, 5).is_none());
+    assert!(server2
+        .nv()
+        .get(NV_SYS_ID_ZSTACK, EX_TCLK_TABLE, 10)
+        .is_none());
+    assert!(server2
+        .nv()
+        .get(NV_SYS_ID_ZSTACK, EX_APS_KEY_DATA_TABLE, 15)
+        .is_none());
+}
+
+#[test]
+fn round9_remove_assoc_short_addr_works_with_external_addr_mgr() {
+    let mut server = new_server();
+    server.set_use_external_addr_mgr(true);
+    let _ = server.set_network_formed(0x1A62, [0xAA; 8], 15);
+
+    let ieee = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+    server.register_device_addr(ieee, 0x1111);
+    server.register_device_addr([0x22; 8], 0x2222);
+    assert_eq!(server.assoc_devices(), &[0x1111, 0x2222]);
+
+    server.remove_assoc_short_addr(0x1111);
+    server.register_device_addr(ieee, 0x3333);
+    assert_eq!(server.assoc_devices(), &[0x2222, 0x3333]);
 }

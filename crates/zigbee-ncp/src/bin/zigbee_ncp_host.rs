@@ -18,11 +18,14 @@ use std::path::{Path, PathBuf};
 use std::process;
 #[cfg(unix)]
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ieee802154_core::spinel::{decode_spinel_frame, encode_hdlc, HdlcDecoder, Iid, SpinelError};
+use zeroize::Zeroize;
 use zigbee_host::HostError;
 use zigbee_ncp::ZigbeeNcp;
 use zigbee_znp::NvStore;
@@ -37,6 +40,7 @@ const DEFAULT_LISTEN_ADDR: &str = "0.0.0.0:6638";
 const DEFAULT_NV_FILE: &str = "/config/zigbee2mqtt/zigbee_ncp_nv.bin";
 const DEFAULT_BAUD: u32 = 460_800;
 const TICK_INTERVAL: Duration = Duration::from_millis(20);
+const NV_FLUSH_DEBOUNCE: Duration = Duration::from_millis(300);
 const HDLC_RX_BUF_CAP: usize = 2048;
 const SPINEL_RX_READ_BUF_LEN: usize = 2048;
 const ZNP_RX_READ_BUF_LEN: usize = 1024;
@@ -248,36 +252,88 @@ fn parse_args() -> Result<CliConfig, String> {
 
 /// File-backed [`NvStore`] with coalesced atomic write-and-rename persistence
 /// and trailing IEEE CRC32 integrity verification (`ZNPNV2\0\0`).
+const NV_FLUSH_RETRY_BACKOFF: Duration = Duration::from_secs(5);
+
 struct FileNvStore {
     path: PathBuf,
     entries: BTreeMap<(u8, u16, u16), Vec<u8>>,
     dirty: bool,
+    dirty_since: Option<Instant>,
+    retry_after: Option<Instant>,
 }
 
 impl FileNvStore {
     fn open(path: PathBuf) -> io::Result<Self> {
         let mut entries = BTreeMap::new();
         if path.exists() {
-            let bytes = fs::read(&path)?;
-            if let Some(parsed) = decode_nv_file(&bytes) {
+            let mut bytes = fs::read(&path)?;
+            let parsed_opt = decode_nv_file(&bytes);
+            bytes.zeroize();
+            if let Some(parsed) = parsed_opt {
                 entries = parsed;
             } else {
-                eprintln!(
-                    "zigbee-ncp-host: warning: ignoring malformed NV file {}",
-                    path.display()
-                );
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let mut backup_os = path.as_os_str().to_os_string();
+                backup_os.push(format!(".corrupt.{ts}"));
+                let backup_path = PathBuf::from(backup_os);
+                match fs::rename(&path, &backup_path) {
+                    Ok(()) => {
+                        eprintln!(
+                            "zigbee-ncp-host: warning: malformed NV file {}; backed up to {}",
+                            path.display(),
+                            backup_path.display()
+                        );
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "zigbee-ncp-host: warning: malformed NV file {} (backup to {} failed: {err})",
+                            path.display(),
+                            backup_path.display()
+                        );
+                    }
+                }
             }
         }
         Ok(Self {
             path,
             entries,
             dirty: false,
+            dirty_since: None,
+            retry_after: None,
         })
+    }
+
+    fn mark_dirty(&mut self) {
+        self.dirty = true;
+        if self.dirty_since.is_none() {
+            self.dirty_since = Some(Instant::now());
+        }
     }
 
     fn flush_if_dirty(&mut self) {
         if self.dirty && self.persist() {
             self.dirty = false;
+            self.dirty_since = None;
+            self.retry_after = None;
+        }
+    }
+
+    fn flush_if_due(&mut self, now: Instant, debounce: Duration) {
+        if let Some(retry_after) = self.retry_after {
+            if now < retry_after {
+                return;
+            }
+        }
+        if let Some(since) = self.dirty_since {
+            if now.saturating_duration_since(since) >= debounce {
+                self.flush_if_dirty();
+                if self.dirty {
+                    self.retry_after = Some(now + NV_FLUSH_RETRY_BACKOFF);
+                }
+            }
         }
     }
 
@@ -287,8 +343,10 @@ impl FileNvStore {
                 let _ = fs::create_dir_all(parent);
             }
         }
-        let encoded = encode_nv_file(&self.entries);
-        let tmp_path = self.path.with_extension("bin.tmp");
+        let mut encoded = encode_nv_file(&self.entries);
+        let mut tmp_os = self.path.as_os_str().to_os_string();
+        tmp_os.push(".tmp");
+        let tmp_path = PathBuf::from(tmp_os);
         #[cfg(unix)]
         let created = OpenOptions::new()
             .write(true)
@@ -298,10 +356,12 @@ impl FileNvStore {
             .open(&tmp_path);
         #[cfg(not(unix))]
         let created = File::create(&tmp_path);
-        match created.and_then(|mut f| {
+        let write_res = created.and_then(|mut f| {
             f.write_all(&encoded)?;
             f.sync_all()
-        }) {
+        });
+        encoded.zeroize();
+        match write_res {
             Ok(()) => {
                 if let Err(err) = fs::rename(&tmp_path, &self.path) {
                     eprintln!(
@@ -333,6 +393,14 @@ impl FileNvStore {
     }
 }
 
+impl Drop for FileNvStore {
+    fn drop(&mut self) {
+        for val in self.entries.values_mut() {
+            val.zeroize();
+        }
+    }
+}
+
 impl NvStore for FileNvStore {
     fn get(&self, sys_id: u8, item_id: u16, sub_id: u16) -> Option<Vec<u8>> {
         self.entries.get(&(sys_id, item_id, sub_id)).cloned()
@@ -350,16 +418,20 @@ impl NvStore for FileNvStore {
         if self.entries.get(&key).map(Vec::as_slice) == Some(value) {
             return;
         }
-        self.entries.insert(key, value.to_vec());
-        self.dirty = true;
+        if let Some(mut old) = self.entries.insert(key, value.to_vec()) {
+            old.zeroize();
+        }
+        self.mark_dirty();
     }
 
     fn delete(&mut self, sys_id: u8, item_id: u16, sub_id: u16) -> bool {
-        let removed = self.entries.remove(&(sys_id, item_id, sub_id)).is_some();
-        if removed {
-            self.dirty = true;
+        if let Some(mut old) = self.entries.remove(&(sys_id, item_id, sub_id)) {
+            old.zeroize();
+            self.mark_dirty();
+            true
+        } else {
+            false
         }
-        removed
     }
 
     fn len(&self, sys_id: u8, item_id: u16, sub_id: u16) -> Option<usize> {
@@ -447,12 +519,14 @@ fn decode_nv_file(bytes: &[u8]) -> Option<BTreeMap<(u8, u16, u16), Vec<u8>>> {
 }
 
 fn load_or_create_tclk_seed(nv: &mut FileNvStore) -> [u8; 32] {
-    if let Some(existing) = nv.get(NV_SYS_ID_INTERNAL, NV_ITEM_TCLK_SEED, NV_SUB_TCLK_SEED) {
+    if let Some(mut existing) = nv.get(NV_SYS_ID_INTERNAL, NV_ITEM_TCLK_SEED, NV_SUB_TCLK_SEED) {
         if existing.len() == 32 {
             let mut seed = [0u8; 32];
             seed.copy_from_slice(&existing);
+            existing.zeroize();
             return seed;
         }
+        existing.zeroize();
     }
 
     let mut seed = [0u8; 32];
@@ -460,16 +534,29 @@ fn load_or_create_tclk_seed(nv: &mut FileNvStore) -> [u8; 32] {
         .and_then(|mut f| f.read_exact(&mut seed))
         .is_ok();
     if !got_urandom {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0u128, |d| d.as_nanos());
-        let pid = u64::from(process::id());
-        let mut state = (nanos as u64) ^ ((nanos >> 64) as u64).rotate_left(17) ^ pid;
-        for chunk in seed.as_chunks_mut::<8>().0 {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            *chunk = state.to_le_bytes();
+        #[cfg(unix)]
+        {
+            eprintln!(
+                "FATAL: failed to read 32 bytes from /dev/urandom for TCLK seed; refusing insecure fallback"
+            );
+            process::exit(1);
+        }
+        #[cfg(not(unix))]
+        {
+            eprintln!(
+                "WARNING: /dev/urandom unavailable; falling back to non-cryptographic TCLK seed (not suitable for production)"
+            );
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0u128, |d| d.as_nanos());
+            let pid = u64::from(process::id());
+            let mut state = (nanos as u64) ^ ((nanos >> 64) as u64).rotate_left(17) ^ pid;
+            for chunk in seed.as_chunks_mut::<8>().0 {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                *chunk = state.to_le_bytes();
+            }
         }
     }
     nv.set(
@@ -717,6 +804,16 @@ fn main() {
         }
     };
 
+    let shutdown_requested = Arc::new(AtomicBool::new(false));
+    {
+        let flag = Arc::clone(&shutdown_requested);
+        if let Err(err) = ctrlc::set_handler(move || {
+            flag.store(true, Ordering::SeqCst);
+        }) {
+            eprintln!("zigbee-ncp-host: warning: failed to install signal handler: {err}");
+        }
+    }
+
     let mut nv = match FileNvStore::open(cfg.nv_file.clone()) {
         Ok(store) => store,
         Err(err) => {
@@ -781,6 +878,14 @@ fn main() {
     let mut rx_err_limiter = RxErrorRateLimiter::new(RX_ERR_WINDOW, RX_ERR_BURST_LIMIT);
 
     loop {
+        if shutdown_requested.load(Ordering::SeqCst) {
+            let now_us = Instant::now().saturating_duration_since(boot).as_micros() as u64;
+            ncp.flush_persistence(now_us);
+            ncp.server_mut().nv_mut().flush_if_dirty();
+            eprintln!("zigbee-ncp-host: received shutdown signal; flushed NV state, exiting");
+            process::exit(0);
+        }
+
         let wait = next_tick
             .saturating_duration_since(Instant::now())
             .min(TICK_INTERVAL);
@@ -789,11 +894,21 @@ fn main() {
             Ok(ev) => Some(ev),
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => {
+                let now_us = Instant::now().saturating_duration_since(boot).as_micros() as u64;
+                ncp.flush_persistence(now_us);
                 ncp.server_mut().nv_mut().flush_if_dirty();
                 eprintln!("zigbee-ncp-host: event channel closed; flushed NV state, exiting");
                 process::exit(1);
             }
         };
+
+        if shutdown_requested.load(Ordering::SeqCst) {
+            let now_us = Instant::now().saturating_duration_since(boot).as_micros() as u64;
+            ncp.flush_persistence(now_us);
+            ncp.server_mut().nv_mut().flush_if_dirty();
+            eprintln!("zigbee-ncp-host: received shutdown signal; flushed NV state, exiting");
+            process::exit(0);
+        }
 
         let mut handle_event = |event: DaemonEvent| {
             let now = Instant::now();
@@ -864,6 +979,7 @@ fn main() {
                     }
                 }
                 DaemonEvent::SpinelClosed => {
+                    ncp.flush_persistence(now_us);
                     ncp.server_mut().nv_mut().flush_if_dirty();
                     eprintln!(
                         "zigbee-ncp-host: Spinel transport closed; flushed NV state, exiting"
@@ -903,13 +1019,23 @@ fn main() {
             next_tick = now + TICK_INTERVAL;
         }
 
-        // Coalesced atomic NV persistence once per loop iteration before TX flush.
-        ncp.server_mut().nv_mut().flush_if_dirty();
-
-        // Flush outbound ZNP frames to the active TCP client in a single batched write.
+        // Flush outbound ZNP frames to the active TCP client in a single batched write
+        // before disk fsync so radio/ZNP latency is never stalled behind NV persistence.
         znp_tx_batch.clear();
         let has_client = active_client.is_some();
+        let mut force_nv_flush = false;
         ncp.drain_znp_tx_with(|frame| {
+            if frame.len() >= 5 && frame[0] == 0xFE {
+                let cmd0 = frame[2];
+                let cmd1 = frame[3];
+                // Force immediate NV flush on SYS_RESET_IND (SoftReset) or
+                // ZDO_STATE_CHANGE_IND(ZbCoord = 0x09) (FormNetwork).
+                if (cmd0 == 0x41 && cmd1 == 0x80)
+                    || (cmd0 == 0x45 && cmd1 == 0xC0 && frame.get(4) == Some(&0x09))
+                {
+                    force_nv_flush = true;
+                }
+            }
             if has_client {
                 log_znp_tx_frame(frame, cfg.verbose);
                 znp_tx_batch.extend_from_slice(frame);
@@ -943,8 +1069,24 @@ fn main() {
                 .write_all(&spinel_hdlc_batch)
                 .and_then(|()| spinel_writer.flush())
             {
-                eprintln!("zigbee-ncp-host: Spinel TX write error: {err}");
+                let now_us = Instant::now().saturating_duration_since(boot).as_micros() as u64;
+                eprintln!(
+                    "zigbee-ncp-host: fatal Spinel TX write error: {err}; flushing NV state and exiting"
+                );
+                ncp.flush_persistence(now_us);
+                ncp.server_mut().nv_mut().flush_if_dirty();
+                process::exit(1);
             }
+        }
+
+        // Coalesced atomic NV persistence: immediate on SoftReset / FormNetwork,
+        // otherwise debounced by 300 ms to avoid fsync stalls in the hot path.
+        if force_nv_flush {
+            ncp.server_mut().nv_mut().flush_if_dirty();
+        } else {
+            ncp.server_mut()
+                .nv_mut()
+                .flush_if_due(Instant::now(), NV_FLUSH_DEBOUNCE);
         }
     }
 }
@@ -959,6 +1101,8 @@ mod tests {
             path: PathBuf::from("unused_test_nv.bin"),
             entries: BTreeMap::new(),
             dirty: false,
+            dirty_since: None,
+            retry_after: None,
         };
         store.set(0x01, 0x0007, 0x0000, &[0x11, 0x22, 0x33, 0x44, 0x55]);
 
@@ -1076,5 +1220,37 @@ mod tests {
             summaries.push((cat, count));
         });
         assert_eq!(summaries, vec![("nwk", 2)]);
+    }
+
+    #[test]
+    fn file_nv_store_flush_if_due_backs_off_on_persist_failure() {
+        // Pointing at a directory causes persist() rename/create to fail deterministically.
+        let unwritable_path = std::env::temp_dir();
+        let t0 = Instant::now();
+        let mut store = FileNvStore {
+            path: unwritable_path,
+            entries: BTreeMap::new(),
+            dirty: true,
+            dirty_since: Some(t0),
+            retry_after: None,
+        };
+
+        // First attempt past debounce fails and schedules 5 s retry backoff.
+        let t1 = t0 + Duration::from_millis(400);
+        store.flush_if_due(t1, NV_FLUSH_DEBOUNCE);
+        assert!(store.dirty);
+        assert_eq!(store.retry_after, Some(t1 + NV_FLUSH_RETRY_BACKOFF));
+
+        // Polling before retry_after does not spin or advance retry_after.
+        let t2 = t1 + Duration::from_secs(4);
+        store.flush_if_due(t2, NV_FLUSH_DEBOUNCE);
+        assert!(store.dirty);
+        assert_eq!(store.retry_after, Some(t1 + NV_FLUSH_RETRY_BACKOFF));
+
+        // Polling at/after retry_after retries and schedules the next 5 s backoff.
+        let t3 = t1 + NV_FLUSH_RETRY_BACKOFF;
+        store.flush_if_due(t3, NV_FLUSH_DEBOUNCE);
+        assert!(store.dirty);
+        assert_eq!(store.retry_after, Some(t3 + NV_FLUSH_RETRY_BACKOFF));
     }
 }

@@ -1,5 +1,6 @@
 //! Zigbee Burst & Storm Shaper:
-//! - Token-bucket NWK broadcast rate limiter (default: 1 broadcast / 2s, burst capacity 2)
+//! - Two-Gear 9-second BTT sliding-window NWK broadcast governor (<= 7 multi-hop broadcasts / 9 s)
+//! - Absolute-only semantic APS Groupcast coalescing (`Off`/`On`/`Level`/`Color`, preserving relative commands)
 //! - Multi-bulb Groupcast Coalescer (collapses e.g. 20-light Siri stampede within 100 ms into 1 APS Groupcast)
 //! - State-aware command deduplication (skips lights already known to be in the target state)
 //! - Paced unicast TX queue with APS ACK tracking, bounded retries (max 3 retries, 1,500 ms timeout), and dedup
@@ -9,9 +10,9 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 use crate::aps_zcl::{
-    build_zcl_on_off, build_zcl_read_attributes, OnOffCmd, ZclHeader, CLUSTER_LEVEL_CONTROL,
-    CLUSTER_ON_OFF, PROFILE_HA, PROFILE_ZDO, ZCL_ATTR_ON_OFF,
-    ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF,
+    build_zcl_on_off, build_zcl_read_attributes, ApsDeliveryMode, ApsFrameType, ApsHeader,
+    OnOffCmd, ZclHeader, CLUSTER_COLOR_CONTROL, CLUSTER_LEVEL_CONTROL, CLUSTER_ON_OFF, PROFILE_HA,
+    PROFILE_ZDO, ZCL_ATTR_ON_OFF, ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF,
 };
 use crate::fxhash::{insertion_sort_by_key, FxHashMap};
 use crate::nwk::{NWK_CMD_LINK_STATUS, NWK_CMD_ROUTE_REQUEST};
@@ -25,16 +26,31 @@ pub const DEFAULT_VERIFICATION_STAGGER_US: u64 = 25_000;
 /// Maximum time to wait for a ZCL `ReadAttributesResponse` after a verification probe's APS ACK
 /// before expiring the stale `PendingVerification` entry (`2_000_000` us = 2 s).
 pub const DEFAULT_VERIFICATION_TIMEOUT_US: u64 = 2_000_000;
-/// Minimum inter-broadcast spacing (`500_000` us = 500 ms = `nwkPassiveAckTimeout`).
-pub const MIN_BROADCAST_SPACING_US: u64 = 500_000;
+/// Zigbee PRO `05-3474` §3.6.5 Broadcast Transaction Table delivery window (`9_000_000` us = 9 s).
+pub const BTT_WINDOW_US: u64 = 9_000_000;
+/// Maximum coordinator multi-hop broadcasts permitted within any 9 s BTT window
+/// (leaves >= 2 of 9 minimum router BTT slots free for mesh RREQs).
+pub const BTT_MAX_ACTIVE: usize = 7;
+/// Radio-spacing guard for 1-hop `Link Status` broadcasts (`50_000` us = 50 ms).
+pub const LINK_STATUS_SPACING_US: u64 = 50_000;
+/// Minimum spacing for priority `Off`/`On` groupcasts (`250_000` us = 250 ms).
+pub const PRIORITY_BCAST_SPACING_US: u64 = 250_000;
+/// Gear 1 spacing for interactive `Level`/`Color` groupcasts when `active_in_9s < 4`
+/// (`550_000` us = 550 ms, strictly above Zigbee PRO's 500 ms `nwkPassiveAckTimeout`).
+pub const INTERACTIVE_GEAR1_SPACING_US: u64 = 550_000;
+/// Gear 2 spacing for sustained interactive `Level`/`Color` drags when `active_in_9s` is 4 or 5
+/// (`1_200_000` us = 1.2 s).
+pub const INTERACTIVE_GEAR2_SPACING_US: u64 = 1_200_000;
+/// Finger-lift idle threshold before borrowing Slot 7 at `active_in_9s == 6` (`400_000` us = 400 ms).
+pub const INTERACTIVE_SETTLE_IDLE_US: u64 = 400_000;
+/// Maximum active BTT entries allowed for general/maintenance multi-hop broadcasts (`< 5`).
+pub const GENERAL_BCAST_MAX_ACTIVE: usize = 5;
+/// Minimum spacing for general/maintenance multi-hop broadcasts (`550_000` us = 550 ms).
+pub const GENERAL_BCAST_SPACING_US: u64 = 550_000;
 
 /// Configuration for [`StormShaper`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StormShaperConfig {
-    /// Refill interval for 1 NWK broadcast token in microseconds (default: `2_000_000` us = 2 s).
-    pub broadcast_refill_interval_us: u64,
-    /// Maximum NWK broadcast burst capacity (default: `2`).
-    pub broadcast_burst_capacity: u32,
     /// Coalescing window for multi-bulb `OnOff` bursts in microseconds (default: `100_000` us = 100 ms).
     pub coalesce_window_us: u64,
     /// Minimum pacing gap between consecutive unicast transmissions in microseconds (default: `20_000` us = 20 ms).
@@ -43,7 +59,7 @@ pub struct StormShaperConfig {
     pub aps_ack_timeout_us: u64,
     /// Maximum number of APS unicast retries after initial transmission (default: `3`).
     pub max_aps_retries: u8,
-    /// Maximum queued NWK broadcasts awaiting tokens.
+    /// Maximum queued NWK broadcasts awaiting BTT slots.
     pub max_broadcast_queue: usize,
     /// Maximum queued paced unicasts.
     pub max_unicast_queue: usize,
@@ -64,8 +80,6 @@ pub struct StormShaperConfig {
 impl Default for StormShaperConfig {
     fn default() -> Self {
         Self {
-            broadcast_refill_interval_us: 2_000_000,
-            broadcast_burst_capacity: 2,
             coalesce_window_us: 100_000,
             unicast_pacing_us: 20_000,
             aps_ack_timeout_us: 1_500_000,
@@ -77,70 +91,6 @@ impl Default for StormShaperConfig {
             verification_delay_us: DEFAULT_VERIFICATION_DELAY_US,
             verification_stagger_us: DEFAULT_VERIFICATION_STAGGER_US,
         }
-    }
-}
-
-/// Token-bucket rate limiter for Zigbee NWK broadcasts.
-#[derive(Clone, Debug)]
-pub struct BroadcastTokenBucket {
-    refill_interval_us: u64,
-    capacity: u32,
-    tokens: u32,
-    last_refill_us: u64,
-}
-
-impl BroadcastTokenBucket {
-    pub const fn new(refill_interval_us: u64, capacity: u32) -> Self {
-        Self {
-            refill_interval_us,
-            capacity,
-            tokens: capacity,
-            last_refill_us: 0,
-        }
-    }
-
-    fn refill(&mut self, now_us: u64) {
-        if self.tokens >= self.capacity {
-            self.last_refill_us = now_us;
-            return;
-        }
-        if self.refill_interval_us == 0 {
-            self.tokens = self.capacity;
-            self.last_refill_us = now_us;
-            return;
-        }
-        let elapsed = now_us.saturating_sub(self.last_refill_us);
-        let gained = (elapsed / self.refill_interval_us).min(u64::from(self.capacity)) as u32;
-        if gained > 0 {
-            self.tokens = self.tokens.saturating_add(gained).min(self.capacity);
-            if self.tokens >= self.capacity {
-                self.last_refill_us = now_us;
-            } else {
-                self.last_refill_us = self
-                    .last_refill_us
-                    .saturating_add(u64::from(gained) * self.refill_interval_us);
-            }
-        }
-    }
-
-    /// Attempt to consume 1 broadcast token at `now_us`.
-    pub fn try_acquire(&mut self, now_us: u64) -> bool {
-        self.refill(now_us);
-        if self.tokens > 0 {
-            if self.tokens == self.capacity {
-                self.last_refill_us = now_us;
-            }
-            self.tokens -= 1;
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Return currently available tokens at `now_us`.
-    pub fn available_tokens(&mut self, now_us: u64) -> u32 {
-        self.refill(now_us);
-        self.tokens
     }
 }
 
@@ -355,9 +305,65 @@ struct PendingVerification {
     probe_aps_counter: Option<u8>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GroupcastKind {
+    /// `OnOff::Off` (`0x00`), `OnOff::OffWithEffect` (`0x40`), or `MoveToLevelWithOnOff(level == 0)`.
+    Off,
+    /// `OnOff::On` (`0x01`).
+    On,
+    /// `MoveToLevel` (`0x00`) or `MoveToLevelWithOnOff` (`0x04`, `level > 0`).
+    Level { with_on_off: bool },
+    /// Absolute `ColorControl` (`0x00 | 0x03 | 0x06 | 0x07 | 0x0A`).
+    Color,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CoalescedGroupcastPayload {
+    OnOff { on: bool },
+    Zcl { src_ep: u8, cmd: CoalescedZclCmd },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct QueuedGroupcast {
+    group_id: u16,
+    payload: CoalescedGroupcastPayload,
+    class: BroadcastClass,
+    kind: GroupcastKind,
+    enqueued_at_us: u64,
+    throttled_counted: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GroupcastSemantics {
+    group_id: u16,
+    kind: GroupcastKind,
+}
+
+impl GroupcastSemantics {
+    #[inline]
+    fn is_priority(self) -> bool {
+        matches!(self.kind, GroupcastKind::Off | GroupcastKind::On)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BroadcastClass {
+    /// 1-hop `Link Status` (`radius == 1`): exempt from the 9 s BTT sliding window.
+    LinkStatus1Hop,
+    /// Priority `Off`/`On` groupcast (has access to reserved Slot 7, 250 ms spacing).
+    Priority,
+    /// Interactive `Level`/`Color` groupcast (Two-Gear 550 ms / 1.2 s + 400 ms settle on Slot 7).
+    Interactive,
+    /// General/maintenance multi-hop broadcast (`MTORR`, `PermitJoin`, relative cmds, etc.; `< 5` in 9 s).
+    General,
+}
+
 #[derive(Clone, Debug)]
 struct QueuedBroadcast {
     tx: BroadcastTx,
+    class: BroadcastClass,
+    groupcast: Option<GroupcastSemantics>,
+    enqueued_at_us: Option<u64>,
     throttled_counted: bool,
 }
 
@@ -527,6 +533,41 @@ impl PendingOnOffMap {
             } else if self.keys[slot] == addr {
                 self.states[slot] = val;
                 return true;
+            }
+            slot = (slot + 1) & 63;
+        }
+    }
+
+    pub(crate) fn remove_if_off(&mut self, addr: u16) -> bool {
+        if !self.overflow.is_empty() {
+            if let Some(pos) = self.overflow.iter().position(|&(k, on)| k == addr && !on) {
+                self.overflow.swap_remove(pos);
+                return true;
+            }
+            return false;
+        }
+        if self.active_len == 0 {
+            return false;
+        }
+        let mut slot = Self::slot_for(addr);
+        loop {
+            let st = self.states[slot];
+            if st == 0 {
+                return false;
+            }
+            if st != 3 && self.keys[slot] == addr {
+                if st == 1 {
+                    self.states[slot] = 3;
+                    self.active_len -= 1;
+                    if self.active_len == 0 {
+                        for &occ_slot in &self.occupied[..self.occupied_len] {
+                            self.states[usize::from(occ_slot)] = 0;
+                        }
+                        self.occupied_len = 0;
+                    }
+                    return true;
+                }
+                return false;
             }
             slot = (slot + 1) & 63;
         }
@@ -729,9 +770,17 @@ fn remove_in_flight_for_addr(
 #[derive(Clone, Debug)]
 pub struct StormShaper {
     config: StormShaperConfig,
-    broadcast_bucket: BroadcastTokenBucket,
+    /// Sliding-window timestamps (sorted ascending) of coordinator multi-hop broadcasts
+    /// emitted within the last `BTT_WINDOW_US` (9 s), capped at `BTT_MAX_ACTIVE` (7).
+    btt_tx_us: [u64; BTT_MAX_ACTIVE],
+    btt_tx_len: usize,
     broadcast_queue: VecDeque<QueuedBroadcast>,
-    last_broadcast_tx_us: Option<u64>,
+    /// Coalesced APS Groupcasts awaiting Two-Gear 9 s BTT eligibility.
+    pending_groupcasts: VecDeque<QueuedGroupcast>,
+    /// Timestamp of most recent coordinator multi-hop broadcast (excludes 1-hop `Link Status`).
+    last_multihop_bcast_us: Option<u64>,
+    /// Timestamp of most recent broadcast of any kind (used for 50 ms `Link Status` radio spacing).
+    last_any_bcast_us: Option<u64>,
     /// Registered Zigbee groups: `group_id -> sorted, deduped member short addresses`.
     groups: FxHashMap<u16, Vec<u16>>,
     /// Reverse index: `member short address -> registered group_ids`.
@@ -774,13 +823,13 @@ pub struct StormShaper {
 impl StormShaper {
     pub fn new(config: StormShaperConfig) -> Self {
         Self {
-            broadcast_bucket: BroadcastTokenBucket::new(
-                config.broadcast_refill_interval_us,
-                config.broadcast_burst_capacity,
-            ),
             config,
+            btt_tx_us: [0; BTT_MAX_ACTIVE],
+            btt_tx_len: 0,
             broadcast_queue: VecDeque::new(),
-            last_broadcast_tx_us: None,
+            pending_groupcasts: VecDeque::new(),
+            last_multihop_bcast_us: None,
+            last_any_bcast_us: None,
             groups: FxHashMap::default(),
             member_to_groups: FxHashMap::default(),
             known_light_states: FxHashMap::default(),
@@ -970,8 +1019,9 @@ impl StormShaper {
                     OnOffCmd::Off
                 };
                 let zcl = build_zcl_on_off(tsn, cmd);
-                let _ = self.enqueue_unicast(short_addr, 1, 1, CLUSTER_ON_OFF, PROFILE_HA, zcl);
-                self.stats.verification_retries_enqueued += 1;
+                if self.enqueue_unicast(short_addr, 1, 1, CLUSTER_ON_OFF, PROFILE_HA, zcl) {
+                    self.stats.verification_retries_enqueued += 1;
+                }
             }
         }
     }
@@ -985,12 +1035,34 @@ impl StormShaper {
         if self.config.state_ttl_us == 0 || self.known_light_states.is_empty() {
             return false;
         }
-        matches!(
+        if !matches!(
             self.known_light_states.get(&short_addr),
             Some(&(state, updated_at_us))
                 if state == target_on
                     && now_us.saturating_sub(updated_at_us) < self.config.state_ttl_us
-        )
+        ) {
+            return false;
+        }
+        if !self.pending_groupcasts.is_empty() {
+            if let Some(groups) = self.member_to_groups.get(&short_addr) {
+                for &gid in groups.as_slice() {
+                    if self.pending_groupcasts.iter().any(|q| {
+                        q.group_id == gid
+                            && if target_on {
+                                matches!(q.kind, GroupcastKind::Off)
+                            } else {
+                                matches!(
+                                    q.kind,
+                                    GroupcastKind::On | GroupcastKind::Level { with_on_off: true }
+                                )
+                            }
+                    }) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
     }
 
     fn cancel_on_off_unicasts(&mut self, short_addr: u16) {
@@ -998,12 +1070,73 @@ impl StormShaper {
             &mut self.in_flight,
             &mut self.next_in_flight_timeout_us,
             short_addr,
-            |tx| tx.cluster_id == CLUSTER_ON_OFF && tx.dst_ep == 1,
+            |tx| {
+                tx.cluster_id == CLUSTER_ON_OFF
+                    && tx.dst_ep == 1
+                    && Self::is_coalesceable_actuator_zcl(tx.cluster_id, &tx.payload)
+            },
         );
         if !self.unicast_queue.is_empty() {
             self.unicast_queue.retain(|tx| {
-                !(tx.dst_addr == short_addr && tx.cluster_id == CLUSTER_ON_OFF && tx.dst_ep == 1)
+                !(tx.dst_addr == short_addr
+                    && tx.cluster_id == CLUSTER_ON_OFF
+                    && tx.dst_ep == 1
+                    && Self::is_coalesceable_actuator_zcl(tx.cluster_id, &tx.payload))
             });
+        }
+    }
+
+    fn cancel_level_color_unicasts(&mut self, short_addr: u16) {
+        remove_in_flight_for_addr(
+            &mut self.in_flight,
+            &mut self.next_in_flight_timeout_us,
+            short_addr,
+            |tx| {
+                matches!(tx.cluster_id, CLUSTER_LEVEL_CONTROL | CLUSTER_COLOR_CONTROL)
+                    && tx.dst_ep == 1
+                    && Self::is_coalesceable_actuator_zcl(tx.cluster_id, &tx.payload)
+            },
+        );
+        if !self.unicast_queue.is_empty() {
+            self.unicast_queue.retain(|tx| {
+                !(tx.dst_addr == short_addr
+                    && matches!(tx.cluster_id, CLUSTER_LEVEL_CONTROL | CLUSTER_COLOR_CONTROL)
+                    && tx.dst_ep == 1
+                    && Self::is_coalesceable_actuator_zcl(tx.cluster_id, &tx.payload))
+            });
+        }
+    }
+
+    fn cancel_pending_verifications_for(
+        &mut self,
+        short_addr: u16,
+        pred: impl Fn(&PendingVerification) -> bool,
+    ) {
+        if self.pending_verifications.is_empty() {
+            return;
+        }
+        let before = self.pending_verifications.len();
+        let in_flight = &mut self.in_flight;
+        let next_timeout = &mut self.next_in_flight_timeout_us;
+        self.pending_verifications.retain(|v| {
+            let remove = v.dst_addr == short_addr && pred(v);
+            if remove {
+                if let Some(cnt) = v.probe_aps_counter {
+                    if matches!(
+                        in_flight.get(&(short_addr, cnt)),
+                        Some(tx) if tx.cluster_id == CLUSTER_ON_OFF && tx.dst_ep == 1
+                    ) {
+                        in_flight.remove(&(short_addr, cnt));
+                        if in_flight.is_empty() {
+                            *next_timeout = u64::MAX;
+                        }
+                    }
+                }
+            }
+            !remove
+        });
+        if self.pending_verifications.len() != before {
+            self.refresh_verification_wakeup();
         }
     }
 
@@ -1013,16 +1146,19 @@ impl StormShaper {
     /// to be in state `on`.
     #[inline]
     pub fn enqueue_light_on_off(&mut self, short_addr: u16, on: bool, now_us: u64) -> bool {
-        self.cancel_on_off_unicasts(short_addr);
-        if !self.pending_verifications.is_empty() {
-            let before = self.pending_verifications.len();
-            self.pending_verifications
-                .retain(|v| !(v.dst_addr == short_addr && (v.expected_on != on || v.probe_sent)));
-            if self.pending_verifications.len() != before {
-                self.refresh_verification_wakeup();
+        if !on {
+            if !self.pending_zcl.is_empty() {
+                let before = self.pending_zcl.len();
+                self.pending_zcl.retain(|(addr, _, _)| *addr != short_addr);
+                self.stats.deduped_commands += (before - self.pending_zcl.len()) as u64;
             }
+            self.cancel_level_color_unicasts(short_addr);
         }
         if self.is_fresh_state_match(short_addr, on, now_us) {
+            self.cancel_on_off_unicasts(short_addr);
+            self.cancel_pending_verifications_for(short_addr, |v| {
+                v.expected_on != on || v.probe_sent
+            });
             self.pending_on_off.remove(short_addr);
             if self.pending_on_off.is_empty() && self.pending_zcl.is_empty() {
                 self.coalesce_window_start_us = None;
@@ -1030,24 +1166,18 @@ impl StormShaper {
             self.stats.deduped_commands += 1;
             return false;
         }
-        if !self.pending_verifications.is_empty() {
-            let before = self.pending_verifications.len();
-            self.pending_verifications
-                .retain(|v| v.dst_addr != short_addr);
-            if self.pending_verifications.len() != before {
-                self.refresh_verification_wakeup();
-            }
-        }
         if !self.member_to_groups.contains_key(&short_addr) {
             // Ungrouped lights can never coalesce into an APS Groupcast: bypass the
             // 100 ms coalesce window and enqueue directly to the paced unicast queue.
-            // Do not evict contradicting `known_light_states` until actual TX so a
-            // pre-TX cancellation back to the known state still deduplicates cleanly.
+            // `enqueue_unicast` already supersedes any in-flight/queued OnOff unicast
+            // and cancels pending verifications for `short_addr` in a single pass.
             let tsn = self.alloc_zcl_tsn();
             let cmd = if on { OnOffCmd::On } else { OnOffCmd::Off };
             let zcl = build_zcl_on_off(tsn, cmd);
             return self.enqueue_unicast(short_addr, 1, 1, CLUSTER_ON_OFF, PROFILE_HA, zcl);
         }
+        self.cancel_on_off_unicasts(short_addr);
+        self.cancel_pending_verifications_for(short_addr, |_| true);
         if self.coalesce_window_start_us.is_none() {
             self.coalesce_window_start_us = Some(now_us);
         }
@@ -1081,14 +1211,7 @@ impl StormShaper {
             ) {
                 self.known_light_states.remove(&short_addr);
             }
-            if !self.pending_verifications.is_empty() {
-                let before = self.pending_verifications.len();
-                self.pending_verifications
-                    .retain(|v| !(v.dst_addr == short_addr && v.expected_on != implied_on));
-                if self.pending_verifications.len() != before {
-                    self.refresh_verification_wakeup();
-                }
-            }
+            self.cancel_pending_verifications_for(short_addr, |v| v.expected_on != implied_on);
         }
     }
 
@@ -1107,6 +1230,14 @@ impl StormShaper {
         now_us: u64,
     ) -> bool {
         self.invalidate_state_for_level_with_on_off(short_addr, &cmd);
+        if cmd.cluster_id == CLUSTER_LEVEL_CONTROL
+            && cmd.cmd_id == ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF
+            && cmd.payload_len >= 1
+            && cmd.payload[0] > 0
+            && self.pending_on_off.remove_if_off(short_addr)
+        {
+            self.stats.deduped_commands += 1;
+        }
         if !self.member_to_groups.contains_key(&short_addr) {
             let zcl = self.encode_coalesced_zcl(&cmd);
             return self.enqueue_unicast(short_addr, 1, src_ep, cmd.cluster_id, PROFILE_HA, zcl);
@@ -1116,11 +1247,18 @@ impl StormShaper {
             &mut self.in_flight,
             &mut self.next_in_flight_timeout_us,
             short_addr,
-            |tx| tx.dst_ep == 1 && tx.cluster_id == cmd.cluster_id,
+            |tx| {
+                tx.dst_ep == 1
+                    && tx.cluster_id == cmd.cluster_id
+                    && Self::is_coalesceable_actuator_zcl(tx.cluster_id, &tx.payload)
+            },
         );
         if !self.unicast_queue.is_empty() {
             self.unicast_queue.retain(|tx| {
-                !(tx.dst_addr == short_addr && tx.dst_ep == 1 && tx.cluster_id == cmd.cluster_id)
+                !(tx.dst_addr == short_addr
+                    && tx.dst_ep == 1
+                    && tx.cluster_id == cmd.cluster_id
+                    && Self::is_coalesceable_actuator_zcl(tx.cluster_id, &tx.payload))
             });
         }
         if self.coalesce_window_start_us.is_none() {
@@ -1140,11 +1278,68 @@ impl StormShaper {
         true
     }
 
-    /// Enqueue an APS unicast frame with deduplication on `(dst_addr, dst_ep, cluster_id)`.
+    /// Purge all buffered, in-flight, coalescing, verification, and cached-state entries
+    /// associated with `short_addr` (e.g., when a device leaves or its short address is reassigned).
+    pub fn purge_device(&mut self, short_addr: u16) {
+        self.known_light_states.remove(&short_addr);
+        self.pending_on_off.remove(short_addr);
+        if !self.pending_zcl.is_empty() {
+            self.pending_zcl.retain(|(addr, _, _)| *addr != short_addr);
+        }
+        if self.pending_on_off.is_empty() && self.pending_zcl.is_empty() {
+            self.coalesce_window_start_us = None;
+        }
+        if !self.unicast_queue.is_empty() {
+            self.unicast_queue.retain(|tx| tx.dst_addr != short_addr);
+        }
+        remove_in_flight_for_addr(
+            &mut self.in_flight,
+            &mut self.next_in_flight_timeout_us,
+            short_addr,
+            |_| true,
+        );
+        if !self.in_flight.is_empty() {
+            let mut earliest = u64::MAX;
+            for tx in self.in_flight.values() {
+                let deadline = tx.last_tx_us.saturating_add(self.config.aps_ack_timeout_us);
+                if deadline < earliest {
+                    earliest = deadline;
+                }
+            }
+            self.next_in_flight_timeout_us = earliest;
+        }
+        if !self.pending_verifications.is_empty() {
+            let before = self.pending_verifications.len();
+            self.pending_verifications
+                .retain(|v| v.dst_addr != short_addr);
+            if self.pending_verifications.len() != before {
+                self.refresh_verification_wakeup();
+            }
+        }
+    }
+
+    #[inline]
+    fn is_coalesceable_actuator_zcl(cluster_id: u16, payload: &[u8]) -> bool {
+        if payload.len() < 3 || (payload[0] & 0x0F) != 0x01 {
+            return false;
+        }
+        let cmd_id = payload[2];
+        match cluster_id {
+            CLUSTER_ON_OFF => matches!(cmd_id, 0x00 | 0x01 | 0x40),
+            CLUSTER_LEVEL_CONTROL => matches!(cmd_id, 0x00 | 0x04),
+            CLUSTER_COLOR_CONTROL => matches!(cmd_id, 0x00 | 0x03 | 0x06 | 0x07 | 0x0A),
+            _ => false,
+        }
+    }
+
+    /// Enqueue an APS unicast frame with deduplication restricted to cluster-specific actuator
+    /// commands (`OnOff`, `LevelControl`, `ColorControl`) matching
+    /// `(dst_addr, dst_ep, src_ep, cluster_id, profile_id)`.
     ///
-    /// ZDO requests (`profile_id == PROFILE_ZDO || dst_ep == 0`) are exempt from supersede/dedup
-    /// so pipelined ZDO transactions (e.g. `Simple_Desc_req(ep=1)` + `Simple_Desc_req(ep=2)` or
-    /// multiple `Bind_req`s to the same device) are never dropped.
+    /// ZDO requests, ZCL Global commands (`ReadAttributes`, `WriteAttributes`,
+    /// `ConfigureReporting`, etc.), and non-actuator clusters (`Basic`, `Groups`, `OTA`,
+    /// `GreenPower`, etc.) are never superseded or overwritten so distinct pipelined
+    /// transactions are preserved.
     ///
     /// Returns `true` on dedup or push, and `false` (backpressure, without evicting older queued
     /// frames) when `unicast_queue.len() >= max_unicast_queue`.
@@ -1158,30 +1353,41 @@ impl StormShaper {
         payload: Vec<u8>,
     ) -> bool {
         let is_zdo = profile_id == PROFILE_ZDO || dst_ep == 0;
-        if !is_zdo {
-            // Supersede any un-ACKed in-flight transaction to the same endpoint & cluster so stale
+        let can_supersede = !is_zdo && Self::is_coalesceable_actuator_zcl(cluster_id, &payload);
+        if can_supersede {
+            let existing_idx = self.unicast_queue.iter().position(|u| {
+                u.dst_addr == dst_addr
+                    && u.dst_ep == dst_ep
+                    && u.src_ep == src_ep
+                    && u.cluster_id == cluster_id
+                    && u.profile_id == profile_id
+                    && Self::is_coalesceable_actuator_zcl(u.cluster_id, &u.payload)
+            });
+            if existing_idx.is_none() && self.unicast_queue.len() >= self.config.max_unicast_queue {
+                return false;
+            }
+            // Supersede any un-ACKed in-flight actuator command to the same tuple so stale
             // retries cannot rubber-band sliders or reverse newer commands.
             remove_in_flight_for_addr(
                 &mut self.in_flight,
                 &mut self.next_in_flight_timeout_us,
                 dst_addr,
-                |tx| tx.dst_ep == dst_ep && tx.cluster_id == cluster_id,
+                |tx| {
+                    tx.dst_ep == dst_ep
+                        && tx.src_ep == src_ep
+                        && tx.cluster_id == cluster_id
+                        && tx.profile_id == profile_id
+                        && Self::is_coalesceable_actuator_zcl(tx.cluster_id, &tx.payload)
+                },
             );
             if cluster_id == CLUSTER_ON_OFF && dst_ep == 1 && !self.pending_verifications.is_empty()
             {
-                let before = self.pending_verifications.len();
-                self.pending_verifications
-                    .retain(|v| v.dst_addr != dst_addr);
-                if self.pending_verifications.len() != before {
-                    self.refresh_verification_wakeup();
-                }
+                self.cancel_pending_verifications_for(dst_addr, |_| true);
             }
 
-            // Deduplicate against queued (untransmitted) unicast to the same endpoint & cluster.
-            if let Some(existing) = self.unicast_queue.iter_mut().find(|u| {
-                u.dst_addr == dst_addr && u.dst_ep == dst_ep && u.cluster_id == cluster_id
-            }) {
-                existing.payload = payload;
+            // Deduplicate against queued (untransmitted) actuator unicast to the same tuple.
+            if let Some(idx) = existing_idx {
+                self.unicast_queue[idx].payload = payload;
                 self.stats.deduped_commands += 1;
                 return true;
             }
@@ -1225,12 +1431,423 @@ impl StormShaper {
         }
     }
 
-    /// Enqueue a NWK broadcast frame subject to the token-bucket rate limiter.
+    #[inline]
+    fn is_link_status_1hop(tx: &BroadcastTx) -> bool {
+        tx.is_nwk_command
+            && tx.radius == 1
+            && tx.payload.first().copied() == Some(NWK_CMD_LINK_STATUS)
+    }
+
+    #[inline]
+    fn classify_groupcast_semantics(tx: &BroadcastTx) -> Option<GroupcastSemantics> {
+        if tx.is_nwk_command {
+            return None;
+        }
+        let (aps, aps_len) = ApsHeader::parse(&tx.payload).ok()?;
+        if aps.frame_type != ApsFrameType::Data
+            || aps.delivery_mode != ApsDeliveryMode::Group
+            || aps.security
+        {
+            return None;
+        }
+        let group_id = aps.group_id?;
+        let cluster_id = aps.cluster_id?;
+        let zcl = tx.payload.get(aps_len..)?;
+        // Non-manufacturer-specific, client-to-server, cluster-specific ZCL frame:
+        // bit 0..1 = 01 (cluster-specific), bit 2 = 0 (non-mfr), bit 3 = 0 (client->server).
+        if zcl.len() < 3 || (zcl[0] & 0x0F) != 0x01 {
+            return None;
+        }
+        let cmd_id = zcl[2];
+        let kind = match cluster_id {
+            CLUSTER_ON_OFF => match cmd_id {
+                0x00 | 0x40 => GroupcastKind::Off,
+                0x01 => GroupcastKind::On,
+                _ => return None,
+            },
+            CLUSTER_LEVEL_CONTROL => match cmd_id {
+                0x00 => GroupcastKind::Level { with_on_off: false },
+                0x04 => {
+                    if zcl.get(3).copied() == Some(0) {
+                        GroupcastKind::Off
+                    } else {
+                        GroupcastKind::Level { with_on_off: true }
+                    }
+                }
+                _ => return None,
+            },
+            CLUSTER_COLOR_CONTROL => match cmd_id {
+                0x00 | 0x03 | 0x06 | 0x07 | 0x0A => GroupcastKind::Color,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        Some(GroupcastSemantics { group_id, kind })
+    }
+
+    #[inline]
+    fn classify_broadcast(
+        tx: &BroadcastTx,
+        groupcast: Option<GroupcastSemantics>,
+    ) -> BroadcastClass {
+        if Self::is_link_status_1hop(tx) {
+            return BroadcastClass::LinkStatus1Hop;
+        }
+        match groupcast {
+            Some(g) if g.is_priority() => BroadcastClass::Priority,
+            Some(_) => BroadcastClass::Interactive,
+            None => BroadcastClass::General,
+        }
+    }
+
+    /// Prune expired timestamps (`now_us - ts >= BTT_WINDOW_US`) from `btt_tx_us`.
+    #[inline]
+    fn prune_btt(&mut self, now_us: u64) {
+        let mut first_valid = 0usize;
+        while first_valid < self.btt_tx_len
+            && now_us.saturating_sub(self.btt_tx_us[first_valid]) >= BTT_WINDOW_US
+        {
+            first_valid += 1;
+        }
+        if first_valid > 0 {
+            self.btt_tx_us.copy_within(first_valid..self.btt_tx_len, 0);
+            self.btt_tx_len -= first_valid;
+        }
+    }
+
+    /// Return the slice of `btt_tx_us` timestamps still active within the last `BTT_WINDOW_US`.
+    #[inline]
+    fn active_btt_slice(&self, now_us: u64) -> &[u64] {
+        let mut first_valid = 0usize;
+        while first_valid < self.btt_tx_len
+            && now_us.saturating_sub(self.btt_tx_us[first_valid]) >= BTT_WINDOW_US
+        {
+            first_valid += 1;
+        }
+        &self.btt_tx_us[first_valid..self.btt_tx_len]
+    }
+
+    /// Record a coordinator multi-hop broadcast transmission in the 9 s BTT sliding window.
+    #[inline]
+    fn record_multihop_bcast(&mut self, now_us: u64) {
+        self.prune_btt(now_us);
+        if self.btt_tx_len >= BTT_MAX_ACTIVE {
+            self.btt_tx_us.copy_within(1..BTT_MAX_ACTIVE, 0);
+            self.btt_tx_len = BTT_MAX_ACTIVE - 1;
+        }
+        self.btt_tx_us[self.btt_tx_len] = now_us;
+        self.btt_tx_len += 1;
+        self.last_multihop_bcast_us = Some(now_us);
+        self.last_any_bcast_us = Some(now_us);
+    }
+
+    /// Compute the exact timestamp at which a broadcast of `class` becomes eligible to transmit
+    /// under the Two-Gear 9-second BTT sliding-window governor.
     ///
-    /// Duplicate queued `Link Status` (`0x08`) and `MTORR` (`0x01` with `many_to_one != 0`)
-    /// commands replace the stale queued entry in-place (preserving queue position) and return
-    /// `true` even when the queue is at `max_broadcast_queue`.
+    /// Returns a value `<= now_us` if and only if it can transmit immediately at `now_us`.
+    fn btt_eligible_at_us(
+        &self,
+        class: BroadcastClass,
+        enqueued_at_us: Option<u64>,
+        now_us: u64,
+    ) -> u64 {
+        match class {
+            BroadcastClass::LinkStatus1Hop => self
+                .last_any_bcast_us
+                .map_or(0, |last| last.saturating_add(LINK_STATUS_SPACING_US)),
+            BroadcastClass::Priority => {
+                let active = self.active_btt_slice(now_us);
+                let spacing_at = self
+                    .last_multihop_bcast_us
+                    .map_or(0, |last| last.saturating_add(PRIORITY_BCAST_SPACING_US));
+                if active.len() < BTT_MAX_ACTIVE {
+                    spacing_at
+                } else {
+                    let slot_free_at =
+                        active[active.len() - BTT_MAX_ACTIVE].saturating_add(BTT_WINDOW_US);
+                    spacing_at.max(slot_free_at)
+                }
+            }
+            BroadcastClass::Interactive => {
+                let active = self.active_btt_slice(now_us);
+                let gear1_at = self
+                    .last_multihop_bcast_us
+                    .map_or(0, |last| last.saturating_add(INTERACTIVE_GEAR1_SPACING_US));
+                let gear2_at = self
+                    .last_multihop_bcast_us
+                    .map_or(0, |last| last.saturating_add(INTERACTIVE_GEAR2_SPACING_US));
+                let enq = enqueued_at_us.unwrap_or(now_us);
+                let settle_at = enq.saturating_add(INTERACTIVE_SETTLE_IDLE_US).max(gear1_at);
+                match active.len() {
+                    0..=3 => gear1_at,
+                    4 | 5 => {
+                        let drop_to_3 = active[active.len() - 4]
+                            .saturating_add(BTT_WINDOW_US)
+                            .max(gear1_at);
+                        gear2_at.min(drop_to_3)
+                    }
+                    6 => {
+                        let drop_to_5 = active[0].saturating_add(BTT_WINDOW_US).max(gear2_at);
+                        settle_at.min(drop_to_5)
+                    }
+                    _ => {
+                        let drop_to_6 =
+                            active[active.len() - BTT_MAX_ACTIVE].saturating_add(BTT_WINDOW_US);
+                        let drop_to_5 = active[active.len() - 6]
+                            .saturating_add(BTT_WINDOW_US)
+                            .max(gear2_at);
+                        drop_to_6.max(settle_at).min(drop_to_5)
+                    }
+                }
+            }
+            BroadcastClass::General => {
+                let active = self.active_btt_slice(now_us);
+                let spacing_at = self
+                    .last_multihop_bcast_us
+                    .map_or(0, |last| last.saturating_add(GENERAL_BCAST_SPACING_US));
+                if active.len() < GENERAL_BCAST_MAX_ACTIVE {
+                    spacing_at
+                } else {
+                    let slot_free_at = active[active.len() - GENERAL_BCAST_MAX_ACTIVE]
+                        .saturating_add(BTT_WINDOW_US);
+                    spacing_at.max(slot_free_at)
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn broadcast_item_eligible_at_us(&self, item: &QueuedBroadcast, now_us: u64) -> u64 {
+        self.btt_eligible_at_us(item.class, item.enqueued_at_us, now_us)
+    }
+
+    /// Return `true` if `class` is currently blocked by BTT budget (spacing satisfied, but
+    /// sliding-window cap prevents emission).
+    #[inline]
+    fn is_btt_throttled(&self, class: BroadcastClass, now_us: u64) -> bool {
+        let active_len = self.active_btt_slice(now_us).len();
+        let since_last = self
+            .last_multihop_bcast_us
+            .map_or(u64::MAX, |last| now_us.saturating_sub(last));
+        match class {
+            BroadcastClass::LinkStatus1Hop => false,
+            BroadcastClass::Priority => {
+                active_len >= BTT_MAX_ACTIVE && since_last >= PRIORITY_BCAST_SPACING_US
+            }
+            BroadcastClass::Interactive => {
+                active_len >= BTT_MAX_ACTIVE && since_last >= INTERACTIVE_GEAR1_SPACING_US
+            }
+            BroadcastClass::General => {
+                active_len >= GENERAL_BCAST_MAX_ACTIVE && since_last >= GENERAL_BCAST_SPACING_US
+            }
+        }
+    }
+
+    #[inline]
+    fn is_broadcast_btt_throttled(&self, item: &QueuedBroadcast, now_us: u64) -> bool {
+        self.is_btt_throttled(item.class, now_us)
+    }
+
+    fn enqueue_coalesced_groupcast(
+        &mut self,
+        group_id: u16,
+        payload: CoalescedGroupcastPayload,
+        now_us: u64,
+    ) {
+        let kind = match payload {
+            CoalescedGroupcastPayload::OnOff { on } => {
+                if on {
+                    GroupcastKind::On
+                } else {
+                    GroupcastKind::Off
+                }
+            }
+            CoalescedGroupcastPayload::Zcl { cmd, .. } => match cmd.cluster_id {
+                CLUSTER_LEVEL_CONTROL if cmd.cmd_id == ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF => {
+                    if cmd.payload_len >= 1 && cmd.payload[0] == 0 {
+                        GroupcastKind::Off
+                    } else {
+                        GroupcastKind::Level { with_on_off: true }
+                    }
+                }
+                CLUSTER_LEVEL_CONTROL => GroupcastKind::Level { with_on_off: false },
+                _ => GroupcastKind::Color,
+            },
+        };
+        let class = if matches!(kind, GroupcastKind::Off | GroupcastKind::On) {
+            BroadcastClass::Priority
+        } else {
+            BroadcastClass::Interactive
+        };
+
+        match kind {
+            GroupcastKind::Off => {
+                let before = self.pending_groupcasts.len();
+                self.pending_groupcasts.retain(|q| {
+                    !(q.group_id == group_id
+                        && matches!(q.kind, GroupcastKind::Level { .. } | GroupcastKind::Color))
+                });
+                self.stats.deduped_commands += (before - self.pending_groupcasts.len()) as u64;
+                if let Some(existing) = self.pending_groupcasts.iter_mut().find(|q| {
+                    q.group_id == group_id
+                        && matches!(q.kind, GroupcastKind::Off | GroupcastKind::On)
+                }) {
+                    existing.payload = payload;
+                    existing.class = class;
+                    existing.kind = kind;
+                    existing.enqueued_at_us = now_us;
+                    self.stats.deduped_commands += 1;
+                    return;
+                }
+            }
+            GroupcastKind::On => {
+                if let Some(existing) = self.pending_groupcasts.iter_mut().find(|q| {
+                    q.group_id == group_id
+                        && matches!(q.kind, GroupcastKind::Off | GroupcastKind::On)
+                }) {
+                    existing.payload = payload;
+                    existing.class = class;
+                    existing.kind = kind;
+                    existing.enqueued_at_us = now_us;
+                    self.stats.deduped_commands += 1;
+                    return;
+                }
+            }
+            GroupcastKind::Level { with_on_off: true } => {
+                let before = self.pending_groupcasts.len();
+                self.pending_groupcasts
+                    .retain(|q| !(q.group_id == group_id && matches!(q.kind, GroupcastKind::Off)));
+                self.stats.deduped_commands += (before - self.pending_groupcasts.len()) as u64;
+                if let Some(existing) = self.pending_groupcasts.iter_mut().find(|q| {
+                    q.group_id == group_id && matches!(q.kind, GroupcastKind::Level { .. })
+                }) {
+                    existing.payload = payload;
+                    existing.class = class;
+                    existing.kind = kind;
+                    existing.enqueued_at_us = now_us;
+                    self.stats.deduped_commands += 1;
+                    return;
+                }
+            }
+            GroupcastKind::Level { with_on_off: false } => {
+                if let Some(existing) = self.pending_groupcasts.iter_mut().find(|q| {
+                    q.group_id == group_id && matches!(q.kind, GroupcastKind::Level { .. })
+                }) {
+                    existing.payload = payload;
+                    existing.class = class;
+                    existing.kind = kind;
+                    existing.enqueued_at_us = now_us;
+                    self.stats.deduped_commands += 1;
+                    return;
+                }
+            }
+            GroupcastKind::Color => {
+                if let Some(existing) = self
+                    .pending_groupcasts
+                    .iter_mut()
+                    .find(|q| q.group_id == group_id && matches!(q.kind, GroupcastKind::Color))
+                {
+                    existing.payload = payload;
+                    existing.class = class;
+                    existing.kind = kind;
+                    existing.enqueued_at_us = now_us;
+                    self.stats.deduped_commands += 1;
+                    return;
+                }
+            }
+        }
+
+        if self.pending_groupcasts.len() >= self.config.max_broadcast_queue {
+            self.stats.broadcasts_throttled += 1;
+            return;
+        }
+        let item = QueuedGroupcast {
+            group_id,
+            payload,
+            class,
+            kind,
+            enqueued_at_us: now_us,
+            throttled_counted: false,
+        };
+        if class == BroadcastClass::Priority {
+            let insert_pos = self
+                .pending_groupcasts
+                .iter()
+                .position(|q| q.class != BroadcastClass::Priority)
+                .unwrap_or(self.pending_groupcasts.len());
+            self.pending_groupcasts.insert(insert_pos, item);
+        } else {
+            self.pending_groupcasts.push_back(item);
+        }
+    }
+
+    /// Return the exact next timestamp (in microseconds) when [`Self::tick`] will have
+    /// scheduled work to perform (broadcast eligibility, coalescing flush, unicast pacing,
+    /// in-flight retry timeout, or verification probe/expiry), or `None` when completely idle.
+    pub fn next_wakeup_us(&self, now_us: u64) -> Option<u64> {
+        let mut earliest: Option<u64> = None;
+        let mut consider = |ts: u64| {
+            earliest = Some(match earliest {
+                Some(cur) => cur.min(ts),
+                None => ts,
+            });
+        };
+
+        if let Some(start) = self.coalesce_window_start_us {
+            consider(start.saturating_add(self.config.coalesce_window_us));
+        }
+        for item in &self.pending_groupcasts {
+            consider(self.btt_eligible_at_us(item.class, Some(item.enqueued_at_us), now_us));
+        }
+        for item in &self.broadcast_queue {
+            consider(self.broadcast_item_eligible_at_us(item, now_us));
+        }
+        if !self.unicast_queue.is_empty() {
+            let unicast_at = self.last_unicast_tx_us.map_or(now_us, |last| {
+                last.saturating_add(self.config.unicast_pacing_us)
+            });
+            consider(unicast_at);
+        }
+        if self.next_in_flight_timeout_us != u64::MAX {
+            consider(self.next_in_flight_timeout_us);
+        }
+        if self.unsent_verifications > 0 && self.next_verification_due_us != u64::MAX {
+            let unicast_at = self
+                .last_unicast_tx_us
+                .map_or(0, |last| last.saturating_add(self.config.unicast_pacing_us));
+            consider(self.next_verification_due_us.max(unicast_at));
+        }
+        if self.next_verification_expiry_us != u64::MAX {
+            consider(self.next_verification_expiry_us);
+        }
+
+        earliest.map(|ts| ts.max(now_us))
+    }
+
+    /// Return the number of coordinator multi-hop broadcasts currently active in the
+    /// 9-second BTT sliding window at `now_us`.
+    pub fn active_btt_count(&self, now_us: u64) -> usize {
+        self.active_btt_slice(now_us).len()
+    }
+
+    /// Enqueue a NWK broadcast frame subject to the Two-Gear 9-second BTT governor and
+    /// absolute-only semantic APS Groupcast coalescing.
+    ///
+    /// Duplicate queued `Link Status` (`0x08`), `MTORR` (`0x01` with `many_to_one != 0`),
+    /// and absolute APS Groupcast actuator commands (`Off`, `On`, `MoveToLevel`,
+    /// `MoveToLevelWithOnOff`, absolute `ColorControl`) coalesce in place and return `true`
+    /// even when the queue is at `max_broadcast_queue`.
     pub fn enqueue_broadcast(&mut self, tx: BroadcastTx) -> bool {
+        self.enqueue_broadcast_inner(tx, None)
+    }
+
+    /// Timestamped variant of [`Self::enqueue_broadcast`] that records `enqueued_at_us = Some(now_us)`
+    /// immediately (for exact finger-lift settle timing and `next_wakeup_us` before the next `tick`).
+    pub fn enqueue_broadcast_at(&mut self, tx: BroadcastTx, now_us: u64) -> bool {
+        self.enqueue_broadcast_inner(tx, Some(now_us))
+    }
+
+    fn enqueue_broadcast_inner(&mut self, tx: BroadcastTx, enqueued_at_us: Option<u64>) -> bool {
         if let Some(kind) = Self::coalesceable_nwk_bcast_kind(&tx) {
             if let Some(existing) = self
                 .broadcast_queue
@@ -1238,31 +1855,179 @@ impl StormShaper {
                 .find(|q| Self::coalesceable_nwk_bcast_kind(&q.tx) == Some(kind))
             {
                 existing.tx = tx;
+                existing.enqueued_at_us = enqueued_at_us;
                 return true;
             }
         }
+
+        let groupcast = Self::classify_groupcast_semantics(&tx);
+        let class = Self::classify_broadcast(&tx, groupcast);
+
+        if let Some(sem) = groupcast {
+            match sem.kind {
+                GroupcastKind::Off => {
+                    // Remove any stale queued Level AND Color groupcasts for the same group_id.
+                    let before = self.broadcast_queue.len();
+                    self.broadcast_queue.retain(|q| {
+                        !matches!(
+                            q.groupcast,
+                            Some(GroupcastSemantics {
+                                group_id,
+                                kind: GroupcastKind::Level { .. } | GroupcastKind::Color,
+                            }) if group_id == sem.group_id
+                        )
+                    });
+                    let removed = before.saturating_sub(self.broadcast_queue.len());
+                    self.stats.deduped_commands += removed as u64;
+
+                    // Replace any existing queued OnOff (Off or On) for the same group_id in place.
+                    if let Some(existing) = self.broadcast_queue.iter_mut().find(|q| {
+                        matches!(
+                            q.groupcast,
+                            Some(GroupcastSemantics {
+                                group_id,
+                                kind: GroupcastKind::Off | GroupcastKind::On,
+                            }) if group_id == sem.group_id
+                        )
+                    }) {
+                        existing.tx = tx;
+                        existing.class = class;
+                        existing.groupcast = groupcast;
+                        existing.enqueued_at_us = enqueued_at_us;
+                        self.stats.deduped_commands += 1;
+                        return true;
+                    }
+                }
+                GroupcastKind::On => {
+                    // NEVER cancel queued Level or Color!
+                    // Replace any existing queued OnOff (Off or On) for the same group_id in place.
+                    if let Some(existing) = self.broadcast_queue.iter_mut().find(|q| {
+                        matches!(
+                            q.groupcast,
+                            Some(GroupcastSemantics {
+                                group_id,
+                                kind: GroupcastKind::Off | GroupcastKind::On,
+                            }) if group_id == sem.group_id
+                        )
+                    }) {
+                        existing.tx = tx;
+                        existing.class = class;
+                        existing.groupcast = groupcast;
+                        existing.enqueued_at_us = enqueued_at_us;
+                        self.stats.deduped_commands += 1;
+                        return true;
+                    }
+                }
+                GroupcastKind::Level { with_on_off: true } => {
+                    // Cancel any stale queued Off for the same group_id (prevents dark-flash reversal
+                    // when dragging back up from 0%).
+                    let before = self.broadcast_queue.len();
+                    self.broadcast_queue.retain(|q| {
+                        !matches!(
+                            q.groupcast,
+                            Some(GroupcastSemantics {
+                                group_id,
+                                kind: GroupcastKind::Off,
+                            }) if group_id == sem.group_id
+                        )
+                    });
+                    let removed = before.saturating_sub(self.broadcast_queue.len());
+                    self.stats.deduped_commands += removed as u64;
+
+                    // Replace any existing queued Level for the same group_id in place.
+                    if let Some(existing) = self.broadcast_queue.iter_mut().find(|q| {
+                        matches!(
+                            q.groupcast,
+                            Some(GroupcastSemantics {
+                                group_id,
+                                kind: GroupcastKind::Level { .. },
+                            }) if group_id == sem.group_id
+                        )
+                    }) {
+                        existing.tx = tx;
+                        existing.class = class;
+                        existing.groupcast = groupcast;
+                        existing.enqueued_at_us = enqueued_at_us;
+                        self.stats.deduped_commands += 1;
+                        return true;
+                    }
+                }
+                GroupcastKind::Level { with_on_off: false } => {
+                    if let Some(existing) = self.broadcast_queue.iter_mut().find(|q| {
+                        matches!(
+                            q.groupcast,
+                            Some(GroupcastSemantics {
+                                group_id,
+                                kind: GroupcastKind::Level { .. },
+                            }) if group_id == sem.group_id
+                        )
+                    }) {
+                        existing.tx = tx;
+                        existing.class = class;
+                        existing.groupcast = groupcast;
+                        existing.enqueued_at_us = enqueued_at_us;
+                        self.stats.deduped_commands += 1;
+                        return true;
+                    }
+                }
+                GroupcastKind::Color => {
+                    if let Some(existing) = self.broadcast_queue.iter_mut().find(|q| {
+                        matches!(
+                            q.groupcast,
+                            Some(GroupcastSemantics {
+                                group_id,
+                                kind: GroupcastKind::Color,
+                            }) if group_id == sem.group_id
+                        )
+                    }) {
+                        existing.tx = tx;
+                        existing.class = class;
+                        existing.groupcast = groupcast;
+                        existing.enqueued_at_us = enqueued_at_us;
+                        self.stats.deduped_commands += 1;
+                        return true;
+                    }
+                }
+            }
+        }
+
         if self.broadcast_queue.len() >= self.config.max_broadcast_queue {
             self.stats.broadcasts_throttled += 1;
             return false;
         }
-        self.broadcast_queue.push_back(QueuedBroadcast {
+
+        let item = QueuedBroadcast {
             tx,
+            class,
+            groupcast,
+            enqueued_at_us,
             throttled_counted: false,
-        });
+        };
+
+        if class == BroadcastClass::Priority {
+            // Jump ahead of non-priority queued broadcasts, behind any earlier priority broadcasts.
+            let insert_pos = self
+                .broadcast_queue
+                .iter()
+                .position(|q| q.class != BroadcastClass::Priority)
+                .unwrap_or(self.broadcast_queue.len());
+            self.broadcast_queue.insert(insert_pos, item);
+        } else {
+            self.broadcast_queue.push_back(item);
+        }
         true
     }
 
-    /// Notify the shaper that an APS ACK arrived from `src_addr` for `aps_counter`.
-    pub fn on_aps_ack(&mut self, src_addr: u16, aps_counter: u8) -> bool {
+    /// Notify the shaper that an APS ACK arrived from `src_addr` for `aps_counter` at `now_us`.
+    pub fn on_aps_ack_at(&mut self, src_addr: u16, aps_counter: u8, now_us: u64) -> bool {
+        let ts = now_us.max(self.last_tick_us);
         if self.in_flight.remove(&(src_addr, aps_counter)).is_some() {
             if !self.pending_verifications.is_empty() {
-                let expiry = self
-                    .last_tick_us
-                    .saturating_add(DEFAULT_VERIFICATION_TIMEOUT_US);
+                let expiry = ts.saturating_add(DEFAULT_VERIFICATION_TIMEOUT_US);
                 for v in &mut self.pending_verifications {
                     if v.dst_addr == src_addr && v.probe_aps_counter == Some(aps_counter) {
                         v.probe_aps_counter = None;
-                        v.probe_sent_at_us = self.last_tick_us;
+                        v.probe_sent_at_us = ts;
                         self.next_verification_expiry_us =
                             self.next_verification_expiry_us.min(expiry);
                     }
@@ -1278,10 +2043,35 @@ impl StormShaper {
         }
     }
 
+    /// Notify the shaper that an APS ACK arrived from `src_addr` for `aps_counter`.
+    pub fn on_aps_ack(&mut self, src_addr: u16, aps_counter: u8) -> bool {
+        self.on_aps_ack_at(src_addr, aps_counter, self.last_tick_us)
+    }
+
     /// Borrow an in-flight unicast transaction by `(dst_addr, aps_counter)` without cloning.
     #[inline]
     pub(crate) fn get_in_flight(&self, dst_addr: u16, aps_counter: u8) -> Option<&UnicastTx> {
         self.in_flight.get(&(dst_addr, aps_counter))
+    }
+
+    /// Defer an in-flight APS unicast retry that was suppressed because the frame is still
+    /// buffered in a sleepy end device's indirect TX queue, restoring its retry count and
+    /// resetting its timeout window from `now_us`.
+    pub fn defer_in_flight_retry(&mut self, dst_addr: u16, aps_counter: u8, now_us: u64) {
+        if let Some(tx) = self.in_flight.get_mut(&(dst_addr, aps_counter)) {
+            if tx.retries > 0 {
+                tx.retries -= 1;
+                self.stats.aps_retries_sent = self.stats.aps_retries_sent.saturating_sub(1);
+            }
+            tx.last_tx_us = now_us;
+            let ack_timeout_us = self.config.aps_ack_timeout_us;
+            self.next_in_flight_timeout_us = self
+                .in_flight
+                .values()
+                .map(|entry| entry.last_tx_us.saturating_add(ack_timeout_us))
+                .min()
+                .unwrap_or(u64::MAX);
+        }
     }
 
     /// Advance the shaper to `now_us` and append all frames ready for transmission into `out`.
@@ -1322,7 +2112,7 @@ impl StormShaper {
         //    any superseded CLUSTER_ON_OFF in-flight unicast is cancelled before retrying).
         if let Some(start) = self.coalesce_window_start_us {
             if now_us.saturating_sub(start) >= self.config.coalesce_window_us {
-                self.flush_coalescer(now_us, out);
+                self.flush_coalescer(now_us);
             }
         }
 
@@ -1335,6 +2125,7 @@ impl StormShaper {
         };
         if !self.in_flight.is_empty() && now_us >= self.next_in_flight_timeout_us {
             let ack_timeout_us = self.config.aps_ack_timeout_us;
+            let unicast_pacing_us = self.config.unicast_pacing_us;
             let max_retries = self.config.max_aps_retries;
             let stats = &mut self.stats;
             let pending_verifications = &mut self.pending_verifications;
@@ -1355,8 +2146,9 @@ impl StormShaper {
                             }
                             out.push_unicast_retry(tx);
                         } else {
-                            next_timeout =
-                                next_timeout.min(tx.last_tx_us.saturating_add(ack_timeout_us));
+                            let retry_ready_at = (*last_unicast_tx_us)
+                                .map_or(now_us, |last| last.saturating_add(unicast_pacing_us));
+                            next_timeout = next_timeout.min(retry_ready_at);
                         }
                         true
                     } else {
@@ -1382,26 +2174,68 @@ impl StormShaper {
             self.next_in_flight_timeout_us = next_timeout;
         }
 
-        // 3. Drain NWK broadcast queue respecting token bucket and minimum inter-broadcast
-        //    spacing (max 1 broadcast per tick, >= 500 ms = nwkPassiveAckTimeout).
-        if !self.broadcast_queue.is_empty() {
-            let can_send_broadcast = match self.last_broadcast_tx_us {
-                None => true,
-                Some(last) => now_us.saturating_sub(last) >= MIN_BROADCAST_SPACING_US,
-            };
-            if can_send_broadcast {
-                if self.broadcast_bucket.try_acquire(now_us) {
-                    if let Some(item) = self.broadcast_queue.pop_front() {
-                        self.last_broadcast_tx_us = Some(now_us);
-                        self.stats.broadcasts_sent += 1;
-                        out.push_broadcast(item.tx);
-                    }
-                } else {
-                    for item in &mut self.broadcast_queue {
-                        if !item.throttled_counted {
-                            item.throttled_counted = true;
-                            self.stats.broadcasts_throttled += 1;
+        // 2.5. Drain BTT-governed coalesced APS Groupcasts (at most 1 multi-hop broadcast
+        //      per eligible slot under the Two-Gear 9-second BTT sliding-window governor).
+        if !self.pending_groupcasts.is_empty() {
+            self.prune_btt(now_us);
+            let eligible_idx = self.pending_groupcasts.iter().position(|item| {
+                self.btt_eligible_at_us(item.class, Some(item.enqueued_at_us), now_us) <= now_us
+            });
+            if let Some(idx) = eligible_idx {
+                if let Some(item) = self.pending_groupcasts.remove(idx) {
+                    self.record_multihop_bcast(now_us);
+                    match item.payload {
+                        CoalescedGroupcastPayload::OnOff { on } => {
+                            out.push_groupcast(item.group_id, on);
+                            self.schedule_group_verifications(item.group_id, on, now_us);
                         }
+                        CoalescedGroupcastPayload::Zcl { src_ep, cmd } => {
+                            out.push_groupcast_zcl(item.group_id, src_ep, cmd);
+                        }
+                    }
+                }
+            } else {
+                for idx in 0..self.pending_groupcasts.len() {
+                    let throttled = !self.pending_groupcasts[idx].throttled_counted
+                        && self.is_btt_throttled(self.pending_groupcasts[idx].class, now_us);
+                    if throttled {
+                        self.pending_groupcasts[idx].throttled_counted = true;
+                        self.stats.broadcasts_throttled += 1;
+                    }
+                }
+            }
+        }
+
+        // 3. Drain NWK broadcast queue respecting the Two-Gear 9-second BTT sliding-window
+        //    governor (max 1 broadcast per tick; 1-hop Link Status exempt from 9 s BTT window).
+        if !self.broadcast_queue.is_empty() {
+            self.prune_btt(now_us);
+            for item in &mut self.broadcast_queue {
+                if item.enqueued_at_us.is_none() {
+                    item.enqueued_at_us = Some(now_us);
+                }
+            }
+            let eligible_idx = self
+                .broadcast_queue
+                .iter()
+                .position(|item| self.broadcast_item_eligible_at_us(item, now_us) <= now_us);
+            if let Some(idx) = eligible_idx {
+                if let Some(item) = self.broadcast_queue.remove(idx) {
+                    if item.class == BroadcastClass::LinkStatus1Hop {
+                        self.last_any_bcast_us = Some(now_us);
+                    } else {
+                        self.record_multihop_bcast(now_us);
+                    }
+                    self.stats.broadcasts_sent += 1;
+                    out.push_broadcast(item.tx);
+                }
+            } else {
+                for idx in 0..self.broadcast_queue.len() {
+                    let throttled = !self.broadcast_queue[idx].throttled_counted
+                        && self.is_broadcast_btt_throttled(&self.broadcast_queue[idx], now_us);
+                    if throttled {
+                        self.broadcast_queue[idx].throttled_counted = true;
+                        self.stats.broadcasts_throttled += 1;
                     }
                 }
             }
@@ -1412,17 +2246,34 @@ impl StormShaper {
             self.unsent_verifications > 0 && now_us >= self.next_verification_due_us;
         if can_send_unicast && (!self.unicast_queue.is_empty() || has_due_verification) {
             if let Some(mut tx) = self.unicast_queue.pop_front() {
-                if tx.cluster_id == CLUSTER_ON_OFF
-                    && tx.dst_ep == 1
-                    && tx.payload.len() == 3
-                    && (tx.payload[0] & 0x03) == 0x01
-                    && (tx.payload[2] == 0x00 || tx.payload[2] == 0x01)
-                {
-                    let target_on = tx.payload[2] == 0x01;
-                    if matches!(
-                        self.known_light_states.get(&tx.dst_addr),
-                        Some(&(st, _)) if st != target_on
-                    ) {
+                if tx.dst_ep == 1 && tx.payload.len() >= 3 && (tx.payload[0] & 0x0F) == 0x01 {
+                    let cmd_id = tx.payload[2];
+                    let invalidate = match tx.cluster_id {
+                        CLUSTER_ON_OFF => match cmd_id {
+                            0x00 | 0x40 => matches!(
+                                self.known_light_states.get(&tx.dst_addr),
+                                Some(&(true, _))
+                            ),
+                            0x01 | 0x41 | 0x42 => matches!(
+                                self.known_light_states.get(&tx.dst_addr),
+                                Some(&(false, _))
+                            ),
+                            0x02 => true,
+                            _ => false,
+                        },
+                        CLUSTER_LEVEL_CONTROL if cmd_id == 0x04 => {
+                            if let Some(target_on) = tx.payload.get(3).map(|&lvl| lvl > 0) {
+                                matches!(
+                                    self.known_light_states.get(&tx.dst_addr),
+                                    Some(&(st, _)) if st != target_on
+                                )
+                            } else {
+                                false
+                            }
+                        }
+                        _ => false,
+                    };
+                    if invalidate {
                         self.known_light_states.remove(&tx.dst_addr);
                     }
                 }
@@ -1507,6 +2358,19 @@ impl StormShaper {
                 .iter_mut()
                 .find(|v| v.dst_addr == dst_addr)
             {
+                if let Some(old_cnt) = existing.probe_aps_counter {
+                    if self.in_flight.remove(&(dst_addr, old_cnt)).is_some() {
+                        let ack_timeout_us = self.config.aps_ack_timeout_us;
+                        self.next_in_flight_timeout_us = self
+                            .in_flight
+                            .values()
+                            .map(|tx| tx.last_tx_us.saturating_add(ack_timeout_us))
+                            .min()
+                            .unwrap_or(u64::MAX);
+                    }
+                } else if existing.probe_sent {
+                    need_refresh = true;
+                }
                 if existing.probe_sent {
                     self.unsent_verifications += 1;
                 } else if existing.due_at_us == self.next_verification_due_us
@@ -1538,7 +2402,7 @@ impl StormShaper {
         }
     }
 
-    fn flush_coalescer<S: ScheduledSink>(&mut self, now_us: u64, out: &mut S) {
+    fn flush_coalescer(&mut self, now_us: u64) {
         self.coalesce_window_start_us = None;
 
         if !self.pending_on_off.is_empty() {
@@ -1557,12 +2421,12 @@ impl StormShaper {
 
             if mixed {
                 let off_orig = targets_off.clone();
-                self.coalesce_polarity(false, now_us, &mut targets_off, &targets_on, true, out);
-                self.coalesce_polarity(true, now_us, &mut targets_on, &off_orig, true, out);
+                self.coalesce_polarity(false, now_us, &mut targets_off, &targets_on, true);
+                self.coalesce_polarity(true, now_us, &mut targets_on, &off_orig, true);
             } else if !targets_off.is_empty() {
-                self.coalesce_polarity(false, now_us, &mut targets_off, &[], false, out);
+                self.coalesce_polarity(false, now_us, &mut targets_off, &[], false);
             } else if !targets_on.is_empty() {
-                self.coalesce_polarity(true, now_us, &mut targets_on, &[], false, out);
+                self.coalesce_polarity(true, now_us, &mut targets_on, &[], false);
             }
 
             targets_off.clear();
@@ -1572,11 +2436,11 @@ impl StormShaper {
         }
 
         if !self.pending_zcl.is_empty() {
-            self.flush_pending_zcl(out);
+            self.flush_pending_zcl(now_us);
         }
     }
 
-    fn flush_pending_zcl<S: ScheduledSink>(&mut self, out: &mut S) {
+    fn flush_pending_zcl(&mut self, now_us: u64) {
         let mut pending = core::mem::take(&mut self.pending_zcl);
         let mut bucket_targets = core::mem::take(&mut self.targets_off_scratch);
         while let Some((first_addr, src_ep, cmd)) = pending.first().copied() {
@@ -1640,7 +2504,11 @@ impl StormShaper {
                     Some((matched, gid)) => {
                         self.stats.coalesced_groupcasts += 1;
                         self.stats.coalesced_commands_saved += (matched.saturating_sub(1)) as u64;
-                        out.push_groupcast_zcl(gid, src_ep, cmd);
+                        self.enqueue_coalesced_groupcast(
+                            gid,
+                            CoalescedGroupcastPayload::Zcl { src_ep, cmd },
+                            now_us,
+                        );
                         if let Some(members) = self.groups.get(&gid) {
                             if !self.in_flight.is_empty() {
                                 for &addr in members {
@@ -1648,7 +2516,14 @@ impl StormShaper {
                                         &mut self.in_flight,
                                         &mut self.next_in_flight_timeout_us,
                                         addr,
-                                        |tx| tx.dst_ep == 1 && tx.cluster_id == cmd.cluster_id,
+                                        |tx| {
+                                            tx.dst_ep == 1
+                                                && tx.cluster_id == cmd.cluster_id
+                                                && Self::is_coalesceable_actuator_zcl(
+                                                    tx.cluster_id,
+                                                    &tx.payload,
+                                                )
+                                        },
                                     );
                                 }
                             }
@@ -1656,6 +2531,10 @@ impl StormShaper {
                                 self.unicast_queue.retain(|tx| {
                                     !(tx.dst_ep == 1
                                         && tx.cluster_id == cmd.cluster_id
+                                        && Self::is_coalesceable_actuator_zcl(
+                                            tx.cluster_id,
+                                            &tx.payload,
+                                        )
                                         && members.binary_search(&tx.dst_addr).is_ok())
                                 });
                             }
@@ -1692,14 +2571,13 @@ impl StormShaper {
         self.pending_zcl = pending;
     }
 
-    fn coalesce_polarity<S: ScheduledSink>(
+    fn coalesce_polarity(
         &mut self,
         target_on: bool,
         now_us: u64,
         targets: &mut Vec<u16>,
         opposite_targets: &[u16],
         mut targets_sorted: bool,
-        out: &mut S,
     ) {
         // Greedily collapse matching registered groups (largest coverage first)
         // using the reverse member->groups index, O(1) full-group fast paths, and
@@ -1768,8 +2646,11 @@ impl StormShaper {
                 Some((matched, gid)) => {
                     self.stats.coalesced_groupcasts += 1;
                     self.stats.coalesced_commands_saved += (matched.saturating_sub(1)) as u64;
-                    out.push_groupcast(gid, target_on);
-                    self.schedule_group_verifications(gid, target_on, now_us);
+                    self.enqueue_coalesced_groupcast(
+                        gid,
+                        CoalescedGroupcastPayload::OnOff { on: target_on },
+                        now_us,
+                    );
                     if let Some(members) = self.groups.get(&gid) {
                         for &addr in members {
                             if matches!(self.known_light_states.get(&addr), Some(&(st, _)) if st != target_on)
@@ -1783,7 +2664,14 @@ impl StormShaper {
                                     &mut self.in_flight,
                                     &mut self.next_in_flight_timeout_us,
                                     addr,
-                                    |tx| tx.cluster_id == CLUSTER_ON_OFF && tx.dst_ep == 1,
+                                    |tx| {
+                                        tx.cluster_id == CLUSTER_ON_OFF
+                                            && tx.dst_ep == 1
+                                            && Self::is_coalesceable_actuator_zcl(
+                                                tx.cluster_id,
+                                                &tx.payload,
+                                            )
+                                    },
                                 );
                             }
                         }
@@ -1791,6 +2679,10 @@ impl StormShaper {
                             self.unicast_queue.retain(|tx| {
                                 !(tx.cluster_id == CLUSTER_ON_OFF
                                     && tx.dst_ep == 1
+                                    && Self::is_coalesceable_actuator_zcl(
+                                        tx.cluster_id,
+                                        &tx.payload,
+                                    )
                                     && members.binary_search(&tx.dst_addr).is_ok())
                             });
                         }

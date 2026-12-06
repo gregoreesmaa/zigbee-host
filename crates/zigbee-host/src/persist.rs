@@ -18,6 +18,10 @@ use zeroize::{Zeroize, Zeroizing};
 /// Magic header for versioned [`CoordinatorSnapshot`] TLV blobs (`"ZBHS"`).
 pub const SNAPSHOT_MAGIC: [u8; 4] = *b"ZBHS";
 /// Current [`CoordinatorSnapshot`] binary TLV schema version (`1`).
+///
+/// Extended per-device metadata (`has_nwk_fc`, `has_aps_fc`, `is_end_device`,
+/// `rx_on_when_idle`, `end_device_timeout_idx`) is appended as backward-compatible trailing
+/// bytes inside `TAG_DEVICE_ENTRY` (21/37 bytes vs legacy 19/35 bytes).
 pub const SNAPSHOT_VERSION: u16 = 1;
 
 const SNAPSHOT_HEADER_LEN: usize = 10; // magic(4) + version(2) + payload_len(4)
@@ -34,6 +38,13 @@ const TAG_OUTGOING_NWK_FC: u8 = 0x08;
 const TAG_TC_LINK_KEY: u8 = 0x09;
 const TAG_OUTGOING_APS_FC: u8 = 0x0A;
 const TAG_DEVICE_ENTRY: u8 = 0x10;
+const TAG_GP_KEY: u8 = 0x11;
+const TAG_GP_REPLAY: u8 = 0x12;
+
+/// Maximum number of Green Power key entries decoded from a [`CoordinatorSnapshot`].
+pub const MAX_SNAPSHOT_GP_KEYS: usize = 32;
+/// Maximum number of Green Power replay counter entries decoded from a [`CoordinatorSnapshot`].
+pub const MAX_SNAPSHOT_GP_REPLAY: usize = 32;
 
 /// Errors returned by [`NvStore`] operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,9 +118,25 @@ pub trait NvStore {
 }
 
 /// Deterministic in-memory [`NvStore`] backed by [`BTreeMap`] for tests and virtual simulations.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct MemNvStore {
     entries: BTreeMap<String, Vec<u8>>,
+}
+
+impl fmt::Debug for MemNvStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MemNvStore")
+            .field("entry_count", &self.entries.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for MemNvStore {
+    fn drop(&mut self) {
+        for val in self.entries.values_mut() {
+            val.zeroize();
+        }
+    }
 }
 
 impl MemNvStore {
@@ -123,8 +150,11 @@ impl MemNvStore {
         self.entries.len()
     }
 
-    /// Remove all stored entries.
+    /// Remove all stored entries, zeroizing their value buffers first.
     pub fn clear(&mut self) {
+        for val in self.entries.values_mut() {
+            val.zeroize();
+        }
         self.entries.clear();
     }
 }
@@ -151,7 +181,9 @@ impl NvStore for MemNvStore {
         if key.is_empty() {
             return Err(NvError::InvalidKey);
         }
-        self.entries.insert(key.to_string(), value.to_vec());
+        if let Some(mut old) = self.entries.insert(key.to_string(), value.to_vec()) {
+            old.zeroize();
+        }
         Ok(())
     }
 
@@ -159,7 +191,12 @@ impl NvStore for MemNvStore {
         if key.is_empty() {
             return Err(NvError::InvalidKey);
         }
-        Ok(self.entries.remove(key).is_some())
+        if let Some(mut old) = self.entries.remove(key) {
+            old.zeroize();
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     fn len(&self, key: &str) -> Result<Option<usize>, NvError> {
@@ -170,6 +207,12 @@ impl NvStore for MemNvStore {
     }
 }
 
+const DEV_META_HAS_NWK_FC: u8 = 1 << 0;
+const DEV_META_HAS_APS_FC: u8 = 1 << 1;
+const DEV_META_IS_END_DEVICE: u8 = 1 << 2;
+const DEV_META_RX_ON_WHEN_IDLE: u8 = 1 << 3;
+const DEV_META_HAS_ED_TIMEOUT: u8 = 1 << 4;
+
 /// Per-device persistent entry stored inside a [`CoordinatorSnapshot`].
 #[derive(Clone, Eq)]
 pub struct DeviceSnapshotEntry {
@@ -178,6 +221,11 @@ pub struct DeviceSnapshotEntry {
     pub incoming_nwk_fc: u32,
     pub incoming_aps_fc: u32,
     pub link_key: Option<[u8; 16]>,
+    pub has_nwk_fc: bool,
+    pub has_aps_fc: bool,
+    pub is_end_device: bool,
+    pub rx_on_when_idle: bool,
+    pub end_device_timeout_idx: Option<u8>,
 }
 
 impl PartialEq for DeviceSnapshotEntry {
@@ -191,6 +239,11 @@ impl PartialEq for DeviceSnapshotEntry {
             && self.short_addr == other.short_addr
             && self.incoming_nwk_fc == other.incoming_nwk_fc
             && self.incoming_aps_fc == other.incoming_aps_fc
+            && self.has_nwk_fc == other.has_nwk_fc
+            && self.has_aps_fc == other.has_aps_fc
+            && self.is_end_device == other.is_end_device
+            && self.rx_on_when_idle == other.rx_on_when_idle
+            && self.end_device_timeout_idx == other.end_device_timeout_idx
             && keys_eq
     }
 }
@@ -202,6 +255,11 @@ impl fmt::Debug for DeviceSnapshotEntry {
             .field("short_addr", &self.short_addr)
             .field("incoming_nwk_fc", &self.incoming_nwk_fc)
             .field("incoming_aps_fc", &self.incoming_aps_fc)
+            .field("has_nwk_fc", &self.has_nwk_fc)
+            .field("has_aps_fc", &self.has_aps_fc)
+            .field("is_end_device", &self.is_end_device)
+            .field("rx_on_when_idle", &self.rx_on_when_idle)
+            .field("end_device_timeout_idx", &self.end_device_timeout_idx)
             .field(
                 "link_key",
                 &if self.link_key.is_some() {
@@ -222,6 +280,50 @@ impl Drop for DeviceSnapshotEntry {
     }
 }
 
+/// Per-GPD persistent security key entry stored inside a [`CoordinatorSnapshot`].
+#[derive(Clone, Eq)]
+pub struct GpKeySnapshotEntry {
+    pub app_id: u8,
+    pub device_id: u64,
+    pub key: [u8; 16],
+    pub last_fc: Option<u32>,
+}
+
+impl PartialEq for GpKeySnapshotEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.app_id == other.app_id
+            && self.device_id == other.device_id
+            && self.last_fc == other.last_fc
+            && bool::from(self.key.ct_eq(&other.key))
+    }
+}
+
+impl fmt::Debug for GpKeySnapshotEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GpKeySnapshotEntry")
+            .field("app_id", &self.app_id)
+            .field("device_id", &self.device_id)
+            .field("key", &"[REDACTED]")
+            .field("last_fc", &self.last_fc)
+            .finish()
+    }
+}
+
+impl Drop for GpKeySnapshotEntry {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
+}
+
+/// Per-GPD persistent replay counter entry stored inside a [`CoordinatorSnapshot`]
+/// (preserves replay protection across reboots for shared-NWK-key GPDs as well).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpReplaySnapshotEntry {
+    pub app_id: u8,
+    pub device_id: u64,
+    pub last_fc: u32,
+}
+
 /// Full `#![no_std]` coordinator persistence snapshot for NV flash / database serialization.
 #[derive(Clone, Eq)]
 pub struct CoordinatorSnapshot {
@@ -236,6 +338,8 @@ pub struct CoordinatorSnapshot {
     pub tc_link_key: [u8; 16],
     pub outgoing_aps_fc: u32,
     pub devices: Vec<DeviceSnapshotEntry>,
+    pub gp_keys: Vec<GpKeySnapshotEntry>,
+    pub gp_replay: Vec<GpReplaySnapshotEntry>,
 }
 
 impl PartialEq for CoordinatorSnapshot {
@@ -251,6 +355,8 @@ impl PartialEq for CoordinatorSnapshot {
             && bool::from(self.tc_link_key.ct_eq(&other.tc_link_key))
             && self.outgoing_aps_fc == other.outgoing_aps_fc
             && self.devices == other.devices
+            && self.gp_keys == other.gp_keys
+            && self.gp_replay == other.gp_replay
     }
 }
 
@@ -268,6 +374,8 @@ impl fmt::Debug for CoordinatorSnapshot {
             .field("tc_link_key", &"[REDACTED]")
             .field("outgoing_aps_fc", &self.outgoing_aps_fc)
             .field("devices", &self.devices)
+            .field("gp_keys", &self.gp_keys)
+            .field("gp_replay", &self.gp_replay)
             .finish()
     }
 }
@@ -289,10 +397,17 @@ pub fn snapshot_encoded_len(snap: &CoordinatorSnapshot) -> usize {
     const FIXED_TLVS_LEN: usize = 10 * TLV_HEADER_LEN + (2 + 8 + 8 + 1 + 1 + 16 + 1 + 4 + 16 + 4);
     let mut total = SNAPSHOT_HEADER_LEN + FIXED_TLVS_LEN;
     for dev in &snap.devices {
-        // ieee(8) + short(2) + in_nwk_fc(4) + in_aps_fc(4) + has_key(1) [+ link_key(16)]
-        let val_len = if dev.link_key.is_some() { 35 } else { 19 };
+        // ieee(8) + short(2) + in_nwk_fc(4) + in_aps_fc(4) + has_key(1) [+ link_key(16)] + meta_flags(1) + ed_timeout_idx(1)
+        let val_len = if dev.link_key.is_some() { 37 } else { 21 };
         total += TLV_HEADER_LEN + val_len;
     }
+    // app_id(1) + device_id(8) + key(16) [+ last_fc(4)] = 25 or 29 bytes per GP key entry.
+    for gp in &snap.gp_keys {
+        let val_len = if gp.last_fc.is_some() { 29 } else { 25 };
+        total += TLV_HEADER_LEN + val_len;
+    }
+    // app_id(1) + device_id(8) + last_fc(4) = 13 bytes per GP replay entry.
+    total += snap.gp_replay.len() * (TLV_HEADER_LEN + 13);
     total
 }
 
@@ -351,7 +466,7 @@ pub fn encode_snapshot_into(snap: &CoordinatorSnapshot, out: &mut [u8]) -> Resul
     );
 
     for dev in &snap.devices {
-        let val_len: u16 = if dev.link_key.is_some() { 35 } else { 19 };
+        let val_len: u16 = if dev.link_key.is_some() { 37 } else { 21 };
         out[pos] = TAG_DEVICE_ENTRY;
         out[pos + 1..pos + 3].copy_from_slice(&val_len.to_le_bytes());
         pos += TLV_HEADER_LEN;
@@ -359,14 +474,61 @@ pub fn encode_snapshot_into(snap: &CoordinatorSnapshot, out: &mut [u8]) -> Resul
         out[pos + 8..pos + 10].copy_from_slice(&dev.short_addr.to_le_bytes());
         out[pos + 10..pos + 14].copy_from_slice(&dev.incoming_nwk_fc.to_le_bytes());
         out[pos + 14..pos + 18].copy_from_slice(&dev.incoming_aps_fc.to_le_bytes());
+        let mut meta_flags = 0u8;
+        if dev.has_nwk_fc {
+            meta_flags |= DEV_META_HAS_NWK_FC;
+        }
+        if dev.has_aps_fc {
+            meta_flags |= DEV_META_HAS_APS_FC;
+        }
+        if dev.is_end_device {
+            meta_flags |= DEV_META_IS_END_DEVICE;
+        }
+        if dev.rx_on_when_idle {
+            meta_flags |= DEV_META_RX_ON_WHEN_IDLE;
+        }
+        let ed_timeout_raw = if let Some(idx) = dev.end_device_timeout_idx {
+            meta_flags |= DEV_META_HAS_ED_TIMEOUT;
+            idx
+        } else {
+            0
+        };
         if let Some(ref key) = dev.link_key {
             out[pos + 18] = 1;
             out[pos + 19..pos + 35].copy_from_slice(key);
-            pos += 35;
+            out[pos + 35] = meta_flags;
+            out[pos + 36] = ed_timeout_raw;
+            pos += 37;
         } else {
             out[pos + 18] = 0;
-            pos += 19;
+            out[pos + 19] = meta_flags;
+            out[pos + 20] = ed_timeout_raw;
+            pos += 21;
         }
+    }
+    for gp in &snap.gp_keys {
+        let val_len: u16 = if gp.last_fc.is_some() { 29 } else { 25 };
+        out[pos] = TAG_GP_KEY;
+        out[pos + 1..pos + 3].copy_from_slice(&val_len.to_le_bytes());
+        pos += TLV_HEADER_LEN;
+        out[pos] = gp.app_id;
+        out[pos + 1..pos + 9].copy_from_slice(&gp.device_id.to_le_bytes());
+        out[pos + 9..pos + 25].copy_from_slice(&gp.key);
+        if let Some(fc) = gp.last_fc {
+            out[pos + 25..pos + 29].copy_from_slice(&fc.to_le_bytes());
+            pos += 29;
+        } else {
+            pos += 25;
+        }
+    }
+    for entry in &snap.gp_replay {
+        out[pos] = TAG_GP_REPLAY;
+        out[pos + 1..pos + 3].copy_from_slice(&13u16.to_le_bytes());
+        pos += TLV_HEADER_LEN;
+        out[pos] = entry.app_id;
+        out[pos + 1..pos + 9].copy_from_slice(&entry.device_id.to_le_bytes());
+        out[pos + 9..pos + 13].copy_from_slice(&entry.last_fc.to_le_bytes());
+        pos += 13;
     }
     debug_assert_eq!(pos, needed);
     Ok(pos)
@@ -416,9 +578,11 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<CoordinatorSnapshot, NvError> {
     let mut outgoing_nwk_fc: Option<u32> = None;
     let mut tc_link_key: Option<Zeroizing<[u8; 16]>> = None;
     let mut outgoing_aps_fc: Option<u32> = None;
-    // Pre-scan TLV headers to count device entries so `devices` never reallocates
-    // (which would copy unzeroized TCLKs into freed heap buffers).
+    // Pre-scan TLV headers to count device & GP key entries so neither Vec reallocates
+    // (which would copy unzeroized keys into freed heap buffers).
     let mut est_devs = 0usize;
+    let mut est_gp_keys = 0usize;
+    let mut est_gp_replay = 0usize;
     let mut scan = SNAPSHOT_HEADER_LEN;
     while scan + TLV_HEADER_LEN <= end {
         let tag = bytes[scan];
@@ -427,12 +591,18 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<CoordinatorSnapshot, NvError> {
         if end - scan < len {
             break;
         }
-        if tag == TAG_DEVICE_ENTRY {
+        if tag == TAG_DEVICE_ENTRY && len >= 19 {
             est_devs += 1;
+        } else if tag == TAG_GP_KEY && est_gp_keys < MAX_SNAPSHOT_GP_KEYS {
+            est_gp_keys += 1;
+        } else if tag == TAG_GP_REPLAY && est_gp_replay < MAX_SNAPSHOT_GP_REPLAY {
+            est_gp_replay += 1;
         }
         scan += len;
     }
     let mut devices = Vec::with_capacity(est_devs);
+    let mut gp_keys = Vec::with_capacity(est_gp_keys);
+    let mut gp_replay = Vec::with_capacity(est_gp_replay);
 
     let mut pos = SNAPSHOT_HEADER_LEN;
     while pos < end {
@@ -496,17 +666,36 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<CoordinatorSnapshot, NvError> {
                 let short_addr = u16::from_le_bytes([val[8], val[9]]);
                 let incoming_nwk_fc = u32::from_le_bytes([val[10], val[11], val[12], val[13]]);
                 let incoming_aps_fc = u32::from_le_bytes([val[14], val[15], val[16], val[17]]);
-                let link_key = match val[18] {
-                    0 => None,
+                let (link_key, base_len) = match val[18] {
+                    0 => (None, 19usize),
                     1 => {
                         if len < 35 {
                             return Err(NvError::BackendError);
                         }
                         let mut k = [0u8; 16];
                         k.copy_from_slice(&val[19..35]);
-                        Some(k)
+                        (Some(k), 35usize)
                     }
                     _ => return Err(NvError::BackendError),
+                };
+                let (
+                    has_nwk_fc,
+                    has_aps_fc,
+                    is_end_device,
+                    rx_on_when_idle,
+                    end_device_timeout_idx,
+                ) = if len >= base_len + 2 {
+                    let meta_flags = val[base_len];
+                    let ed_timeout_raw = val[base_len + 1];
+                    (
+                        (meta_flags & DEV_META_HAS_NWK_FC) != 0,
+                        (meta_flags & DEV_META_HAS_APS_FC) != 0,
+                        (meta_flags & DEV_META_IS_END_DEVICE) != 0,
+                        (meta_flags & DEV_META_RX_ON_WHEN_IDLE) != 0,
+                        ((meta_flags & DEV_META_HAS_ED_TIMEOUT) != 0).then_some(ed_timeout_raw),
+                    )
+                } else {
+                    (incoming_nwk_fc > 0, incoming_aps_fc > 0, false, true, None)
                 };
                 devices.push(DeviceSnapshotEntry {
                     ieee_addr: u64::from_le_bytes(ieee),
@@ -514,12 +703,52 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<CoordinatorSnapshot, NvError> {
                     incoming_nwk_fc,
                     incoming_aps_fc,
                     link_key,
+                    has_nwk_fc,
+                    has_aps_fc,
+                    is_end_device,
+                    rx_on_when_idle,
+                    end_device_timeout_idx,
                 });
             }
-            // Reject known scalar tags with wrong lengths; skip unknown future tags.
+            TAG_GP_KEY if len == 25 || len == 29 => {
+                if gp_keys.len() < MAX_SNAPSHOT_GP_KEYS {
+                    let app_id = val[0];
+                    let mut dev_id = [0u8; 8];
+                    dev_id.copy_from_slice(&val[1..9]);
+                    let mut key = [0u8; 16];
+                    key.copy_from_slice(&val[9..25]);
+                    let last_fc = if len == 29 {
+                        Some(u32::from_le_bytes([val[25], val[26], val[27], val[28]]))
+                    } else {
+                        None
+                    };
+                    gp_keys.push(GpKeySnapshotEntry {
+                        app_id,
+                        device_id: u64::from_le_bytes(dev_id),
+                        key,
+                        last_fc,
+                    });
+                }
+            }
+            TAG_GP_REPLAY if len == 13 => {
+                if gp_replay.len() < MAX_SNAPSHOT_GP_REPLAY {
+                    let app_id = val[0];
+                    let mut dev_id = [0u8; 8];
+                    dev_id.copy_from_slice(&val[1..9]);
+                    let last_fc = u32::from_le_bytes([val[9], val[10], val[11], val[12]]);
+                    gp_replay.push(GpReplaySnapshotEntry {
+                        app_id,
+                        device_id: u64::from_le_bytes(dev_id),
+                        last_fc,
+                    });
+                }
+            }
+            // Reject known scalar/fixed-size tags with wrong lengths; skip unknown future tags.
             TAG_PAN_ID | TAG_EXTENDED_PAN_ID | TAG_EXT_ADDR | TAG_CHANNEL | TAG_NWK_UPDATE_ID
             | TAG_NWK_KEY | TAG_NWK_KEY_SEQ | TAG_OUTGOING_NWK_FC | TAG_TC_LINK_KEY
-            | TAG_OUTGOING_APS_FC => return Err(NvError::BackendError),
+            | TAG_OUTGOING_APS_FC | TAG_GP_KEY | TAG_GP_REPLAY => {
+                return Err(NvError::BackendError)
+            }
             _ => {}
         }
     }
@@ -536,6 +765,8 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<CoordinatorSnapshot, NvError> {
         tc_link_key: *tc_link_key.ok_or(NvError::BackendError)?,
         outgoing_aps_fc: outgoing_aps_fc.ok_or(NvError::BackendError)?,
         devices,
+        gp_keys,
+        gp_replay,
     })
 }
 
@@ -591,5 +822,125 @@ mod tests {
         assert!(!NvError::NotFound.to_string().is_empty());
         assert!(!NvError::StorageFull.to_string().is_empty());
         assert!(!NvError::BackendError.to_string().is_empty());
+    }
+
+    #[test]
+    fn mem_nv_store_debug_redacts_secrets_and_clear_empties() {
+        let mut store = MemNvStore::new();
+        store
+            .write("secret_nwk_key", b"SUPER_SECRET_KEY_BYTES")
+            .unwrap();
+        let dbg = alloc::format!("{store:?}");
+        assert!(dbg.contains("entry_count: 1"));
+        assert!(!dbg.contains("secret_nwk_key"));
+        assert!(!dbg.contains("SUPER_SECRET"));
+        store.clear();
+        assert_eq!(store.entry_count(), 0);
+        assert_eq!(store.len("secret_nwk_key"), Ok(None));
+    }
+
+    #[test]
+    fn round5_gp_keys_snapshot_tlv_roundtrip_redaction_and_cap() {
+        let gp_entries = vec![
+            GpKeySnapshotEntry {
+                app_id: 0,
+                device_id: 0x0102_0304,
+                key: [0x11; 16],
+                last_fc: None,
+            },
+            GpKeySnapshotEntry {
+                app_id: 2,
+                device_id: 0x0015_8D00_0102_0304,
+                key: [0x22; 16],
+                last_fc: Some(0xDEAD_BEEF),
+            },
+        ];
+        // Debug redacts key bytes.
+        let dbg = alloc::format!("{:?}", gp_entries[0]);
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains("17, 17"));
+
+        let snap = CoordinatorSnapshot {
+            pan_id: 0x1A62,
+            extended_pan_id: 0x0012_4B00_14A5_0001,
+            ext_addr: 0x0012_4B00_14A5_0001,
+            channel: 15,
+            nwk_update_id: 1,
+            network_key: [0xAA; 16],
+            network_key_seq_num: 0,
+            outgoing_nwk_fc: 100,
+            tc_link_key: [0xBB; 16],
+            outgoing_aps_fc: 200,
+            devices: Vec::new(),
+            gp_keys: gp_entries.clone(),
+            gp_replay: Vec::new(),
+        };
+        let encoded = encode_snapshot(&snap);
+        assert_eq!(encoded.len(), snapshot_encoded_len(&snap));
+        let decoded = decode_snapshot(&encoded).unwrap();
+        assert_eq!(decoded, snap);
+        assert_eq!(decoded.gp_keys, gp_entries);
+        assert_eq!(decoded.gp_keys[0].last_fc, None);
+        assert_eq!(decoded.gp_keys[1].last_fc, Some(0xDEAD_BEEF));
+
+        // Cap at MAX_SNAPSHOT_GP_KEYS (32) when decoding more than 32 entries.
+        let mut many_snap = snap.clone();
+        many_snap.gp_keys = (0..36u64)
+            .map(|i| GpKeySnapshotEntry {
+                app_id: 0,
+                device_id: 0x1000 + i,
+                key: [i as u8; 16],
+                last_fc: Some(100 + i as u32),
+            })
+            .collect();
+        let many_blob = encode_snapshot(&many_snap);
+        let decoded_many = decode_snapshot(&many_blob).unwrap();
+        assert_eq!(decoded_many.gp_keys.len(), MAX_SNAPSHOT_GP_KEYS);
+        assert_eq!(decoded_many.gp_keys[0].device_id, 0x1000);
+        assert_eq!(decoded_many.gp_keys[31].device_id, 0x1000 + 31);
+
+        // Wrong-length TAG_GP_KEY (24 bytes instead of 25) is rejected.
+        let mut bad_snap = snap;
+        bad_snap.gp_keys.clear();
+        let mut bad_blob = encode_snapshot(&bad_snap);
+        let orig_payload_len =
+            u32::from_le_bytes([bad_blob[6], bad_blob[7], bad_blob[8], bad_blob[9]]);
+        let new_payload_len = orig_payload_len + (TLV_HEADER_LEN + 24) as u32;
+        bad_blob[6..10].copy_from_slice(&new_payload_len.to_le_bytes());
+        bad_blob.push(TAG_GP_KEY);
+        bad_blob.extend_from_slice(&24u16.to_le_bytes());
+        bad_blob.extend_from_slice(&[0u8; 24]);
+        assert_eq!(decode_snapshot(&bad_blob), Err(NvError::BackendError));
+    }
+
+    #[test]
+    fn round9_decode_snapshot_prescan_gates_undersized_device_entry() {
+        let snap = CoordinatorSnapshot {
+            pan_id: 0x1A62,
+            extended_pan_id: 0x0012_4B00_14A5_0001,
+            ext_addr: 0x0012_4B00_14A5_0001,
+            channel: 15,
+            nwk_update_id: 1,
+            network_key: [0xAA; 16],
+            network_key_seq_num: 0,
+            outgoing_nwk_fc: 100,
+            tc_link_key: [0xBB; 16],
+            outgoing_aps_fc: 200,
+            devices: Vec::new(),
+            gp_keys: Vec::new(),
+            gp_replay: Vec::new(),
+        };
+        let mut blob = encode_snapshot(&snap);
+        let orig_payload_len = u32::from_le_bytes([blob[6], blob[7], blob[8], blob[9]]);
+        // Append 1000 zero-length TAG_DEVICE_ENTRY TLVs (len < 19): pre-scan must not
+        // preallocate 1000 DeviceSnapshot slots, and decode must reject the malformed TLV.
+        let count = 1000u32;
+        let new_payload_len = orig_payload_len + count * TLV_HEADER_LEN as u32;
+        blob[6..10].copy_from_slice(&new_payload_len.to_le_bytes());
+        for _ in 0..count {
+            blob.push(TAG_DEVICE_ENTRY);
+            blob.extend_from_slice(&0u16.to_le_bytes());
+        }
+        assert_eq!(decode_snapshot(&blob), Err(NvError::BackendError));
     }
 }

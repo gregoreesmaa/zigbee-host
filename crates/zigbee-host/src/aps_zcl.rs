@@ -800,6 +800,20 @@ impl ApsDupTable {
         false
     }
 
+    /// Read-only check returning `true` if a non-expired `(src_addr, aps_counter)` entry is
+    /// present in the table at `now_us`.
+    pub fn contains(&self, src_addr: u16, aps_counter: u8, now_us: u64) -> bool {
+        if self.count == 0 {
+            return false;
+        }
+        self.slots.iter().any(|slot| {
+            slot.occupied
+                && slot.src_addr == src_addr
+                && slot.aps_counter == aps_counter
+                && now_us.saturating_sub(slot.ts_us) < self.ttl_us
+        })
+    }
+
     /// Remove all tracked entries for `src_addr` (e.g., when a device leaves or rejoins).
     pub fn remove_src(&mut self, src_addr: u16) {
         if self.count == 0 {
@@ -876,6 +890,18 @@ pub fn aes_mmo_hash(data: &[u8]) -> [u8; 16] {
     }
     block.zeroize();
     hash
+}
+
+/// Derive a 16-byte domain-separated key via `AES-MMO-128(domain || seed || ieee_le)`,
+/// zeroizing the temporary input buffer before returning.
+pub fn derive_domain_key(domain: &[u8], seed: &[u8; 32], ieee: u64) -> [u8; 16] {
+    let mut material = Vec::with_capacity(domain.len() + 32 + 8);
+    material.extend_from_slice(domain);
+    material.extend_from_slice(seed);
+    material.extend_from_slice(&ieee.to_le_bytes());
+    let key = aes_mmo_hash(&material);
+    material.zeroize();
+    key
 }
 
 /// Precomputed Key-Transport Key derived from [`ZIGBEE_ALLIANCE_09_KEY`] via
@@ -2124,8 +2150,12 @@ impl MatchDescReq {
 }
 
 /// Zero-allocation header parser for ZDO `Match_Desc_req` (`0x0006`), validating the full
-/// cluster-list framing and returning `(tsn, nwk_addr_of_interest, profile_id)`.
-pub fn parse_match_desc_req_header(bytes: &[u8]) -> Result<(u8, u16, u16), ApsZclError> {
+/// cluster-list framing and returning
+/// `(tsn, nwk_addr_of_interest, profile_id, in_cluster_bytes, out_cluster_bytes)`.
+#[allow(clippy::type_complexity)]
+pub fn parse_match_desc_req_header(
+    bytes: &[u8],
+) -> Result<(u8, u16, u16, &[u8], &[u8]), ApsZclError> {
     let (hdr, cur) = bytes
         .split_first_chunk::<6>()
         .ok_or(ApsZclError::TooShort)?;
@@ -2133,14 +2163,20 @@ pub fn parse_match_desc_req_header(bytes: &[u8]) -> Result<(u8, u16, u16), ApsZc
     let nwk_addr_of_interest = u16::from_le_bytes([hdr[1], hdr[2]]);
     let profile_id = u16::from_le_bytes([hdr[3], hdr[4]]);
     let in_cnt = usize::from(hdr[5]);
-    let (_, rest) = cur
+    let (in_cluster_bytes, rest) = cur
         .split_at_checked(in_cnt * 2)
         .ok_or(ApsZclError::TooShort)?;
     let (&out_cnt, rest) = rest.split_first().ok_or(ApsZclError::TooShort)?;
-    if rest.len() < usize::from(out_cnt) * 2 {
-        return Err(ApsZclError::TooShort);
-    }
-    Ok((tsn, nwk_addr_of_interest, profile_id))
+    let (out_cluster_bytes, _) = rest
+        .split_at_checked(usize::from(out_cnt) * 2)
+        .ok_or(ApsZclError::TooShort)?;
+    Ok((
+        tsn,
+        nwk_addr_of_interest,
+        profile_id,
+        in_cluster_bytes,
+        out_cluster_bytes,
+    ))
 }
 
 /// ZDO `Match_Desc_rsp` (`0x8006`) payload.
@@ -2326,6 +2362,37 @@ impl AddrRsp {
         buf[2..10].copy_from_slice(&ieee_addr.to_le_bytes());
         buf[10..12].copy_from_slice(&nwk_addr.to_le_bytes());
         Ok(12)
+    }
+
+    /// Zero-allocation encoder for an extended `NWK_addr_rsp` (`0x8000`) / `IEEE_addr_rsp`
+    /// (`0x8001`) with `NumAssocDev`, `StartIndex`, and `AssocDevList` into `buf`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_extended_into(
+        tsn: u8,
+        status: u8,
+        ieee_addr: u64,
+        nwk_addr: u16,
+        num_assoc_dev: u8,
+        start_index: u8,
+        assoc_dev_list: &[u16],
+        buf: &mut [u8],
+    ) -> Result<usize, ApsZclError> {
+        let total = 14 + assoc_dev_list.len() * 2;
+        if buf.len() < total {
+            return Err(ApsZclError::BufferTooSmall);
+        }
+        buf[0] = tsn;
+        buf[1] = status;
+        buf[2..10].copy_from_slice(&ieee_addr.to_le_bytes());
+        buf[10..12].copy_from_slice(&nwk_addr.to_le_bytes());
+        buf[12] = num_assoc_dev;
+        buf[13] = start_index;
+        let mut pos = 14;
+        for &short in assoc_dev_list {
+            buf[pos..pos + 2].copy_from_slice(&short.to_le_bytes());
+            pos += 2;
+        }
+        Ok(total)
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -2561,6 +2628,54 @@ impl SimpleDescRsp {
         buf[4] = desc_len as u8;
         buf[5..total].copy_from_slice(&descriptor_bytes[..desc_len]);
         Ok(total)
+    }
+
+    /// Zero-allocation encoder for `Simple_Desc_rsp` (`0x8004`) directly from borrowed descriptor
+    /// fields and cluster slices without cloning cluster lists or allocating a temporary `Vec<u8>`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_descriptor_into(
+        tsn: u8,
+        status: u8,
+        nwk_addr_of_interest: u16,
+        endpoint: u8,
+        profile_id: u16,
+        device_id: u16,
+        device_version: u8,
+        in_clusters: &[u16],
+        out_clusters: &[u16],
+        buf: &mut [u8],
+    ) -> Result<usize, ApsZclError> {
+        let in_cnt = in_clusters.len().min(u8::MAX as usize);
+        let out_cnt = out_clusters.len().min(u8::MAX as usize);
+        let desc_len = 8 + (in_cnt + out_cnt) * 2;
+        if desc_len > u8::MAX as usize {
+            return Err(ApsZclError::BufferTooSmall);
+        }
+        let total = 5 + desc_len;
+        if buf.len() < total {
+            return Err(ApsZclError::BufferTooSmall);
+        }
+        buf[0] = tsn;
+        buf[1] = status;
+        buf[2..4].copy_from_slice(&nwk_addr_of_interest.to_le_bytes());
+        buf[4] = desc_len as u8;
+        buf[5] = endpoint;
+        buf[6..8].copy_from_slice(&profile_id.to_le_bytes());
+        buf[8..10].copy_from_slice(&device_id.to_le_bytes());
+        buf[10] = device_version;
+        buf[11] = in_cnt as u8;
+        let mut pos = 12;
+        for &c in &in_clusters[..in_cnt] {
+            buf[pos..pos + 2].copy_from_slice(&c.to_le_bytes());
+            pos += 2;
+        }
+        buf[pos] = out_cnt as u8;
+        pos += 1;
+        for &c in &out_clusters[..out_cnt] {
+            buf[pos..pos + 2].copy_from_slice(&c.to_le_bytes());
+            pos += 2;
+        }
+        Ok(pos)
     }
 
     pub fn encode(&self) -> Vec<u8> {

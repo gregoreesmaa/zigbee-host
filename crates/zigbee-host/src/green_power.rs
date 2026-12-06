@@ -34,6 +34,9 @@ pub const GP_NWK_FCF_EXT_BIT: u8 = 0x80;
 /// Zigbee Green Power CCM* Security Control byte (`0x05`: `SecurityLevel = 5` ENC-MIC-32/MIC-32,
 /// `KeyId = 0`, `ExtNonce = 0`, ZGP `14-0563` §A.1.5.4.3 Table 12).
 pub const GP_CCM_SECURITY_CONTROL: u8 = 0x05;
+/// Zigbee Green Power CCM* Security Control byte for `AppId::Ieee` + `Direction::ToZgpd`
+/// (`0xC5`, ZGP `14-0563` §A.1.5.4.3 Table 12).
+pub const GP_CCM_SECURITY_CONTROL_IEEE_TO_ZGPD: u8 = 0xC5;
 
 /// Fixed capacity of [`GpReplayTable`] (`32` devices, zero heap allocations).
 pub const GP_REPLAY_CAP: usize = 32;
@@ -297,7 +300,10 @@ pub fn parse_gp_frame<'a>(
     let (src_id, src_ieee, endpoint, sec_frame_counter, mic, payload_slice) = match frame_type {
         GpFrameType::Maintenance => {
             // Per ZGP 14-0563 §A.1.4.1: Maintenance GPDFs omit SrcID/Endpoint/SecFC/MIC
-            // and carry only command_id + command_payload.
+            // and are always unsecured, carrying only command_id + command_payload.
+            if !matches!(security_level, GpSecurityLevel::NoSecurity) {
+                return Err(GpError::InvalidSecurityLevel(security_level as u8));
+            }
             if cur.is_empty() {
                 return Err(GpError::TooShort);
             }
@@ -376,6 +382,11 @@ pub fn parse_gp_frame<'a>(
 
 /// Encode the Stub NWK header of `frame` into `out`, returning header bytes written.
 fn encode_gp_header_into(frame: &GpFrame<'_>, out: &mut [u8]) -> Result<usize, GpError> {
+    if matches!(frame.frame_type, GpFrameType::Maintenance)
+        && !matches!(frame.security_level, GpSecurityLevel::NoSecurity)
+    {
+        return Err(GpError::InvalidSecurityLevel(frame.security_level as u8));
+    }
     let hdr_len = frame.header_len();
     if out.len() < hdr_len {
         return Err(GpError::BufferTooSmall);
@@ -464,7 +475,8 @@ pub fn encode_gp_frame_into(frame: &GpFrame<'_>, out: &mut [u8]) -> Result<usize
 /// Build the 13-byte Zigbee Green Power CCM* nonce (ZGP `14-0563` §A.1.5.4.3):
 /// - `AppId::SrcId`, `FromZgpd`: `[src_id_le(4), src_id_le(4), fc_le(4), 0x05]`
 /// - `AppId::SrcId`, `ToZgpd`:   `[0, 0, 0, 0, src_id_le(4), fc_le(4), 0x05]`
-/// - `AppId::Ieee`:              `[ieee_le(8), fc_le(4), 0x05]`
+/// - `AppId::Ieee`,  `FromZgpd`: `[ieee_le(8), fc_le(4), 0x05]`
+/// - `AppId::Ieee`,  `ToZgpd`:   `[ieee_le(8), fc_le(4), 0xC5]`
 pub fn build_gp_nonce(
     app_id: GpAppId,
     direction: GpDirection,
@@ -493,7 +505,10 @@ pub fn build_gp_nonce(
         }
     }
     nonce[8..12].copy_from_slice(&sec_frame_counter.to_le_bytes());
-    nonce[12] = GP_CCM_SECURITY_CONTROL;
+    nonce[12] = match (app_id, direction) {
+        (GpAppId::Ieee, GpDirection::ToZgpd) => GP_CCM_SECURITY_CONTROL_IEEE_TO_ZGPD,
+        _ => GP_CCM_SECURITY_CONTROL,
+    };
     Ok(nonce)
 }
 
@@ -511,6 +526,11 @@ pub fn encrypt_gp_frame_into(
     key: &[u8; 16],
     out: &mut [u8],
 ) -> Result<usize, GpError> {
+    if matches!(frame.frame_type, GpFrameType::Maintenance)
+        && !matches!(frame.security_level, GpSecurityLevel::NoSecurity)
+    {
+        return Err(GpError::InvalidSecurityLevel(frame.security_level as u8));
+    }
     let total_len = frame.encoded_len();
     if out.len() < total_len {
         return Err(GpError::BufferTooSmall);
@@ -799,15 +819,73 @@ impl GpReplayTable {
         self.check_and_update(frame.app_id, device_id, fc)
     }
 
+    /// Return the last accepted security frame counter for `(app_id, device_id)`, if tracked.
+    pub fn get_last_fc(&self, app_id: GpAppId, device_id: u64) -> Option<u32> {
+        self.entries
+            .iter()
+            .find(|e| e.occupied && e.app_id == app_id && e.device_id == device_id)
+            .map(|e| e.last_fc)
+    }
+
+    /// Iterate over all occupied `(app_id, device_id, last_fc)` replay entries for NV snapshot export.
+    pub fn iter_entries(&self) -> impl Iterator<Item = (GpAppId, u64, u32)> + '_ {
+        self.entries
+            .iter()
+            .filter(|e| e.occupied)
+            .map(|e| (e.app_id, e.device_id, e.last_fc))
+    }
+
+    /// Seed (or advance without regressing) the last accepted security frame counter for
+    /// `(app_id, device_id)` when restoring persisted Green Power replay state across reboot.
+    pub fn seed_last_fc(&mut self, app_id: GpAppId, device_id: u64, last_fc: u32) {
+        let mut first_free: Option<usize> = None;
+        let mut oldest_idx = 0usize;
+        let mut oldest_seq = u64::MAX;
+
+        for (i, entry) in self.entries.iter_mut().enumerate() {
+            if entry.occupied {
+                if entry.app_id == app_id && entry.device_id == device_id {
+                    if last_fc > entry.last_fc {
+                        entry.last_fc = last_fc;
+                    }
+                    self.seq = self.seq.wrapping_add(1);
+                    entry.lru_seq = self.seq;
+                    return;
+                }
+                if entry.lru_seq < oldest_seq {
+                    oldest_seq = entry.lru_seq;
+                    oldest_idx = i;
+                }
+            } else if first_free.is_none() {
+                first_free = Some(i);
+            }
+        }
+
+        let target = first_free.unwrap_or(oldest_idx);
+        if !self.entries[target].occupied {
+            self.count += 1;
+        }
+        self.seq = self.seq.wrapping_add(1);
+        self.entries[target] = GpReplayEntry {
+            app_id,
+            device_id,
+            last_fc,
+            lru_seq: self.seq,
+            occupied: true,
+        };
+    }
+
     /// Remove a tracked device entry (e.g., on decommission).
-    pub fn remove(&mut self, app_id: GpAppId, device_id: u64) {
+    /// Returns `true` if a matching entry was present and removed.
+    pub fn remove(&mut self, app_id: GpAppId, device_id: u64) -> bool {
         for entry in &mut self.entries {
             if entry.occupied && entry.app_id == app_id && entry.device_id == device_id {
                 entry.occupied = false;
                 self.count -= 1;
-                return;
+                return true;
             }
         }
+        false
     }
 
     /// Return the number of currently tracked GP devices.
@@ -1195,5 +1273,103 @@ mod tests {
             Err(GpError::MissingMacSrcIeee)
         );
         assert_eq!(out, [0xAAu8; 32]);
+    }
+
+    #[test]
+    fn gp_appid2_ieee_to_zgpd_uses_0xc5_nonce_and_roundtrips() {
+        let ieee = 0x0015_8D00_1122_3344u64;
+        let fc = 0x0000_0042u32;
+        let nonce_from =
+            build_gp_nonce(GpAppId::Ieee, GpDirection::FromZgpd, None, Some(ieee), fc).unwrap();
+        let nonce_to =
+            build_gp_nonce(GpAppId::Ieee, GpDirection::ToZgpd, None, Some(ieee), fc).unwrap();
+        assert_eq!(nonce_from[12], GP_CCM_SECURITY_CONTROL);
+        assert_eq!(nonce_to[12], GP_CCM_SECURITY_CONTROL_IEEE_TO_ZGPD);
+        assert_eq!(nonce_to[12], 0xC5);
+        assert_ne!(nonce_from, nonce_to);
+
+        let frame = GpFrame {
+            nwk_fcf: 0x8C,
+            frame_type: GpFrameType::Data,
+            auto_commissioning: false,
+            ext_nwk_fcf_present: true,
+            app_id: GpAppId::Ieee,
+            security_level: GpSecurityLevel::Encrypted4ByteFc4ByteMic,
+            security_key: true,
+            rx_after_tx: false,
+            direction: GpDirection::ToZgpd,
+            src_id: None,
+            src_ieee: Some(ieee),
+            endpoint: Some(0x02),
+            sec_frame_counter: Some(fc),
+            payload_offset: 7,
+            command_id: 0xF0,
+            command_payload: &[0x11, 0x22, 0x33],
+            mic: None,
+        };
+        let mut wire = [0u8; 64];
+        let wire_len = encrypt_gp_frame_into(&frame, &GP_TEST_KEY, &mut wire).unwrap();
+
+        let parsed = parse_gp_frame(&wire[..wire_len], Some(ieee)).unwrap();
+        assert_eq!(parsed.app_id, GpAppId::Ieee);
+        assert_eq!(parsed.direction, GpDirection::ToZgpd);
+        let mut pt = [0u8; 32];
+        let pt_len =
+            decrypt_gp_frame_into(&wire[..wire_len], &parsed, &GP_TEST_KEY, &mut pt).unwrap();
+        assert_eq!(&pt[..pt_len], &[0xF0, 0x11, 0x22, 0x33]);
+    }
+
+    #[test]
+    fn gp_parse_rejects_nonzero_security_level_on_maintenance_gpdf() {
+        // Maintenance GPDF (frame_type = 1, proto_ver = 3, ext = 1 -> 0x8D) with SecLevel 2 (0x10)
+        // and SecLevel 3 (0x18) must be rejected per ZGP 14-0563 §A.1.4.1.
+        assert_eq!(
+            parse_gp_frame(&[0x8D, 0x10, 0xE3, 0x01, 0x02], None),
+            Err(GpError::InvalidSecurityLevel(2))
+        );
+        assert_eq!(
+            parse_gp_frame(&[0x8D, 0x18, 0xE3, 0x01, 0x02], None),
+            Err(GpError::InvalidSecurityLevel(3))
+        );
+    }
+
+    #[test]
+    fn round6_gp_replay_table_get_and_seed_last_fc() {
+        let mut table = GpReplayTable::new();
+        assert_eq!(table.get_last_fc(GpAppId::SrcId, 0x1234_5678), None);
+
+        table.seed_last_fc(GpAppId::SrcId, 0x1234_5678, 500);
+        assert_eq!(table.get_last_fc(GpAppId::SrcId, 0x1234_5678), Some(500));
+        assert_eq!(table.len(), 1);
+
+        // Seeding a lower counter must not regress existing last_fc.
+        table.seed_last_fc(GpAppId::SrcId, 0x1234_5678, 100);
+        assert_eq!(table.get_last_fc(GpAppId::SrcId, 0x1234_5678), Some(500));
+
+        // Replays <= 500 are rejected; 501 is accepted and updates last_fc.
+        assert_eq!(
+            table.check_and_update(GpAppId::SrcId, 0x1234_5678, 500),
+            Err(GpError::ReplayDetected)
+        );
+        table
+            .check_and_update(GpAppId::SrcId, 0x1234_5678, 501)
+            .unwrap();
+        assert_eq!(table.get_last_fc(GpAppId::SrcId, 0x1234_5678), Some(501));
+
+        // Seeding a higher value advances last_fc.
+        table.seed_last_fc(GpAppId::SrcId, 0x1234_5678, 999);
+        assert_eq!(table.get_last_fc(GpAppId::SrcId, 0x1234_5678), Some(999));
+    }
+
+    #[test]
+    fn round8_gp_replay_table_remove_returns_bool() {
+        let mut table = GpReplayTable::new();
+        assert!(!table.remove(GpAppId::SrcId, 0x1234_5678));
+        table
+            .check_and_update(GpAppId::SrcId, 0x1234_5678, 10)
+            .unwrap();
+        assert!(table.remove(GpAppId::SrcId, 0x1234_5678));
+        assert!(table.is_empty());
+        assert!(!table.remove(GpAppId::SrcId, 0x1234_5678));
     }
 }

@@ -779,7 +779,9 @@ fn sustained_mixed_spinel_rx_and_znp_tx_churn_200_iterations() {
     assert!(spinel_frames_total >= 100);
 
     // Let all in-flight APS retries expire cleanly (paced by StormShaper) and confirm queues drain.
-    for _ in 0..48 {
+    // Relative `OnOffCmd::Toggle` commands are preserved (not superseded), so allow enough ticks
+    // for all queued/in-flight Toggle transactions to exhaust their 3 retries cleanly.
+    for _ in 0..256 {
         now_us += 1_500_000;
         ncp.tick(now_us);
         let _ = ncp.drain_spinel_tx();

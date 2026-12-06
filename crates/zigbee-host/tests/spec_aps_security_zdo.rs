@@ -691,7 +691,11 @@ fn coordinator_zdo_auto_responses_nwk_ieee_power_simple_and_mgmt_lqi_clamp() {
     let cfg = ZigbeeHostConfig::new(TEST_PAN_ID, COORD_IEEE, TEST_NWK_KEY, TEST_CHANNEL);
     let mut host = ZigbeeHost::new(cfg);
 
-    // Seed 260 neighbors (> 255) via Device_annce to verify Mgmt_Lqi_rsp clamping to 0xFF.
+    // Seed 260 neighbors (> 255) to verify Mgmt_Lqi_rsp clamping to 0xFF while respecting
+    // MAX_DEVICES (128) fail-closed NWK anti-replay. First 128 use distinct NWK aux IEEE
+    // senders; remaining 132 reuse bound router 0x1001's NWK security context with direct MAC src.
+    let helper_router_short = 0x1001u16;
+    let helper_router_ieee = 0x0015_8D00_6000_0001u64;
     for i in 0..260u16 {
         let short = 0x1000 + i;
         let ieee = 0x0015_8D00_6000_0000 + u64::from(i);
@@ -709,7 +713,60 @@ fn coordinator_zdo_auto_responses_nwk_ieee_power_simple_and_mgmt_lqi_clamp() {
         )
         .encode();
         zdo_aps.extend_from_slice(&annce.encode());
-        let rx = build_device_nwk_data_spinel(short, ieee, COORD_SHORT, COORD_SHORT, 1, &zdo_aps);
+        let rx = if usize::from(i) < 128 {
+            build_device_nwk_data_spinel(short, ieee, COORD_SHORT, COORD_SHORT, 1, &zdo_aps)
+        } else {
+            let nwk_hdr = NwkHeader {
+                frame_ctrl: NwkFrameControl::data_secured(),
+                dst_addr: COORD_SHORT,
+                src_addr: helper_router_short,
+                radius: 10,
+                seq_num: (i & 0xFF) as u8,
+                dst_ieee: None,
+                src_ieee: None,
+                multicast_ctrl: None,
+                source_route: None,
+            };
+            let aux = NwkAuxSecHeader::network_key(u32::from(i) + 10, helper_router_ieee, 0);
+            let enc_nwk = encrypt_nwk_frame(&nwk_hdr, &aux, &zdo_aps, &TEST_NWK_KEY).unwrap();
+            let mut psdu = [0u8; MAX_PSDU_LEN];
+            let psdu_len = build_frame(
+                &FrameBuilder {
+                    fcf: FrameControl {
+                        frame_type: FrameType::Data,
+                        security_enabled: false,
+                        frame_pending: false,
+                        ack_request: true,
+                        pan_id_compression: true,
+                        seq_num_suppression: false,
+                        ie_present: false,
+                        dst_addr_mode: AddrMode::Short,
+                        frame_version: FrameVersion::Ieee2003,
+                        src_addr_mode: AddrMode::Short,
+                    },
+                    seq_num: Some((i & 0xFF) as u8),
+                    dst_pan_id: Some(TEST_PAN_ID),
+                    dst_addr: Addr::Short(COORD_SHORT),
+                    src_pan_id: None,
+                    src_addr: Addr::Short(short),
+                    aux_security: None,
+                    header_ies: &[],
+                    payload: &enc_nwk,
+                },
+                &mut psdu,
+            )
+            .unwrap();
+            let sp = SpinelFrame {
+                header: SpinelHeader::new(Iid::Zigbee, 0),
+                cmd: SpinelCmd::PropValueIs,
+                prop: Some(SpinelProp::StreamRaw),
+                payload: &psdu[..psdu_len],
+            };
+            let mut raw = vec![0u8; psdu_len + 16];
+            let sp_len = encode_spinel_frame(&sp, &mut raw).unwrap();
+            raw.truncate(sp_len);
+            raw
+        };
         host.handle_spinel_rx(&rx, 1_000 + u64::from(i))
             .expect("Device_annce accepted");
     }
@@ -864,7 +921,8 @@ fn coordinator_zdo_auto_responses_nwk_ieee_power_simple_and_mgmt_lqi_clamp() {
     assert_eq!(simple_bad.nwk_addr_of_interest, COORD_SHORT);
     assert!(simple_bad.descriptor.is_none());
 
-    // 4.5 Mgmt_Lqi_req (0x0031): 260 neighbors clamped to 0xFF, paginated in 2-entry slices
+    // 4.5 Mgmt_Lqi_req (0x0031): 260 router announcements cap NeighborTable at MAX_NEIGHBORS (256),
+    // evicting the 4 oldest routers (0x1000..=0x1003), clamped to 0xFF, paginated in 2-entry slices
     let lqi_page0 = MgmtLqiRsp::parse(&send_zdo(
         ZDO_MGMT_LQI_REQ,
         17,
@@ -877,8 +935,8 @@ fn coordinator_zdo_auto_responses_nwk_ieee_power_simple_and_mgmt_lqi_clamp() {
     assert_eq!(lqi_page0.neighbor_table_entries, u8::MAX);
     assert_eq!(lqi_page0.start_index, 0);
     assert_eq!(lqi_page0.entries.len(), MGMT_LQI_MAX_ENTRIES_PER_RSP);
-    assert_eq!(lqi_page0.entries[0].network_addr, 0x1000);
-    assert_eq!(lqi_page0.entries[1].network_addr, 0x1001);
+    assert_eq!(lqi_page0.entries[0].network_addr, 0x1004);
+    assert_eq!(lqi_page0.entries[1].network_addr, 0x1005);
 
     let lqi_page1 = MgmtLqiRsp::parse(&send_zdo(
         ZDO_MGMT_LQI_REQ,
@@ -890,8 +948,8 @@ fn coordinator_zdo_auto_responses_nwk_ieee_power_simple_and_mgmt_lqi_clamp() {
     assert_eq!(lqi_page1.neighbor_table_entries, u8::MAX);
     assert_eq!(lqi_page1.start_index, 2);
     assert_eq!(lqi_page1.entries.len(), MGMT_LQI_MAX_ENTRIES_PER_RSP);
-    assert_eq!(lqi_page1.entries[0].network_addr, 0x1002);
-    assert_eq!(lqi_page1.entries[1].network_addr, 0x1003);
+    assert_eq!(lqi_page1.entries[0].network_addr, 0x1006);
+    assert_eq!(lqi_page1.entries[1].network_addr, 0x1007);
 }
 
 // ============================================================================
@@ -915,6 +973,11 @@ fn make_test_snapshot(device_count: u16) -> CoordinatorSnapshot {
             incoming_nwk_fc: 10_000 + u32::from(i) * 7,
             incoming_aps_fc: 2_000 + u32::from(i) * 3,
             link_key,
+            has_nwk_fc: true,
+            has_aps_fc: true,
+            is_end_device: false,
+            rx_on_when_idle: true,
+            end_device_timeout_idx: None,
         });
     }
     CoordinatorSnapshot {
@@ -929,6 +992,8 @@ fn make_test_snapshot(device_count: u16) -> CoordinatorSnapshot {
         tc_link_key: ZIGBEE_ALLIANCE_09_KEY,
         outgoing_aps_fc: 78_901,
         devices,
+        gp_keys: Vec::new(),
+        gp_replay: Vec::new(),
     }
 }
 
