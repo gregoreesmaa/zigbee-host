@@ -481,8 +481,8 @@ fn multipan_compact_unicast_nonce_and_trimmed_stream_raw_tx_meta() {
     boot_and_form(&mut ncp);
 
     assert!(
-        ncp.host().unwrap().config().compact_unicast_nonce,
-        "FormNetwork must enable compact_unicast_nonce"
+        !ncp.host().unwrap().config().compact_unicast_nonce,
+        "Zigbee PRO §4.3.1.1 requires ExtendedNonce = 1 on NWK-layer secured frames"
     );
 
     // Send a broadcast (ack_req == false) and check 3-byte trimmed trailer `[0, 4, 0]` + TID=0.

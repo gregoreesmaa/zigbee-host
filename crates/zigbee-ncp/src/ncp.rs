@@ -884,7 +884,9 @@ impl<N: NvStore> ZigbeeNcp<N> {
         let mut cfg = ZigbeeHostConfig::new(pan_id, coord_ieee, key, channel);
         cfg.extended_pan_id = ext_pan_u64;
         cfg.tclk_rng_seed = self.tclk_seed;
-        cfg.compact_unicast_nonce = true;
+        // Zigbee PRO (05-3474-22 §4.3.1.1): NWK-layer secured frames SHALL set
+        // ExtendedNonce = 1 (only APS security permits ExtendedNonce = 0).
+        cfg.compact_unicast_nonce = false;
         cfg.initial_nwk_frame_counter = self.init_nwk_fc.max(safe_persisted_nwk_fc).max(1);
         cfg.initial_aps_frame_counter = self.init_aps_fc.max(safe_persisted_aps_fc).max(1);
 
