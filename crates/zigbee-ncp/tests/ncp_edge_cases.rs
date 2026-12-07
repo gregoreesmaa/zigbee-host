@@ -451,7 +451,10 @@ fn sys_reset_req_emits_soft_reset_iid_and_reset_ind_and_allows_clean_reformation
         .expect("missing BDB_COMMISSIONING_NOTIFICATION on re-formation");
     let decoded_bdb = AppCnfBdbCommissioningNotification::decode(&bdb_notif.payload).unwrap();
     assert_eq!(decoded_bdb.status, ZnpStatus::Success.as_u8());
-    assert_eq!(decoded_bdb.commissioning_mode, bdb_mode::NETWORK_FORMATION);
+    assert_eq!(
+        decoded_bdb.commissioning_mode,
+        zigbee_znp::bdb_notif_mode::FORMATION
+    );
 
     // Verify Spinel IID 1 radio setup emitted with new channel 20.
     let reform_spinel = ncp.drain_spinel_tx();

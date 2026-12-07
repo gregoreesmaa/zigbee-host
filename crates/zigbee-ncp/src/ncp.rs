@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 use ieee802154_core::frame::MAX_PSDU_LEN;
 use ieee802154_core::spinel::{
     decode_spinel_frame, decode_stream_raw_rx, decode_uint21, encode_spinel_frame, Iid, SpinelCmd,
-    SpinelFrame, SpinelHeader, SpinelProp,
+    SpinelFrame, SpinelHeader, SpinelProp, SPINEL_MD_FLAG_BAD_FCS, SPINEL_MD_FLAG_TX,
 };
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
@@ -40,7 +40,9 @@ use zigbee_znp::{
 };
 
 use crate::zstack_mt_swra198::mt_af::handle_send_af_data;
-use crate::zstack_mt_swra198::mt_gp::{sniff_zcl_gp_commissioning_mode, GpKeyId, MAX_GP_KEYS};
+use crate::zstack_mt_swra198::mt_gp::{
+    sniff_zcl_gp_commissioning_mode, GpKeyEntry, GpKeyId, MAX_GP_KEYS,
+};
 use crate::zstack_mt_swra198::mt_zdo::{handle_send_zdo, SendZdoOutcome};
 
 /// Default fallback 128-bit Zigbee network key when the host forms a network
@@ -311,8 +313,10 @@ pub struct ZigbeeNcp<N: NvStore> {
     init_nwk_fc: u32,
     init_aps_fc: u32,
     pub(crate) gp_replay: Option<Box<GpReplayTable>>,
-    pub(crate) gp_keys: Vec<(GpKeyId, Zeroizing<[u8; 16]>)>,
+    pub(crate) gp_keys: Vec<GpKeyEntry>,
     pub(crate) gp_commissioning_until_us: Option<u64>,
+    pub(crate) gp_commissioning_exit_on_pairing: bool,
+    pub(crate) gp_unverified_dedup: Vec<(GpAppId, u64, u8, u32, u64)>,
     pending_af_confirms: Vec<PendingAfConfirm>,
 }
 
@@ -360,6 +364,8 @@ impl<N: NvStore> ZigbeeNcp<N> {
             gp_replay: None,
             gp_keys: Vec::new(),
             gp_commissioning_until_us: None,
+            gp_commissioning_exit_on_pairing: false,
+            gp_unverified_dedup: Vec::new(),
             pending_af_confirms: Vec::new(),
         }
     }
@@ -798,6 +804,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 let gp_keys = &mut self.gp_keys;
                 let gp_replay = &mut self.gp_replay;
                 let gp_commissioning_until_us = &mut self.gp_commissioning_until_us;
+                let gp_commissioning_exit_on_pairing = &mut self.gp_commissioning_exit_on_pairing;
                 let pending_install_codes = &mut self.pending_install_codes;
                 let zdo_tsn = &mut self.zdo_tsn;
                 let use_ot_meta = self.use_ot_stream_raw_meta;
@@ -1124,6 +1131,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                                     gp_keys,
                                     gp_replay,
                                     gp_commissioning_until_us,
+                                    gp_commissioning_exit_on_pairing,
                                     spinel_tx,
                                     use_ot_meta,
                                     interpan_channel,
@@ -1167,6 +1175,9 @@ impl<N: NvStore> ZigbeeNcp<N> {
                                     now_us,
                                 ) {
                                     SendZdoOutcome::LocalRsp(cmd1, rsp_payload) => {
+                                        if cmd1 == zdo_cmd::MGMT_LEAVE_RSP {
+                                            sent_spinel = true;
+                                        }
                                         local_zdo_rsp = Some((cmd1, rsp_payload));
                                     }
                                     SendZdoOutcome::SentRf {
@@ -1342,6 +1353,11 @@ impl<N: NvStore> ZigbeeNcp<N> {
             if sp.cmd == SpinelCmd::PropValueIs {
                 match decode_stream_raw_rx(sp.payload) {
                     Ok((p, meta)) if p.len() >= 3 && p.len() <= MAX_PSDU_LEN => {
+                        if (meta.flags & (SPINEL_MD_FLAG_TX | SPINEL_MD_FLAG_BAD_FCS)) != 0
+                            || meta.rx_error != 0
+                        {
+                            return Ok(None);
+                        }
                         (p, Some(meta.lqi), meta.rssi)
                     }
                     _ => (sp.payload, None, 0),
@@ -1375,6 +1391,14 @@ impl<N: NvStore> ZigbeeNcp<N> {
         }
 
         // Translate `HostEvent` into ZNP AREQ indications + Trust Center actions.
+        let aps_sec_event = aps_meta.as_ref().is_some_and(|m| m.security_use)
+            || matches!(
+                event,
+                HostEvent::UpdateDevice { .. }
+                    | HostEvent::TclkRequested { .. }
+                    | HostEvent::TclkVerified { .. }
+                    | HostEvent::TclkVerifyFailed { .. }
+            );
         self.handle_host_event(&event, now_us, rx_lqi, rx_rssi, aps_meta);
         self.drain_canceled_aps_confirms_to_af_confirms();
         if let Some(host) = self.host.as_mut() {
@@ -1382,7 +1406,11 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 self.snapshot_dirty = true;
             }
             if host.take_rx_fc_dirty() {
-                self.rx_fc_snapshot_dirty = true;
+                if aps_sec_event {
+                    self.snapshot_dirty = true;
+                } else {
+                    self.rx_fc_snapshot_dirty = true;
+                }
             }
         }
         self.maybe_persist_host_fc(now_us);
@@ -1621,6 +1649,8 @@ impl<N: NvStore> ZigbeeNcp<N> {
                     self.gp_replay = None;
                     self.gp_keys.clear();
                     self.gp_commissioning_until_us = None;
+                    self.gp_commissioning_exit_on_pairing = false;
+                    self.gp_unverified_dedup.clear();
                     if clear_state {
                         self.group_members.clear();
                     }
@@ -1643,6 +1673,8 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 self.gp_replay = None;
                 self.gp_keys.clear();
                 self.gp_commissioning_until_us = None;
+                self.gp_commissioning_exit_on_pairing = false;
+                self.gp_unverified_dedup.clear();
                 self.pending_af_confirms.clear();
                 self.push_spinel_soft_reset_iid();
             }
@@ -1865,6 +1897,8 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 self.gp_keys.clear();
                 self.gp_replay = None;
                 self.gp_commissioning_until_us = None;
+                self.gp_commissioning_exit_on_pairing = false;
+                self.gp_unverified_dedup.clear();
                 for entry in snap.gp_keys.iter().take(MAX_GP_KEYS) {
                     let key_id = match entry.app_id {
                         0x00 if entry.device_id != 0 && entry.device_id <= u64::from(u32::MAX) => {
@@ -1878,12 +1912,21 @@ impl<N: NvStore> ZigbeeNcp<N> {
                     };
                     if let Some(key_id) = key_id {
                         if entry.key != [0u8; 16] {
-                            if let Some((_, existing)) =
-                                self.gp_keys.iter_mut().find(|(id, _)| *id == key_id)
-                            {
-                                **existing = entry.key;
+                            let default_key_type = if bool::from(entry.key.ct_eq(&key[..])) {
+                                1
                             } else {
-                                self.gp_keys.push((key_id, Zeroizing::new(entry.key)));
+                                4
+                            };
+                            if let Some(existing) = self.gp_keys.iter_mut().find(|e| e.id == key_id)
+                            {
+                                *existing.key = entry.key;
+                                existing.sec_key_type = default_key_type;
+                            } else {
+                                self.gp_keys.push(GpKeyEntry {
+                                    id: key_id,
+                                    key: Zeroizing::new(entry.key),
+                                    sec_key_type: default_key_type,
+                                });
                             }
                             if let Some(last_fc) = entry.last_fc {
                                 let (gp_app_id, dev_id, ep) = key_id.to_app_device_and_ep();
@@ -1927,6 +1970,8 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 self.gp_replay = None;
                 self.gp_keys.clear();
                 self.gp_commissioning_until_us = None;
+                self.gp_commissioning_exit_on_pairing = false;
+                self.gp_unverified_dedup.clear();
             }
             for sub_id in 0u16..256 {
                 let mut buf = [0u8; 11];
@@ -2373,6 +2418,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                     if *cluster_id == zigbee_host::CLUSTER_GREEN_POWER {
                         sniff_zcl_gp_commissioning_mode(
                             &mut self.gp_commissioning_until_us,
+                            &mut self.gp_commissioning_exit_on_pairing,
                             payload,
                             now_us,
                         );
@@ -2465,8 +2511,8 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 .gp_keys
                 .iter()
                 .take(MAX_GP_KEYS)
-                .map(|(id, key)| {
-                    let (app_id, device_id, endpoint, gp_app_id) = match *id {
+                .map(|entry| {
+                    let (app_id, device_id, endpoint, gp_app_id) = match entry.id {
                         GpKeyId::SrcId(src_id) => (0x00, u64::from(src_id), 0u8, GpAppId::SrcId),
                         GpKeyId::Ieee { ieee, endpoint } => (0x02, ieee, endpoint, GpAppId::Ieee),
                     };
@@ -2478,7 +2524,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                         app_id,
                         device_id,
                         endpoint,
-                        key: **key,
+                        key: *entry.key,
                         last_fc,
                     }
                 })

@@ -883,7 +883,7 @@ fn nv_boundary_znp_osal_wire_commands() {
         0
     );
 
-    // 3. Delete nonexistent NV item -> NvOperFailed.
+    // 3. Delete nonexistent NV item -> NvItemUninit (SWRA198 §3.8.1.25).
     ncp.feed_znp_bytes(
         &SysOsalNvDeleteReq {
             id: TEST_NV_ID,
@@ -894,7 +894,7 @@ fn nv_boundary_znp_osal_wire_commands() {
         3_000,
     );
     let rsp = decode_znp_frames(&ncp.drain_znp_tx());
-    assert_eq!(rsp[0].payload, &[ZnpStatus::NvOperFailed.as_u8()]);
+    assert_eq!(rsp[0].payload, &[ZnpStatus::NvItemUninit.as_u8()]);
 
     // 4. Write 0-byte NV value -> Success; read back -> Success + empty value; length -> 0.
     ncp.feed_znp_bytes(

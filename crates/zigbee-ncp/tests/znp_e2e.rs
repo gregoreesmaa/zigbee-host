@@ -328,7 +328,10 @@ fn z2m_zstack_boot_and_commissioning_flow() {
         .expect("missing BDB_COMMISSIONING_NOTIFICATION");
     let bdb_notif = AppCnfBdbCommissioningNotification::decode(&bdb_notif_frame.payload).unwrap();
     assert_eq!(bdb_notif.status, ZnpStatus::Success.as_u8());
-    assert_eq!(bdb_notif.commissioning_mode, bdb_mode::NETWORK_FORMATION);
+    assert_eq!(
+        bdb_notif.commissioning_mode,
+        zigbee_znp::bdb_notif_mode::FORMATION
+    );
 
     // Verify Spinel IID 1 radio config frames emitted on FormNetwork
     let props: Vec<Option<SpinelProp>> = spinel_frames
