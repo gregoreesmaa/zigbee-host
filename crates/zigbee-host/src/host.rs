@@ -4331,14 +4331,16 @@ impl ZigbeeHost {
                     return Err(err);
                 }
                 Err(err) => {
-                    let code = Self::aps_cmd_err_code(&err);
-                    self.record_tclk_diag(
-                        DIAG_APS_CMD_ERR,
-                        0x80 | code,
-                        src_addr,
-                        (u16::from(cmd_id) << 8) | u16::from(aps.aps_counter),
-                        now_us,
-                    );
+                    if cmd_id != APS_CMD_UPDATE_DEVICE {
+                        let code = Self::aps_cmd_err_code(&err);
+                        self.record_tclk_diag(
+                            DIAG_APS_CMD_ERR,
+                            0x80 | code,
+                            src_addr,
+                            (u16::from(cmd_id) << 8) | u16::from(aps.aps_counter),
+                            now_us,
+                        );
+                    }
                     return Err(err);
                 }
             };
@@ -4382,14 +4384,16 @@ impl ZigbeeHost {
             ) {
                 Ok(res) => res,
                 Err(err) => {
-                    let code = Self::aps_cmd_err_code(&err);
-                    self.record_tclk_diag(
-                        DIAG_APS_CMD_ERR,
-                        code,
-                        src_addr,
-                        (u16::from(cmd_id) << 8) | u16::from(aps.aps_counter),
-                        now_us,
-                    );
+                    if cmd_id != APS_CMD_UPDATE_DEVICE {
+                        let code = Self::aps_cmd_err_code(&err);
+                        self.record_tclk_diag(
+                            DIAG_APS_CMD_ERR,
+                            code,
+                            src_addr,
+                            (u16::from(cmd_id) << 8) | u16::from(aps.aps_counter),
+                            now_us,
+                        );
+                    }
                     return Err(err);
                 }
             };
