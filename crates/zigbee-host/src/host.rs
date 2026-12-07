@@ -2008,8 +2008,10 @@ impl ZigbeeHost {
         let hdr_len = ApsHeader::command(aps_cnt, false, true).try_encode_into(&mut aps_buf)?;
         let confirm_bytes = confirm.encode();
         aps_buf[hdr_len..hdr_len + confirm_bytes.len()].copy_from_slice(&confirm_bytes);
-        let frame = self.build_encrypted_nwk_data_spinel(
+        let frame = self.build_encrypted_nwk_data_spinel_with_ieee(
             src_short,
+            Some(cmd.src_ieee),
+            Some(self.config.ext_addr),
             true,
             &aps_buf[..hdr_len + confirm_bytes.len()],
         )?;
@@ -4582,8 +4584,10 @@ impl ZigbeeHost {
                         ApsHeader::command(aps_cnt, false, true).try_encode_into(&mut aps_buf)?;
                     let confirm_bytes = confirm.encode();
                     aps_buf[hdr_len..hdr_len + confirm_bytes.len()].copy_from_slice(&confirm_bytes);
-                    let confirm_frame = self.build_encrypted_nwk_data_spinel(
+                    let confirm_frame = self.build_encrypted_nwk_data_spinel_with_ieee(
                         src_addr,
+                        Some(verify.src_ieee),
+                        Some(self.config.ext_addr),
                         true,
                         &aps_buf[..hdr_len + confirm_bytes.len()],
                     )?;
@@ -5918,6 +5922,26 @@ impl ZigbeeHost {
         aps_payload: &[u8],
         out: &mut [u8],
     ) -> Result<usize, HostError> {
+        self.build_encrypted_nwk_data_spinel_with_ieee_into(
+            nwk_dst,
+            None,
+            None,
+            is_unicast,
+            aps_payload,
+            out,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_encrypted_nwk_data_spinel_with_ieee_into(
+        &mut self,
+        nwk_dst: u16,
+        dst_ieee: Option<u64>,
+        src_ieee: Option<u64>,
+        is_unicast: bool,
+        aps_payload: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, HostError> {
         let nwk_seq = self.alloc_nwk_seq();
         let nwk_fc = self.alloc_nwk_frame_counter()?;
 
@@ -5928,6 +5952,8 @@ impl ZigbeeHost {
         };
         let mut nwk_fcf = NwkFrameControl::data_secured();
         nwk_fcf.source_route = sr_relays.is_some();
+        nwk_fcf.dst_ieee = dst_ieee.is_some();
+        nwk_fcf.src_ieee = src_ieee.is_some();
         if !is_unicast || sr_relays.is_some() {
             nwk_fcf.discover_route = NwkDiscoverRoute::Suppress;
         }
@@ -5946,8 +5972,8 @@ impl ZigbeeHost {
             src_addr: COORDINATOR_SHORT_ADDR,
             radius: 30,
             seq_num: nwk_seq,
-            dst_ieee: None,
-            src_ieee: None,
+            dst_ieee,
+            src_ieee,
             multicast_ctrl: None,
             source_route: None,
         };
@@ -5999,6 +6025,26 @@ impl ZigbeeHost {
         let mut buf = [0u8; 3 + MAX_PSDU_LEN];
         let len =
             self.build_encrypted_nwk_data_spinel_into(nwk_dst, is_unicast, aps_payload, &mut buf)?;
+        Ok(buf[..len].to_vec())
+    }
+
+    fn build_encrypted_nwk_data_spinel_with_ieee(
+        &mut self,
+        nwk_dst: u16,
+        dst_ieee: Option<u64>,
+        src_ieee: Option<u64>,
+        is_unicast: bool,
+        aps_payload: &[u8],
+    ) -> Result<Vec<u8>, HostError> {
+        let mut buf = [0u8; 3 + MAX_PSDU_LEN];
+        let len = self.build_encrypted_nwk_data_spinel_with_ieee_into(
+            nwk_dst,
+            dst_ieee,
+            src_ieee,
+            is_unicast,
+            aps_payload,
+            &mut buf,
+        )?;
         Ok(buf[..len].to_vec())
     }
 

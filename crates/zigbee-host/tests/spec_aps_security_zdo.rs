@@ -1363,7 +1363,17 @@ fn bdb_tclk_retries_not_suppressed_by_aps_dup_table_and_recorded_in_diag() {
     );
     let vtx2 = host.tick(1_300_000);
     assert_eq!(vtx2.len(), 2);
-    let (_, confirm_payload) = decode_outgoing_nwk(&vtx2[1]);
+    let (confirm_nwk_hdr, confirm_payload) = decode_outgoing_nwk(&vtx2[1]);
+    assert_eq!(
+        confirm_nwk_hdr.src_ieee,
+        Some(COORD_IEEE),
+        "Confirm-Key must include NWK src_ieee so multi-hop joiners can verify Trust Center origin"
+    );
+    assert_eq!(
+        confirm_nwk_hdr.dst_ieee,
+        Some(dev_ieee),
+        "Confirm-Key must include NWK dst_ieee"
+    );
     let (_, confirm_hdr_len) = ApsHeader::parse(&confirm_payload).expect("confirm hdr");
     let confirm = ConfirmKeyCommand::parse(&confirm_payload[confirm_hdr_len..]).expect("confirm");
     assert_eq!(confirm.status, APS_STATUS_SUCCESS);
