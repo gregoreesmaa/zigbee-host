@@ -104,11 +104,14 @@ impl ZigbeeHost {
     /// Export all per-device incoming NWK security frame counters `(source_ieee, frame_counter)`
     /// for NV persistence across coordinator restarts (sorted by IEEE address).
     pub fn export_incoming_frame_counters(&self) -> Vec<(u64, u32)> {
-        self.devices
+        let mut out: Vec<(u64, u32)> = self
+            .devices
             .iter()
             .filter(|(_, rec)| rec.has_nwk_fc())
             .map(|(&ieee, rec)| (ieee, rec.incoming_nwk_fc))
-            .collect()
+            .collect();
+        out.sort_unstable_by_key(|&(ieee, _)| ieee);
+        out
     }
 
     /// Restore per-device incoming NWK security frame counters from NV storage so anti-replay
@@ -127,11 +130,14 @@ impl ZigbeeHost {
     /// Export all per-device incoming APS security frame counters `(source_ieee, frame_counter)`
     /// for NV persistence across coordinator restarts (sorted by IEEE address).
     pub fn export_incoming_aps_frame_counters(&self) -> Vec<(u64, u32)> {
-        self.devices
+        let mut out: Vec<(u64, u32)> = self
+            .devices
             .iter()
             .filter(|(_, rec)| rec.has_aps_fc())
             .map(|(&ieee, rec)| (ieee, rec.incoming_aps_fc))
-            .collect()
+            .collect();
+        out.sort_unstable_by_key(|&(ieee, _)| ieee);
+        out
     }
 
     /// Restore per-device incoming APS security frame counters from NV storage so APS anti-replay
@@ -150,7 +156,7 @@ impl ZigbeeHost {
     /// Export a versioned [`CoordinatorSnapshot`] of all persistent coordinator state and device
     /// table entries (sorted by IEEE address) for NV storage.
     pub fn export_snapshot(&self) -> CoordinatorSnapshot {
-        let devices = self
+        let mut devices: Vec<DeviceSnapshotEntry> = self
             .devices
             .iter()
             .map(|(&ieee_addr, rec)| {
@@ -178,6 +184,7 @@ impl ZigbeeHost {
                 }
             })
             .collect();
+        devices.sort_unstable_by_key(|d| d.ieee_addr);
 
         CoordinatorSnapshot {
             pan_id: self.config.pan_id,
@@ -210,7 +217,12 @@ impl ZigbeeHost {
         self.config.network_key = snap.network_key;
         self.config.network_key_seq_num = snap.network_key_seq_num;
         self.nwk_cipher = Aes128::new(&self.config.network_key);
-        self.prev_nwk_incoming_fc.clear();
+        self.clear_previous_network_key();
+        self.pending_tclk_keys.clear();
+        for slot in self.tclk_cipher_cache.iter_mut() {
+            *slot = None;
+        }
+        self.tclk_cipher_cache_next = 0;
 
         let safe_nwk_fc = snap.outgoing_nwk_fc.saturating_add(SNAPSHOT_FC_SAFETY_JUMP);
         let safe_aps_fc = snap.outgoing_aps_fc.saturating_add(SNAPSHOT_FC_SAFETY_JUMP);

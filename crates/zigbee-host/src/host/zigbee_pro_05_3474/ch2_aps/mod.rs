@@ -18,7 +18,7 @@ use crate::aps_zcl::{
     CLUSTER_ON_OFF, PROFILE_HA, PROFILE_ZDO, ZCL_CMD_READ_ATTRIBUTES_RESPONSE,
     ZCL_CMD_REPORT_ATTRIBUTES,
 };
-use crate::host::bdb_13_0402::sec10_tclk::DIAG_APS_CMD_ERR;
+use crate::host::bdb_13_0402::sec10_tclk::{DIAG_APS_CMD_ERR, DIAG_CONFIRM_KEY_ACK};
 use crate::host::{
     HostError, HostEvent, RxApsMeta, ZigbeeHost, APS_FRAG_MAX_BLOCKS, APS_FRAG_MAX_PAYLOAD,
     APS_FRAG_TTL_US, COORDINATOR_SHORT_ADDR, DEV_FLAG_HAS_APS_FC,
@@ -49,6 +49,16 @@ impl ZigbeeHost {
         let (aps, aps_len) = ApsHeader::parse(nwk_payload)?;
 
         if aps.frame_type == ApsFrameType::Ack {
+            if self.last_confirm_key == Some((src_addr, aps.aps_counter)) {
+                self.last_confirm_key = None;
+                self.record_tclk_diag(
+                    DIAG_CONFIRM_KEY_ACK,
+                    u8::from(aps.ack_format),
+                    src_addr,
+                    u16::from(aps.aps_counter),
+                    now_us,
+                );
+            }
             let matched = if !aps.ack_format {
                 match (aps.cluster_id, aps.src_endpoint, aps.dst_endpoint) {
                     (Some(cluster_id), Some(src_ep), Some(dst_ep)) => {

@@ -24,7 +24,7 @@ use crate::host::{
     HostError, HostEvent, RxApsMeta, ZigbeeHost, COORDINATOR_SHORT_ADDR, DEV_FLAG_HAS_APS_FC,
     MAX_PENDING_TCLK,
 };
-use crate::nwk::NwkHeader;
+use crate::nwk::{NwkHeader, ZigbeeKeyType};
 
 pub(in crate::host) const TCLK_CIPHER_CACHE_CAP: usize = 4;
 /// Capacity of the compact TCLK / join / APS-command diagnostic ring buffer.
@@ -35,7 +35,8 @@ pub(in crate::host) const TCLK_DIAG_RING_CAP: usize = 24;
 pub(in crate::host) struct TclkDiagEvent {
     /// Event kind:
     /// 1=NodeDescReq0, 2=ReqKeyRx, 3=TxTransportTclk, 4=VerifyKeyOk,
-    /// 5=VerifyKeyFail, 6=ApsCmdErr, 7=DevLeave, 8=AssocJoin, 9=ApsCmdDup.
+    /// 5=VerifyKeyFail, 6=ApsCmdErr, 7=DevLeave, 8=AssocJoin, 9=ApsCmdDup,
+    /// 10=ConfirmKeyAck.
     kind: u8,
     /// Event-specific flags or error code.
     detail: u8,
@@ -56,6 +57,7 @@ pub(in crate::host) const DIAG_APS_CMD_ERR: u8 = 6;
 pub(in crate::host) const DIAG_DEV_LEAVE: u8 = 7;
 pub(in crate::host) const DIAG_ASSOC_JOIN: u8 = 8;
 pub(in crate::host) const DIAG_APS_CMD_DUP: u8 = 9;
+pub(in crate::host) const DIAG_CONFIRM_KEY_ACK: u8 = 10;
 
 impl ZigbeeHost {
     #[inline]
@@ -273,6 +275,7 @@ impl ZigbeeHost {
                 full_aps_frame,
                 aps_hdr_len,
                 cipher,
+                ZigbeeKeyType::DataKey,
                 Some(device_ieee),
                 out_plaintext,
             )
@@ -281,6 +284,7 @@ impl ZigbeeHost {
                 full_aps_frame,
                 aps_hdr_len,
                 &self.well_known_data_cipher,
+                ZigbeeKeyType::DataKey,
                 Some(device_ieee),
                 out_plaintext,
             )
@@ -387,6 +391,7 @@ impl ZigbeeHost {
                     rec.link_key = Some(*promoted);
                     rec.incoming_aps_fc = 0;
                     rec.flags &= !DEV_FLAG_HAS_APS_FC;
+                    self.rx_fc_dirty = true;
                     self.invalidate_tclk_cipher_cache(cmd.src_ieee);
                 } else {
                     verified = false;
@@ -405,6 +410,7 @@ impl ZigbeeHost {
             .then(|| self.device_custom_link_key_ref(cmd.src_ieee).copied())
             .flatten()
         {
+            self.last_confirm_key = Some((src_short, aps_cnt));
             let tclk = Zeroizing::new(tclk);
             let aps_fc = self.alloc_aps_frame_counter()?;
             let aps_bytes =

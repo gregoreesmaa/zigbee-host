@@ -1568,6 +1568,7 @@ pub fn decrypt_aps_command_payload_with_cipher_into(
     full_aps_frame: &[u8],
     aps_hdr_len: usize,
     cipher: &Aes128,
+    expected_key_type: ZigbeeKeyType,
     fallback_src_ieee: Option<u64>,
     out_plaintext: &mut [u8],
 ) -> Result<(u32, usize), ApsZclError> {
@@ -1575,9 +1576,9 @@ pub fn decrypt_aps_command_payload_with_cipher_into(
         return Err(ApsZclError::TooShort);
     }
     let (aux, aux_len) = NwkAuxSecHeader::parse(&full_aps_frame[aps_hdr_len..])?;
-    if aux.key_type == ZigbeeKeyType::NetworkKey {
+    if aux.key_type == ZigbeeKeyType::NetworkKey || aux.key_type != expected_key_type {
         return Err(ApsZclError::Nwk(NwkError::InvalidKeyType(
-            ZigbeeKeyType::NetworkKey as u8,
+            aux.key_type as u8,
         )));
     }
     let body_start = aps_hdr_len
@@ -1662,6 +1663,7 @@ pub fn decrypt_aps_command_payload_into(
         full_aps_frame,
         aps_hdr_len,
         &cipher,
+        aux.key_type,
         fallback_src_ieee,
         out_plaintext,
     )

@@ -109,11 +109,13 @@ impl RouteDiscoveryTable {
 #[inline]
 pub(in crate::host) const fn lqi_to_link_cost(lqi: u8) -> u8 {
     match lqi {
-        200..=255 => 1,
-        160..=199 => 2,
-        120..=159 => 3,
-        80..=119 => 5,
-        _ => 7,
+        193..=255 => 1,
+        129..=192 => 2,
+        97..=128 => 3,
+        65..=96 => 4,
+        33..=64 => 5,
+        17..=32 => 6,
+        0..=16 => 7,
     }
 }
 
@@ -336,6 +338,10 @@ impl ZigbeeHost {
         {
             self.source_routes
                 .insert_slice(src_addr, &relays[..count], now_us);
+            for i in 0..count {
+                self.source_routes
+                    .insert_slice(relays[i], &relays[i + 1..count], now_us);
+            }
         }
 
         Ok(())
@@ -429,10 +435,10 @@ impl ZigbeeHost {
             && reply.responder_addr != COORDINATOR_SHORT_ADDR
             && reply.responder_addr < 0xFFF8
         {
-            let mut relays = [0u16; MAX_SOURCE_ROUTE_HOPS];
-            let mut count = 0usize;
             if let Some(sr) = nwk_header.source_route.as_ref() {
-                for &hop in &sr.relays {
+                let mut relays = [0u16; MAX_SOURCE_ROUTE_HOPS];
+                let mut count = 0usize;
+                for &hop in sr.relays.iter().rev() {
                     if count >= MAX_SOURCE_ROUTE_HOPS {
                         return Ok(());
                     }
@@ -446,23 +452,37 @@ impl ZigbeeHost {
                     relays[count] = hop;
                     count += 1;
                 }
-            }
-            if let Addr::Short(mac_hop) = mac_src {
-                if mac_hop != COORDINATOR_SHORT_ADDR
-                    && mac_hop < 0xFFF8
-                    && mac_hop != reply.responder_addr
-                    && !relays[..count].contains(&mac_hop)
-                {
-                    if count >= MAX_SOURCE_ROUTE_HOPS {
-                        return Ok(());
+                if let Addr::Short(mac_hop) = mac_src {
+                    if mac_hop != COORDINATOR_SHORT_ADDR
+                        && mac_hop < 0xFFF8
+                        && mac_hop != reply.responder_addr
+                        && !relays[..count].contains(&mac_hop)
+                    {
+                        if count >= MAX_SOURCE_ROUTE_HOPS {
+                            return Ok(());
+                        }
+                        relays[count] = mac_hop;
+                        count += 1;
                     }
-                    relays[count] = mac_hop;
-                    count += 1;
                 }
-            }
-            if count > 0 {
-                self.source_routes
-                    .insert_slice(reply.responder_addr, &relays[..count], now_us);
+                if count > 0 {
+                    self.source_routes
+                        .insert_slice(reply.responder_addr, &relays[..count], now_us);
+                }
+            } else if self
+                .source_routes
+                .get_relays(reply.responder_addr)
+                .is_none()
+            {
+                if let Addr::Short(mac_hop) = mac_src {
+                    if mac_hop != COORDINATOR_SHORT_ADDR
+                        && mac_hop < 0xFFF8
+                        && mac_hop != reply.responder_addr
+                    {
+                        self.source_routes
+                            .insert_slice(reply.responder_addr, &[mac_hop], now_us);
+                    }
+                }
             }
         }
         Ok(())

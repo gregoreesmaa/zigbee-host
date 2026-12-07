@@ -1031,12 +1031,14 @@ fn r1_s10_1_prev_nwk_key_replay_protection_and_same_seq_rejection() {
         Err(HostError::Nwk(NwkError::ReplayDetected))
     );
 
-    // restore_snapshot() clears prev_nwk_incoming_fc so stale pre-snapshot counters don't linger.
+    // S11 #4: restore_snapshot() clears prev_network_key and prev_nwk_incoming_fc so stale
+    // pre-snapshot rotation keys cannot be used to decrypt frames after restore.
     let snap = host.export_snapshot();
     host.restore_snapshot(&snap);
-    // Old-key frame with FC = 41 is now accepted once because prev_nwk_incoming_fc was cleared.
-    host.handle_spinel_rx(&make_report(6, &TEST_NWK_KEY, 0, 41), 3_000)
-        .unwrap();
+    assert_eq!(
+        host.handle_spinel_rx(&make_report(6, &TEST_NWK_KEY, 0, 41), 3_000),
+        Err(HostError::Nwk(NwkError::Crypto(CcmError::AuthFailed)))
+    );
 }
 
 /// A6 #1: `rotate_network_key()` clears pending passive-ACK retries from the old key,

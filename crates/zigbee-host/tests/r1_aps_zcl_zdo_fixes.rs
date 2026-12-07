@@ -1015,6 +1015,6 @@ fn a2_zdo_server_handlers_addr_req_match_desc_lqi_rtg_and_parent_annce() {
     let (_, aps, body) = decode_outgoing_aps(&tx_rtg[0]);
     assert_eq!(aps.cluster_id, Some(ZDO_MGMT_RTG_RSP));
     let rtg = MgmtRtgRsp::parse(&body).unwrap();
-    assert_eq!(rtg.routing_table_entries, 2);
-    assert_eq!(rtg.entries.len(), 2);
+    assert_eq!(rtg.routing_table_entries, 4);
+    assert_eq!(rtg.entries.len(), 4);
 }

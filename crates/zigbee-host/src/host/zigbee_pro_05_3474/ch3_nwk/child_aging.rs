@@ -255,7 +255,12 @@ impl ZigbeeHost {
             self.source_routes.remove(device_short);
             child_state_changed |= self.sleepy_neighbors.remove(&device_short);
             child_state_changed |= self.end_device_timeouts.remove(&device_short).is_some();
-            if was_direct_child {
+            if was_direct_child
+                || self
+                    .neighbors
+                    .get(device_short)
+                    .is_some_and(|n| n.device_type == DeviceType::EndDevice)
+            {
                 self.neighbors.remove(device_short);
                 self.neighbor_link_costs.remove(&device_short);
             }

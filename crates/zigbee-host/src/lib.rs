@@ -10754,9 +10754,11 @@ mod tests {
         let rtg_rsp = MgmtRtgRsp::parse(&rtg_dec.payload[rtg_aps_len..]).unwrap();
         assert_eq!(rtg_rsp.tsn, 9);
         assert_eq!(rtg_rsp.status, ZDO_STATUS_SUCCESS);
-        assert_eq!(rtg_rsp.routing_table_entries, 1);
-        assert_eq!(rtg_rsp.entries[0].destination_addr, remote_short);
-        assert_eq!(rtg_rsp.entries[0].next_hop_addr, relay_short);
+        assert_eq!(rtg_rsp.routing_table_entries, 2);
+        assert!(rtg_rsp
+            .entries
+            .iter()
+            .any(|e| e.destination_addr == remote_short && e.next_hop_addr == relay_short));
 
         // 7. frame_pending set on indirect TX MAC DATA frame when more frames remain queued
         let sleepy_ieee = 0x0015_8D00_51EE_0099u64;
@@ -10893,7 +10895,7 @@ mod tests {
         assert!(meta.is_none());
         let neigh = host.neighbors().get(0x2001).unwrap();
         assert_eq!(neigh.lqi, 130);
-        assert_eq!(neigh.incoming_cost, 3); // 120..=159 => cost 3
+        assert_eq!(neigh.incoming_cost, 2); // 05-3474-23 Table 3-76: 129..=192 => cost 2
 
         // ZCL ReportAttributes returns Some(RxApsMeta) with dst_endpoint & raw_zcl
         let zcl = build_zcl_report_attributes(

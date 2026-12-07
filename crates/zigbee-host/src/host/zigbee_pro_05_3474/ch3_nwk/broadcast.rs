@@ -132,21 +132,24 @@ impl ZigbeeHost {
         if self.sleepy_neighbors.is_empty() {
             return;
         }
-        let mut targets = [(0u16, 0u64); MAX_INDIRECT_TX_DEVICES];
+        let mut targets = [0u16; MAX_INDIRECT_TX_DEVICES];
         let mut count = 0usize;
         for &short_addr in &self.sleepy_neighbors {
-            if short_addr != nwk_src && self.is_sleepy_direct_neighbor(short_addr) {
-                if let Some(&ieee) = self.short_to_ieee.get(&short_addr) {
-                    if count < targets.len() {
-                        targets[count] = (short_addr, ieee);
-                        count += 1;
-                    }
-                }
+            if short_addr != nwk_src
+                && self.is_sleepy_direct_neighbor(short_addr)
+                && self.short_to_ieee.contains_key(&short_addr)
+                && count < targets.len()
+            {
+                targets[count] = short_addr;
+                count += 1;
             }
         }
-        for &(child_short, child_ieee) in &targets[..count] {
-            if let Ok(frame) = self.wrap_mac_data_spinel(child_short, true, encrypted_nwk_bytes) {
-                self.enqueue_indirect_spinel_for_ieee(child_ieee, frame, now_us);
+        for &child_short in &targets[..count] {
+            if let Some(&child_ieee) = self.short_to_ieee.get(&child_short) {
+                if let Ok(frame) = self.wrap_mac_data_spinel(child_short, true, encrypted_nwk_bytes)
+                {
+                    self.enqueue_indirect_spinel_for_ieee(child_ieee, frame, now_us);
+                }
             }
         }
     }
@@ -214,15 +217,13 @@ impl ZigbeeHost {
         record_passive_ack: bool,
         out: &mut [u8],
     ) -> Result<usize, HostError> {
-        let is_route_req =
-            bcast.is_nwk_command && bcast.payload.first() == Some(&NWK_CMD_ROUTE_REQUEST);
         let mut nwk_fcf = if bcast.is_nwk_command {
             NwkFrameControl::command_secured()
         } else {
             NwkFrameControl::data_secured()
         };
         nwk_fcf.discover_route = NwkDiscoverRoute::Suppress;
-        nwk_fcf.src_ieee = is_route_req;
+        nwk_fcf.src_ieee = bcast.is_nwk_command;
         let nwk_hdr = NwkHeader {
             frame_ctrl: nwk_fcf,
             dst_addr: bcast.dst_addr,
@@ -230,7 +231,7 @@ impl ZigbeeHost {
             radius: if bcast.radius == 0 { 30 } else { bcast.radius },
             seq_num: self.alloc_nwk_seq(),
             dst_ieee: None,
-            src_ieee: is_route_req.then_some(self.config.ext_addr),
+            src_ieee: bcast.is_nwk_command.then_some(self.config.ext_addr),
             multicast_ctrl: None,
             source_route: None,
         };
