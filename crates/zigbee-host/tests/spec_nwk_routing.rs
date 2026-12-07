@@ -534,7 +534,7 @@ fn unsecured_nwk_rx_rejects_data_and_all_other_nwk_commands() {
     // 6. Unsecured NetworkStatus (0x03) and EndDeviceTimeoutReq (0x0B) -> SecurityNotEnabled
     let ns_payload = build_network_status_cmd(&NetworkStatusCmd {
         status_code: NWK_STATUS_SOURCE_ROUTE_FAILURE,
-        target_addr: dev_short,
+        target_addr: Some(dev_short),
     });
     let unsecured_ns = build_unsecured_nwk_spinel(
         dev_short,
@@ -967,12 +967,33 @@ fn periodic_15s_link_status_top20_ffds_sorted_excludes_rfds_and_evicts_silent_af
     assert!(!active_routers.contains(&silent_router));
 
     // Interval 3 at t0 + 30 s:
-    // - 24 silent routers reach age 3 (LINK_STATUS_MAX_MISSED) -> evicted!
-    // - 6 active routers age 0 -> 1 -> retained!
-    // - 5 RFDs are NOT aged/evicted by router Link Status aging -> retained, still excluded!
+    // - 24 silent routers reach age 3 (== LINK_STATUS_MAX_MISSED): NOT yet > 3, still retained.
     let t2 = t0 + 2 * LINK_STATUS_PERIOD_US;
     let tx3 = host.tick(t2);
     assert_eq!(tx3.len(), 1);
+    assert_eq!(host.neighbors().len(), 35);
+
+    // Interval 4 at t0 + 45 s:
+    // - 24 silent routers reach age 4 (> LINK_STATUS_MAX_MISSED): outgoing_cost zeroed before eviction!
+    let t3 = t0 + 3 * LINK_STATUS_PERIOD_US;
+    let tx4 = host.tick(t3);
+    assert_eq!(tx4.len(), 1);
+    assert_eq!(host.neighbors().len(), 35);
+    assert_eq!(
+        host.neighbors()
+            .get(silent_router)
+            .expect("retained with zeroed outgoing_cost at age 4")
+            .outgoing_cost,
+        0
+    );
+
+    // Interval 5 at t0 + 60 s:
+    // - 24 silent routers reach age 5 -> evicted!
+    // - 6 active routers age 2 -> 3 -> retained!
+    // - 5 RFDs are NOT aged/evicted by router Link Status aging -> retained, still excluded!
+    let t4 = t0 + 4 * LINK_STATUS_PERIOD_US;
+    let tx5 = host.tick(t4);
+    assert_eq!(tx5.len(), 1);
 
     // Verify neighbor table now has exactly 6 active routers + 5 RFDs = 11 entries.
     assert_eq!(host.neighbors().len(), 6 + 5);
@@ -985,7 +1006,7 @@ fn periodic_15s_link_status_top20_ffds_sorted_excludes_rfds_and_evicts_silent_af
     }
 
     // Verify emitted Link Status contains ONLY the 6 active routers sorted ascending.
-    let (_mac_dst3, _nwk3, payload3) = decode_outgoing_spinel_nwk(&tx3[0]);
+    let (_mac_dst3, _nwk3, payload3) = decode_outgoing_spinel_nwk(&tx5[0]);
     let (_first3, _last3, entries3) = parse_link_status_cmd(&payload3).expect("valid Link Status");
     let emitted_addrs: Vec<u16> = entries3.iter().map(|e| e.neighbor_addr).collect();
     assert_eq!(emitted_addrs, active_routers);
@@ -1092,7 +1113,7 @@ fn source_route_failover_on_nwk_network_status_and_outbound_routing() {
     // Failover #1 via NWK_STATUS_SOURCE_ROUTE_FAILURE (0x0B) -> promotes [0x1002, 0x1001].
     let ns1 = build_network_status_cmd(&NetworkStatusCmd {
         status_code: NWK_STATUS_SOURCE_ROUTE_FAILURE,
-        target_addr: dst,
+        target_addr: Some(dst),
     });
     let ns1_rx = build_secured_nwk_spinel(
         router_short,
@@ -1123,7 +1144,7 @@ fn source_route_failover_on_nwk_network_status_and_outbound_routing() {
     // Failover #2 via NWK_STATUS_MANY_TO_ONE_ROUTE_FAILURE (0x0C) -> promotes [0x1001].
     let ns2 = build_network_status_cmd(&NetworkStatusCmd {
         status_code: NWK_STATUS_MANY_TO_ONE_ROUTE_FAILURE,
-        target_addr: dst,
+        target_addr: Some(dst),
     });
     let ns2_rx = build_secured_nwk_spinel(
         router_short,
@@ -1147,7 +1168,7 @@ fn source_route_failover_on_nwk_network_status_and_outbound_routing() {
     // Failover #3 via NWK_STATUS_NO_ROUTE_AVAILABLE (0x00) -> exhausts cache -> direct TX.
     let ns3 = build_network_status_cmd(&NetworkStatusCmd {
         status_code: NWK_STATUS_NO_ROUTE_AVAILABLE,
-        target_addr: dst,
+        target_addr: Some(dst),
     });
     let ns3_rx = build_secured_nwk_spinel(
         router_short,

@@ -41,22 +41,27 @@ pub mod nwk_layer {
         build_link_status_cmd, build_mtorr_cmd, build_network_status_cmd, build_rejoin_request_cmd,
         build_rejoin_response_cmd, build_route_reply_cmd, build_route_request_cmd,
         encode_zigbee_beacon_payload, end_device_timeout_secs, is_green_power_nwk_fcf,
-        is_interpan_nwk_fcf, parse_end_device_timeout_req_cmd, parse_end_device_timeout_rsp_cmd,
-        parse_leave_cmd, parse_link_status_cmd, parse_network_status_cmd, parse_rejoin_request_cmd,
-        parse_rejoin_response_cmd, parse_route_reply_cmd, parse_route_request_cmd,
-        parse_zigbee_beacon_payload, DeviceType, EndDeviceTimeoutReqCmd, EndDeviceTimeoutRspCmd,
-        LeaveCmd, LinkStatusEntry, NeighborEntry, NeighborTable, NetworkStatusCmd,
-        NwkDiscoverRoute, NwkError, NwkFrameControl, NwkFrameType, NwkHeader, RejoinRequestCmd,
-        RejoinResponseCmd, RouteReplyCmd, RouteRequestCmd, SourceRouteCache, SourceRouteSubframe,
-        ZigbeeBeaconPayload, ED_TIMEOUT_PARENT_END_DEVICE_TIMEOUT_REQ_KEEPALIVE,
+        is_interpan_nwk_fcf, network_status_has_target_addr, parse_end_device_timeout_req_cmd,
+        parse_end_device_timeout_rsp_cmd, parse_leave_cmd, parse_link_status_cmd,
+        parse_network_status_cmd, parse_rejoin_request_cmd, parse_rejoin_response_cmd,
+        parse_route_reply_cmd, parse_route_request_cmd, parse_zigbee_beacon_payload, DeviceType,
+        EndDeviceTimeoutReqCmd, EndDeviceTimeoutRspCmd, LeaveCmd, LinkStatusEntry, NeighborEntry,
+        NeighborTable, NetworkStatusCmd, NwkDiscoverRoute, NwkError, NwkFrameControl, NwkFrameType,
+        NwkHeader, RejoinRequestCmd, RejoinResponseCmd, RouteReplyCmd, RouteRequestCmd,
+        SourceRouteCache, SourceRouteSubframe, ZigbeeBeaconPayload, DEFAULT_MTORR_PERIOD_US,
+        ED_TIMEOUT_PARENT_END_DEVICE_TIMEOUT_REQ_KEEPALIVE,
         ED_TIMEOUT_PARENT_MAC_DATA_POLL_KEEPALIVE, ED_TIMEOUT_STATUS_INCORRECT_VALUE,
         ED_TIMEOUT_STATUS_SUCCESS, LINK_STATUS_MAX_ENTRIES, LINK_STATUS_MAX_MISSED,
         LINK_STATUS_PERIOD_US, MAX_END_DEVICE_CHILDREN, MAX_NEIGHBORS, MAX_SOURCE_ROUTES_PER_DEST,
-        MAX_SOURCE_ROUTE_DESTS, MAX_SOURCE_ROUTE_HOPS, NWK_CMD_END_DEVICE_TIMEOUT_REQ,
-        NWK_CMD_END_DEVICE_TIMEOUT_RSP, NWK_CMD_LEAVE, NWK_CMD_LINK_STATUS, NWK_CMD_NETWORK_STATUS,
-        NWK_CMD_REJOIN_REQUEST, NWK_CMD_REJOIN_RESPONSE, NWK_CMD_ROUTE_RECORD, NWK_CMD_ROUTE_REPLY,
-        NWK_CMD_ROUTE_REQUEST, NWK_INTERPAN_FCF, NWK_STATUS_MANY_TO_ONE_ROUTE_FAILURE,
-        NWK_STATUS_NO_ROUTE_AVAILABLE, NWK_STATUS_SOURCE_ROUTE_FAILURE,
+        MAX_SOURCE_ROUTE_DESTS, MAX_SOURCE_ROUTE_HOPS, NWK_BROADCAST_ROUTERS,
+        NWK_CMD_END_DEVICE_TIMEOUT_REQ, NWK_CMD_END_DEVICE_TIMEOUT_RSP, NWK_CMD_LEAVE,
+        NWK_CMD_LINK_STATUS, NWK_CMD_NETWORK_STATUS, NWK_CMD_REJOIN_REQUEST,
+        NWK_CMD_REJOIN_RESPONSE, NWK_CMD_ROUTE_RECORD, NWK_CMD_ROUTE_REPLY, NWK_CMD_ROUTE_REQUEST,
+        NWK_INTERPAN_FCF, NWK_STATUS_ADDRESS_CONFLICT, NWK_STATUS_LEGACY_LINK_FAILURE,
+        NWK_STATUS_LINK_FAILURE, NWK_STATUS_MANY_TO_ONE_ROUTE_FAILURE,
+        NWK_STATUS_NETWORK_ADDRESS_UPDATE, NWK_STATUS_NO_ROUTE_AVAILABLE,
+        NWK_STATUS_PAN_ID_CONFLICT_REPORT, NWK_STATUS_PAN_ID_UPDATE,
+        NWK_STATUS_SOURCE_ROUTE_FAILURE, NWK_STATUS_UNKNOWN_COMMAND,
     };
 }
 
@@ -182,22 +187,26 @@ pub use nwk::{
     decrypt_nwk_frame, decrypt_nwk_frame_into, decrypt_nwk_frame_with_cipher,
     encode_zigbee_beacon_payload, encrypt_nwk_frame, encrypt_nwk_frame_into,
     encrypt_nwk_frame_with_cipher, end_device_timeout_secs, is_green_power_nwk_fcf,
-    is_interpan_nwk_fcf, parse_end_device_timeout_req_cmd, parse_end_device_timeout_rsp_cmd,
-    parse_leave_cmd, parse_link_status_cmd, parse_network_status_cmd, parse_rejoin_request_cmd,
-    parse_rejoin_response_cmd, parse_route_reply_cmd, parse_route_request_cmd,
-    parse_zigbee_beacon_payload, DeviceType, EndDeviceTimeoutReqCmd, EndDeviceTimeoutRspCmd,
-    LeaveCmd, LinkStatusEntry, NeighborEntry, NeighborTable, NetworkStatusCmd, NwkAuxSecHeader,
-    NwkDiscoverRoute, NwkError, NwkFrameControl, NwkFrameType, NwkHeader, RejoinRequestCmd,
-    RejoinResponseCmd, RouteReplyCmd, RouteRequestCmd, SourceRouteCache, SourceRouteSubframe,
-    ZigbeeBeaconPayload, ZigbeeKeyType, ED_TIMEOUT_PARENT_END_DEVICE_TIMEOUT_REQ_KEEPALIVE,
+    is_interpan_nwk_fcf, network_status_has_target_addr, parse_end_device_timeout_req_cmd,
+    parse_end_device_timeout_rsp_cmd, parse_leave_cmd, parse_link_status_cmd,
+    parse_network_status_cmd, parse_rejoin_request_cmd, parse_rejoin_response_cmd,
+    parse_route_reply_cmd, parse_route_request_cmd, parse_zigbee_beacon_payload, DeviceType,
+    EndDeviceTimeoutReqCmd, EndDeviceTimeoutRspCmd, LeaveCmd, LinkStatusEntry, NeighborEntry,
+    NeighborTable, NetworkStatusCmd, NwkAuxSecHeader, NwkDiscoverRoute, NwkError, NwkFrameControl,
+    NwkFrameType, NwkHeader, RejoinRequestCmd, RejoinResponseCmd, RouteReplyCmd, RouteRequestCmd,
+    SourceRouteCache, SourceRouteSubframe, ZigbeeBeaconPayload, ZigbeeKeyType,
+    DEFAULT_MTORR_PERIOD_US, ED_TIMEOUT_PARENT_END_DEVICE_TIMEOUT_REQ_KEEPALIVE,
     ED_TIMEOUT_PARENT_MAC_DATA_POLL_KEEPALIVE, ED_TIMEOUT_STATUS_INCORRECT_VALUE,
     ED_TIMEOUT_STATUS_SUCCESS, LINK_STATUS_MAX_ENTRIES, LINK_STATUS_MAX_MISSED,
     LINK_STATUS_PERIOD_US, MAX_END_DEVICE_CHILDREN, MAX_SOURCE_ROUTES_PER_DEST,
-    MAX_SOURCE_ROUTE_DESTS, MAX_SOURCE_ROUTE_HOPS, NWK_CMD_END_DEVICE_TIMEOUT_REQ,
-    NWK_CMD_END_DEVICE_TIMEOUT_RSP, NWK_CMD_LEAVE, NWK_CMD_LINK_STATUS, NWK_CMD_NETWORK_STATUS,
-    NWK_CMD_REJOIN_REQUEST, NWK_CMD_REJOIN_RESPONSE, NWK_CMD_ROUTE_RECORD, NWK_CMD_ROUTE_REPLY,
-    NWK_CMD_ROUTE_REQUEST, NWK_INTERPAN_FCF, NWK_STATUS_MANY_TO_ONE_ROUTE_FAILURE,
-    NWK_STATUS_NO_ROUTE_AVAILABLE, NWK_STATUS_SOURCE_ROUTE_FAILURE,
+    MAX_SOURCE_ROUTE_DESTS, MAX_SOURCE_ROUTE_HOPS, NWK_BROADCAST_ROUTERS,
+    NWK_CMD_END_DEVICE_TIMEOUT_REQ, NWK_CMD_END_DEVICE_TIMEOUT_RSP, NWK_CMD_LEAVE,
+    NWK_CMD_LINK_STATUS, NWK_CMD_NETWORK_STATUS, NWK_CMD_REJOIN_REQUEST, NWK_CMD_REJOIN_RESPONSE,
+    NWK_CMD_ROUTE_RECORD, NWK_CMD_ROUTE_REPLY, NWK_CMD_ROUTE_REQUEST, NWK_INTERPAN_FCF,
+    NWK_STATUS_ADDRESS_CONFLICT, NWK_STATUS_LEGACY_LINK_FAILURE, NWK_STATUS_LINK_FAILURE,
+    NWK_STATUS_MANY_TO_ONE_ROUTE_FAILURE, NWK_STATUS_NETWORK_ADDRESS_UPDATE,
+    NWK_STATUS_NO_ROUTE_AVAILABLE, NWK_STATUS_PAN_ID_CONFLICT_REPORT, NWK_STATUS_PAN_ID_UPDATE,
+    NWK_STATUS_SOURCE_ROUTE_FAILURE, NWK_STATUS_UNKNOWN_COMMAND,
 };
 pub use persist::{
     decode_snapshot, encode_snapshot, encode_snapshot_into, snapshot_encoded_len,
@@ -3941,7 +3950,7 @@ mod tests {
 
         let ns = NetworkStatusCmd {
             status_code: NWK_STATUS_SOURCE_ROUTE_FAILURE,
-            target_addr: 0x4567,
+            target_addr: Some(0x4567),
         };
         let ns_wire = build_network_status_cmd(&ns);
         assert_eq!(parse_network_status_cmd(&ns_wire).unwrap(), ns);
@@ -4010,7 +4019,7 @@ mod tests {
 
             let ns_cmd = build_network_status_cmd(&NetworkStatusCmd {
                 status_code: code,
-                target_addr: target,
+                target_addr: Some(target),
             });
             let ns_rx = wrap_device_spinel_data(
                 0x1A62,
@@ -9740,10 +9749,16 @@ mod tests {
         host.handle_spinel_rx(&ls_rx, 1_000 + LINK_STATUS_PERIOD_US + 1_000)
             .unwrap();
 
-        // Advance two more 15s ticks (total 3 misses for silent routers -> evicted!).
+        // Advance 15s ticks per 05-3474-23 §3.6.4.4.4:
+        // - tick 2 (age 2) and tick 3 (age 3 == nwkRouterAgeLimit): silent routers still retained.
+        // - tick 4 (age 4 > 3): outgoing_cost zeroed before eviction.
+        // - tick 5 (age 5): silent routers evicted; refreshed router 0x2000 and RFD 0x3000 survive!
         let _ = host.tick(1_000 + LINK_STATUS_PERIOD_US);
         let _ = host.tick(1_000 + 2 * LINK_STATUS_PERIOD_US);
-        // Silent routers hit age == 3 and were evicted; refreshed router 0x2000 survives!
+        assert!(host.neighbors().get(0x2001).is_some());
+        let _ = host.tick(1_000 + 3 * LINK_STATUS_PERIOD_US);
+        assert_eq!(host.neighbors().get(0x2001).unwrap().outgoing_cost, 0);
+        let _ = host.tick(1_000 + 4 * LINK_STATUS_PERIOD_US);
         assert!(host.neighbors().get(0x2000).is_some());
         assert!(host.neighbors().get(0x2001).is_none());
         // RFDs are NOT evicted by router aging
@@ -13953,8 +13968,8 @@ mod tests {
         let dec = decrypt_nwk_frame(mac.payload, &TEST_NWK_KEY, None).unwrap();
         assert_eq!(dec.header.frame_ctrl.frame_type, NwkFrameType::Command);
         let ns = parse_network_status_cmd(&dec.payload).unwrap();
-        assert_eq!(ns.status_code, NWK_STATUS_NO_ROUTE_AVAILABLE);
-        assert_eq!(ns.target_addr, third_party_dst);
+        assert_eq!(ns.status_code, NWK_STATUS_LINK_FAILURE);
+        assert_eq!(ns.target_addr, Some(third_party_dst));
     }
 
     #[test]
@@ -17153,8 +17168,8 @@ mod tests {
         assert_eq!(dec2.header.frame_ctrl.frame_type, NwkFrameType::Command);
         assert_eq!(dec2.header.dst_addr, 0x3001);
         let status = parse_network_status_cmd(&dec2.payload).unwrap();
-        assert_eq!(status.status_code, NWK_STATUS_NO_ROUTE_AVAILABLE);
-        assert_eq!(status.target_addr, 0x4002);
+        assert_eq!(status.status_code, NWK_STATUS_SOURCE_ROUTE_FAILURE);
+        assert_eq!(status.target_addr, Some(0x4002));
 
         // 3. Unroutable forward arriving with invalid mac.src_addr = 0xFFFF -> no TX emitted
         //    (never sends MAC ack_request=true to 0xFFFF).
@@ -18685,7 +18700,7 @@ mod tests {
         // 1. NWK_STATUS_MANY_TO_ONE_ROUTE_FAILURE triggers MTORR even when a backup route exists.
         let ns_mtorr = build_network_status_cmd(&NetworkStatusCmd {
             status_code: NWK_STATUS_MANY_TO_ONE_ROUTE_FAILURE,
-            target_addr: dst,
+            target_addr: Some(dst),
         });
         let rx1 = wrap_device_spinel_data(
             0x1A62,
@@ -18728,7 +18743,7 @@ mod tests {
         host.seed_source_route(dst2, &[0x1001], 34_500_000);
         let ns_srf = build_network_status_cmd(&NetworkStatusCmd {
             status_code: NWK_STATUS_SOURCE_ROUTE_FAILURE,
-            target_addr: dst2,
+            target_addr: Some(dst2),
         });
         let rx3 = wrap_device_spinel_data(
             0x1A62,

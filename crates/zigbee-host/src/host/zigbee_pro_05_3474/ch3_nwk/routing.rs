@@ -7,12 +7,14 @@ use alloc::vec::Vec;
 use ieee802154_core::frame::Addr;
 
 use super::child_aging::DEFAULT_END_DEVICE_TIMEOUT_SECS;
-use crate::host::{HostError, ZigbeeHost, COORDINATOR_SHORT_ADDR};
+use crate::host::{HostError, ZigbeeHost, COORDINATOR_SHORT_ADDR, MAC_ASSOC_STATUS_SUCCESS};
 use crate::nwk::{
-    build_link_status_cmd, build_mtorr_cmd, build_route_reply_cmd, find_link_status_entry_for_addr,
-    parse_network_status_cmd, parse_route_record_cmd_into, parse_route_request_cmd, DeviceType,
-    LinkStatusEntry, NeighborEntry, RouteReplyCmd, SourceRouteCache, LINK_STATUS_MAX_ENTRIES,
+    build_link_status_cmd, build_mtorr_cmd, build_rejoin_response_cmd, build_route_reply_cmd,
+    find_link_status_entry_for_addr, parse_network_status_cmd, parse_route_record_cmd_into,
+    parse_route_reply_cmd, parse_route_request_cmd, DeviceType, LinkStatusEntry, NeighborEntry,
+    NwkHeader, RejoinResponseCmd, RouteReplyCmd, SourceRouteCache, LINK_STATUS_MAX_ENTRIES,
     LINK_STATUS_MAX_MISSED, LINK_STATUS_PERIOD_US, MAX_SOURCE_ROUTE_HOPS, NWK_BROADCAST_ROUTERS,
+    NWK_STATUS_ADDRESS_CONFLICT, NWK_STATUS_LEGACY_LINK_FAILURE, NWK_STATUS_LINK_FAILURE,
     NWK_STATUS_MANY_TO_ONE_ROUTE_FAILURE, NWK_STATUS_NO_ROUTE_AVAILABLE,
     NWK_STATUS_SOURCE_ROUTE_FAILURE,
 };
@@ -176,6 +178,17 @@ impl ZigbeeHost {
         for short_addr in evicted {
             self.neighbor_link_costs.remove(&short_addr);
         }
+        for nb in self.neighbors.iter() {
+            if nb.device_type == DeviceType::Router
+                && nb.age > LINK_STATUS_MAX_MISSED
+                && nb.outgoing_cost == 0
+            {
+                if let Some(costs) = self.neighbor_link_costs.get_mut(&nb.short_addr) {
+                    costs.0 = 0;
+                    costs.1 = 0;
+                }
+            }
+        }
         // Age out direct end-device children whose last_seen_us exceeded their negotiated
         // End Device Timeout (Zigbee PRO §3.6.11).
         if !self.end_device_children.is_empty() {
@@ -225,6 +238,35 @@ impl ZigbeeHost {
     pub fn seed_source_route(&mut self, dst_short: u16, relays: &[u16], now_us: u64) {
         if dst_short != COORDINATOR_SHORT_ADDR && dst_short < 0xFFF8 {
             self.source_routes.insert_slice(dst_short, relays, now_us);
+        }
+    }
+
+    /// Configure or disable periodic concentrator Many-to-One Route Request (`MTORR`) broadcasts
+    /// in [`Self::tick`] (`05-3474-23` §3.6.4.5.1 / `nwkConcentratorDiscoveryTime`).
+    pub fn set_periodic_mtorr_us(&mut self, period_us: Option<u64>) {
+        self.config.mtorr_period_us = period_us;
+        if period_us.is_none_or(|p| p == 0) {
+            self.next_mtorr_due_us = None;
+        }
+    }
+
+    /// Advance the periodic concentrator `MTORR` timer (`05-3474-23` §3.6.4.5.1):
+    /// enqueues an `MTORR` broadcast when `mtorr_period_us` is configured (`Some(p)` with `p > 0`)
+    /// and due. Returns `true` if an `MTORR` was enqueued.
+    pub fn tick_mtorr(&mut self, now_us: u64) -> bool {
+        let Some(period_us) = self.config.mtorr_period_us.filter(|&p| p > 0) else {
+            return false;
+        };
+        if let Some(due_us) = self.next_mtorr_due_us {
+            if now_us < due_us {
+                return false;
+            }
+        }
+        if self.enqueue_mtorr(true) {
+            self.next_mtorr_due_us = Some(now_us.saturating_add(period_us));
+            true
+        } else {
+            false
         }
     }
 
@@ -331,7 +373,10 @@ impl ZigbeeHost {
         Ok(())
     }
 
-    /// Handle incoming NWK `Route Request` (`0x01`) per `05-3474-23` §3.6.3.5.
+    /// Handle incoming NWK `Route Request` (`0x01`) per `05-3474-23` §3.6.4.5.1.2 (R22 §3.6.3.5).
+    ///
+    /// Replies with `Route Reply` (`0x02`) when a unicast `Route Request` targets either the
+    /// coordinator (`0x0000`) or one of its direct end-device children (`end_device_children`).
     pub(in crate::host) fn handle_nwk_route_request_rx(
         &mut self,
         src_addr: u16,
@@ -341,7 +386,22 @@ impl ZigbeeHost {
         now_us: u64,
     ) -> Result<(), HostError> {
         let req = parse_route_request_cmd(nwk_payload)?;
-        if req.dst_addr == COORDINATOR_SHORT_ADDR {
+        let is_many_to_one = (req.options & 0x18) != 0;
+        if is_many_to_one {
+            return Ok(());
+        }
+        let responder = if req.dst_addr == COORDINATOR_SHORT_ADDR {
+            Some((COORDINATOR_SHORT_ADDR, self.config.ext_addr))
+        } else if req.dst_addr < 0xFFF8 {
+            self.short_to_ieee
+                .get(&req.dst_addr)
+                .copied()
+                .filter(|ieee| self.end_device_children.contains(ieee))
+                .map(|ieee| (req.dst_addr, ieee))
+        } else {
+            None
+        };
+        if let Some((responder_addr, responder_ieee_val)) = responder {
             let total_cost = u16::from(req.path_cost) + u16::from(incoming_cost);
             if self
                 .route_discovery
@@ -351,10 +411,10 @@ impl ZigbeeHost {
                     options: 0,
                     route_req_id: req.route_req_id,
                     originator_addr: src_addr,
-                    responder_addr: COORDINATOR_SHORT_ADDR,
+                    responder_addr,
                     path_cost: 0,
                     originator_ieee: None,
-                    responder_ieee: req.dst_ieee.map(|_| self.config.ext_addr),
+                    responder_ieee: req.dst_ieee.map(|_| responder_ieee_val),
                 };
                 let reply_bytes = build_route_reply_cmd(&reply);
                 let mac_dst = match mac_src {
@@ -374,23 +434,137 @@ impl ZigbeeHost {
         Ok(())
     }
 
-    /// Handle incoming NWK `Network Status` (`0x03`) per `05-3474-23` §3.4.3.
+    /// Handle incoming NWK `Route Reply` (`0x02`) per `05-3474-23` §3.4.2 & §3.6.4.5.2.
+    pub(in crate::host) fn handle_nwk_route_reply_rx(
+        &mut self,
+        nwk_header: &NwkHeader,
+        mac_src: Addr,
+        nwk_payload: &[u8],
+        now_us: u64,
+    ) -> Result<(), HostError> {
+        let reply = parse_route_reply_cmd(nwk_payload)?;
+        if reply.originator_addr == COORDINATOR_SHORT_ADDR
+            && reply.responder_addr != COORDINATOR_SHORT_ADDR
+            && reply.responder_addr < 0xFFF8
+        {
+            let mut relays = [0u16; MAX_SOURCE_ROUTE_HOPS];
+            let mut count = 0usize;
+            if let Some(sr) = nwk_header.source_route.as_ref() {
+                for &hop in &sr.relays {
+                    if count >= MAX_SOURCE_ROUTE_HOPS {
+                        return Ok(());
+                    }
+                    if hop == COORDINATOR_SHORT_ADDR
+                        || hop >= 0xFFF8
+                        || hop == reply.responder_addr
+                        || relays[..count].contains(&hop)
+                    {
+                        return Ok(());
+                    }
+                    relays[count] = hop;
+                    count += 1;
+                }
+            }
+            if let Addr::Short(mac_hop) = mac_src {
+                if mac_hop != COORDINATOR_SHORT_ADDR
+                    && mac_hop < 0xFFF8
+                    && mac_hop != reply.responder_addr
+                    && !relays[..count].contains(&mac_hop)
+                {
+                    if count >= MAX_SOURCE_ROUTE_HOPS {
+                        return Ok(());
+                    }
+                    relays[count] = mac_hop;
+                    count += 1;
+                }
+            }
+            if count > 0 {
+                self.source_routes
+                    .insert_slice(reply.responder_addr, &relays[..count], now_us);
+            }
+        }
+        Ok(())
+    }
+
+    /// Handle incoming NWK `Network Status` (`0x03`) per `05-3474-23` §3.4.3, §3.6.1.10.5 & §3.6.4.8.1.
     pub(in crate::host) fn handle_nwk_network_status_rx(
         &mut self,
         nwk_payload: &[u8],
         now_us: u64,
     ) -> Result<(), HostError> {
         let status = parse_network_status_cmd(nwk_payload)?;
-        if matches!(
-            status.status_code,
+        match status.status_code {
             NWK_STATUS_NO_ROUTE_AVAILABLE
-                | NWK_STATUS_SOURCE_ROUTE_FAILURE
-                | NWK_STATUS_MANY_TO_ONE_ROUTE_FAILURE
-        ) {
-            let has_backup = self.source_routes.failover(status.target_addr);
-            if status.status_code == NWK_STATUS_MANY_TO_ONE_ROUTE_FAILURE || !has_backup {
-                self.maybe_enqueue_failover_mtorr(now_us);
+            | NWK_STATUS_LEGACY_LINK_FAILURE
+            | NWK_STATUS_LINK_FAILURE
+            | NWK_STATUS_SOURCE_ROUTE_FAILURE
+            | NWK_STATUS_MANY_TO_ONE_ROUTE_FAILURE => {
+                if let Some(target_addr) = status.target_addr {
+                    let has_backup = self.source_routes.failover(target_addr);
+                    if status.status_code == NWK_STATUS_MANY_TO_ONE_ROUTE_FAILURE || !has_backup {
+                        self.maybe_enqueue_failover_mtorr(now_us);
+                    }
+                }
             }
+            NWK_STATUS_ADDRESS_CONFLICT => {
+                if let Some(target_addr) = status.target_addr {
+                    if target_addr != COORDINATOR_SHORT_ADDR && target_addr < 0xFFF8 {
+                        // Invalidate stale source routes for the conflicting address and any
+                        // routes relaying through it.
+                        self.source_routes.invalidate_addr(target_addr);
+                        // Per 05-3474-23 §3.6.1.10.5 (PDF p. 363), if the conflicting address
+                        // belongs to a direct End-Device child, pick a new non-conflicting short
+                        // address and send a NWK-encrypted unsolicited Rejoin Response (0x07).
+                        let child_ieee = self
+                            .short_to_ieee
+                            .get(&target_addr)
+                            .copied()
+                            .filter(|ieee| self.end_device_children.contains(ieee));
+                        if let Some(child_ieee) = child_ieee {
+                            if let Some(new_short) = self.alloc_router_short_addr() {
+                                let was_sleepy = self.sleepy_neighbors.contains(&target_addr);
+                                let old_timeout =
+                                    self.end_device_timeouts.get(&target_addr).copied();
+                                let old_nb = self.neighbors.get(target_addr).copied();
+                                if self.bind_short_to_ieee(new_short, child_ieee) {
+                                    if was_sleepy {
+                                        self.sleepy_neighbors.insert(new_short);
+                                    }
+                                    if let Some(t) = old_timeout {
+                                        self.end_device_timeouts.insert(new_short, t);
+                                    }
+                                    if let Some(mut nb) = old_nb {
+                                        nb.short_addr = new_short;
+                                        nb.last_seen_us = now_us;
+                                        self.upsert_neighbor(nb);
+                                    }
+                                    let rsp_bytes = build_rejoin_response_cmd(&RejoinResponseCmd {
+                                        network_addr: new_short,
+                                        status: MAC_ASSOC_STATUS_SUCCESS,
+                                    });
+                                    if let Ok(frame) = self
+                                        .build_encrypted_nwk_rejoin_response_spinel(
+                                            target_addr,
+                                            target_addr,
+                                            child_ieee,
+                                            &rsp_bytes,
+                                        )
+                                    {
+                                        self.enqueue_reply_spinel(new_short, frame, now_us);
+                                        if was_sleepy && self.indirect_tx_len(child_ieee) > 0 {
+                                            self.register_rejoin_poll_alias(
+                                                target_addr,
+                                                child_ieee,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
 
         Ok(())

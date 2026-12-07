@@ -91,15 +91,33 @@ pub const MAX_SOURCE_ROUTE_HOPS: usize = 12;
 pub const LINK_STATUS_PERIOD_US: u64 = 15_000_000;
 /// Maximum router entries included in a single Link Status frame (Top-20 per Zigbee PRO §3.4.8).
 pub const LINK_STATUS_MAX_ENTRIES: usize = 20;
-/// Number of missed Link Status intervals before evicting a stale router (`3` misses).
+/// Number of missed Link Status intervals (`nwkRouterAgeLimit = 3`) before zeroing `outgoing_cost`
+/// per Zigbee PRO `05-3474-23` §3.6.4.4.4.
 pub const LINK_STATUS_MAX_MISSED: u8 = 3;
+/// Default periodic concentrator Many-to-One Route Request (`MTORR`) discovery interval (`60 s`,
+/// `nwkConcentratorDiscoveryTime` per `05-3474-23` §3.6.4.5.1).
+pub const DEFAULT_MTORR_PERIOD_US: u64 = 60_000_000;
 
-/// NWK Network Status Code: No Route Available (`0x00`).
+/// NWK Network Status Code: Legacy No Route Available (`0x00`, `05-3474-23` Table 3-56).
 pub const NWK_STATUS_NO_ROUTE_AVAILABLE: u8 = 0x00;
-/// NWK Network Status Code: Source Route Failure (`0x0B`).
+/// NWK Network Status Code: Legacy Link Failure (`0x01`, `05-3474-23` Table 3-56).
+pub const NWK_STATUS_LEGACY_LINK_FAILURE: u8 = 0x01;
+/// NWK Network Status Code: Link Failure (`0x02`, `05-3474-23` Table 3-56).
+pub const NWK_STATUS_LINK_FAILURE: u8 = 0x02;
+/// NWK Network Status Code: Source Route Failure (`0x0B`, `05-3474-23` Table 3-56).
 pub const NWK_STATUS_SOURCE_ROUTE_FAILURE: u8 = 0x0B;
-/// NWK Network Status Code: Many-to-One Route Failure (`0x0C`).
+/// NWK Network Status Code: Many-to-One Route Failure (`0x0C`, `05-3474-23` Table 3-56).
 pub const NWK_STATUS_MANY_TO_ONE_ROUTE_FAILURE: u8 = 0x0C;
+/// NWK Network Status Code: Address Conflict (`0x0D`, `05-3474-23` Table 3-56).
+pub const NWK_STATUS_ADDRESS_CONFLICT: u8 = 0x0D;
+/// NWK Network Status Code: PAN Identifier Update (`0x0F`, `05-3474-23` Table 3-56).
+pub const NWK_STATUS_PAN_ID_UPDATE: u8 = 0x0F;
+/// NWK Network Status Code: Network Address Update (`0x10`, `05-3474-23` Table 3-56).
+pub const NWK_STATUS_NETWORK_ADDRESS_UPDATE: u8 = 0x10;
+/// NWK Network Status Code: Unknown Command (`0x13`, `05-3474-23` Table 3-56).
+pub const NWK_STATUS_UNKNOWN_COMMAND: u8 = 0x13;
+/// NWK Network Status Code: PAN ID Conflict Report (`0x14`, `05-3474-23` Table 3-56).
+pub const NWK_STATUS_PAN_ID_CONFLICT_REPORT: u8 = 0x14;
 
 /// Errors returned by Zigbee NWK layer operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1196,11 +1214,31 @@ impl NeighborTable {
         }
     }
 
-    /// Reset a neighbor's age to `0`, update `last_seen_us`, and optionally update `lqi` and
-    /// `incoming_cost` from a real radio RX LQI measurement.
+    /// Reset a neighbor's Link Status `age` to `0`, update `last_seen_us`, and optionally update
+    /// `lqi` and `incoming_cost` from a real radio RX LQI measurement.
+    ///
+    /// Per `05-3474-23` §3.6.4.4.2, call this ONLY on incoming `Link Status` (`0x08`) frames;
+    /// use [`Self::touch_activity_with_lqi`] for arbitrary data/command frames.
     pub fn touch_with_lqi(&mut self, short_addr: u16, now_us: u64, rx_lqi: Option<(u8, u8)>) {
         if let Some(entry) = self.entries.get_mut(&short_addr) {
             entry.age = 0;
+            entry.last_seen_us = now_us;
+            if let Some((incoming_cost, lqi)) = rx_lqi {
+                entry.incoming_cost = incoming_cost;
+                entry.lqi = lqi;
+            }
+        }
+    }
+
+    /// Update a neighbor's `last_seen_us` (and optionally `incoming_cost`/`lqi`) on incoming
+    /// non-Link-Status traffic WITHOUT resetting its Link Status `age` (`05-3474-23` §3.6.4.4.2).
+    pub fn touch_activity_with_lqi(
+        &mut self,
+        short_addr: u16,
+        now_us: u64,
+        rx_lqi: Option<(u8, u8)>,
+    ) {
+        if let Some(entry) = self.entries.get_mut(&short_addr) {
             entry.last_seen_us = now_us;
             if let Some((incoming_cost, lqi)) = rx_lqi {
                 entry.incoming_cost = incoming_cost;
@@ -1217,20 +1255,27 @@ impl NeighborTable {
         }
     }
 
-    /// Increment `age` on all router neighbors and evict those that reached `max_age` missed
-    /// Link Status intervals (e.g. `LINK_STATUS_MAX_MISSED = 3`). Returns evicted short addresses.
-    // EDGE-CASE: Filter RFDs, evict stale routers after 3 misses, cap to Top-20 sorted ascending by short addr per PRO §3.4.8.
+    /// Increment `age` on all router neighbors per `05-3474-23` §3.6.4.4.4:
+    /// - When `age > max_age` (`nwkRouterAgeLimit = 3`), zero `outgoing_cost` while retaining
+    ///   the entry so the stale router is advertised with `outgoing_cost = 0` before eviction.
+    /// - When `age > max_age + 1` (after advertising zeroed cost), evict the dead router and
+    ///   return its short address.
+    // EDGE-CASE: Filter RFDs, zero outgoing_cost after >3 misses before eviction, cap to Top-20 sorted ascending by short addr per PRO §3.4.8 & §3.6.4.4.4.
     pub fn age_and_evict_stale_routers(&mut self, max_age: u8) -> Vec<u16> {
+        let evict_age = max_age.saturating_add(2);
         let mut evicted = Vec::new();
         self.entries.retain(|&short_addr, entry| {
             if entry.device_type != DeviceType::Router {
                 return true;
             }
             entry.age = entry.age.saturating_add(1);
-            if entry.age >= max_age {
+            if entry.age >= evict_age {
                 evicted.push(short_addr);
                 false
             } else {
+                if entry.age > max_age {
+                    entry.outgoing_cost = 0;
+                }
                 true
             }
         });
@@ -1566,6 +1611,16 @@ impl SourceRouteCache {
         })
     }
 
+    /// Purge all cached source routes for `addr` as destination AND any route for another
+    /// destination that relays through `addr` (e.g. on `ADDRESS_CONFLICT`).
+    pub fn invalidate_addr(&mut self, addr: u16) {
+        self.routes.remove(&addr);
+        self.routes.retain(|_, list| {
+            list.retain(|entry| !entry.relays.as_slice().contains(&addr));
+            !list.is_empty()
+        });
+    }
+
     /// Build a [`SourceRouteSubframe`] from the primary route ready to attach to an outbound [`NwkHeader`].
     pub fn build_subframe(&self, dst_addr: u16) -> Option<SourceRouteSubframe> {
         let entry = self.get(dst_addr)?;
@@ -1867,30 +1922,61 @@ pub fn parse_route_reply_cmd(bytes: &[u8]) -> Result<RouteReplyCmd, NwkError> {
     })
 }
 
-/// Decoded Zigbee NWK `Network Status` (`0x03`) command payload (Zigbee PRO r22 §3.4.3).
+/// Return `true` if a Zigbee NWK `Network Status` (`0x03`) frame with `status_code` carries
+/// the 2-octet Destination/Target Address field (`05-3474-23` §3.4.3.3.2, PDF p. 302):
+/// present if and only if sent in response to a routing failure or an address conflict.
+pub const fn network_status_has_target_addr(status_code: u8) -> bool {
+    matches!(
+        status_code,
+        NWK_STATUS_NO_ROUTE_AVAILABLE
+            | NWK_STATUS_LEGACY_LINK_FAILURE
+            | NWK_STATUS_LINK_FAILURE
+            | NWK_STATUS_SOURCE_ROUTE_FAILURE
+            | NWK_STATUS_MANY_TO_ONE_ROUTE_FAILURE
+            | NWK_STATUS_ADDRESS_CONFLICT
+    )
+}
+
+/// Decoded Zigbee NWK `Network Status` (`0x03`) command payload (`05-3474-23` §3.4.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NetworkStatusCmd {
     pub status_code: u8,
-    pub target_addr: u16,
+    /// Present iff `status_code` indicates a routing failure or network address conflict
+    /// (`05-3474-23` §3.4.3.3.2).
+    pub target_addr: Option<u16>,
 }
 
-/// Build a 4-byte Zigbee NWK `Network Status` (`0x03`) command payload.
-pub fn build_network_status_cmd(cmd: &NetworkStatusCmd) -> [u8; 4] {
-    let addr = cmd.target_addr.to_le_bytes();
-    [NWK_CMD_NETWORK_STATUS, cmd.status_code, addr[0], addr[1]]
+/// Build a 2-byte or 4-byte Zigbee NWK `Network Status` (`0x03`) command payload.
+pub fn build_network_status_cmd(cmd: &NetworkStatusCmd) -> Vec<u8> {
+    if let Some(target_addr) = cmd.target_addr {
+        let addr = target_addr.to_le_bytes();
+        vec![NWK_CMD_NETWORK_STATUS, cmd.status_code, addr[0], addr[1]]
+    } else {
+        vec![NWK_CMD_NETWORK_STATUS, cmd.status_code]
+    }
 }
 
-/// Parse a 4-byte Zigbee NWK `Network Status` (`0x03`) command payload.
+/// Parse a 2-byte or 4-byte Zigbee NWK `Network Status` (`0x03`) command payload
+/// (`05-3474-23` §3.4.3.3.1–3.4.3.3.2).
 pub fn parse_network_status_cmd(bytes: &[u8]) -> Result<NetworkStatusCmd, NwkError> {
-    if bytes.len() < 4 {
+    if bytes.len() < 2 {
         return Err(NwkError::TooShort);
     }
     if bytes[0] != NWK_CMD_NETWORK_STATUS {
         return Err(NwkError::InvalidCommand(bytes[0]));
     }
+    let status_code = bytes[1];
+    let target_addr = if network_status_has_target_addr(status_code) {
+        if bytes.len() < 4 {
+            return Err(NwkError::TooShort);
+        }
+        Some(u16::from_le_bytes([bytes[2], bytes[3]]))
+    } else {
+        None
+    };
     Ok(NetworkStatusCmd {
-        status_code: bytes[1],
-        target_addr: u16::from_le_bytes([bytes[2], bytes[3]]),
+        status_code,
+        target_addr,
     })
 }
 
