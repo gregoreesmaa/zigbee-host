@@ -210,6 +210,7 @@ impl ZigbeeHost {
         &mut self,
         bcast: &BroadcastTx,
         now_us: u64,
+        record_passive_ack: bool,
         out: &mut [u8],
     ) -> Result<usize, HostError> {
         let mut nwk_fcf = if bcast.is_nwk_command {
@@ -251,7 +252,7 @@ impl ZigbeeHost {
         }
         let spinel_len =
             self.wrap_mac_data_spinel_into(MAC_BROADCAST_ADDR, false, &nwk_buf[..nwk_len], out)?;
-        if self.config.passive_ack_retries > 0 && bcast.dst_addr >= 0xFFF8 {
+        if record_passive_ack && self.config.passive_ack_retries > 0 && bcast.dst_addr >= 0xFFF8 {
             if self.pending_passive_acks.len() >= crate::storm_shaper::BTT_MAX_ACTIVE {
                 self.pending_passive_acks.remove(0);
             }

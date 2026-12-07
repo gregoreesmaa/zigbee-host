@@ -22,9 +22,9 @@ use alloc::vec::Vec;
 use ieee802154_core::aes_ccm::Aes128;
 use ieee802154_core::frame::{parse_frame, FrameError, FrameType, MAX_PSDU_LEN};
 use ieee802154_core::spinel::{Iid, SpinelCmd, SpinelError, SpinelProp};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
-use self::bdb_13_0402::sec10_tclk::{TclkDiagEvent, TCLK_DIAG_RING_CAP};
+use self::bdb_13_0402::sec10_tclk::{TclkDiagEvent, TCLK_CIPHER_CACHE_CAP, TCLK_DIAG_RING_CAP};
 use self::zigbee_pro_05_3474::annex_d_mac::IndirectTxEntry;
 use self::zigbee_pro_05_3474::ch3_nwk::routing::{lqi_to_link_cost, RouteDiscoveryTable};
 use crate::aps_zcl::{
@@ -593,7 +593,8 @@ impl DeviceRecord {
 pub struct ZigbeeHost {
     config: ZigbeeHostConfig,
     nwk_cipher: Aes128,
-    prev_network_key: Option<(u8, [u8; 16], Aes128)>,
+    prev_network_key: Option<(u8, Zeroizing<[u8; 16]>, Aes128)>,
+    prev_nwk_incoming_fc: FxHashMap<u64, u32>,
     well_known_data_cipher: Aes128,
     well_known_ktk_cipher: Aes128,
     well_known_klk_cipher: Aes128,
@@ -620,10 +621,11 @@ pub struct ZigbeeHost {
     gp_dup: crate::green_power::GpDuplicateTable,
     end_device_timeouts: FxHashMap<u16, u8>,
     sleepy_neighbors: BTreeSet<u16>,
-    install_code_keys: FxHashMap<u64, [u8; 16]>,
-    pending_tclk_keys: FxHashMap<u64, (u32, [u8; 16])>,
+    install_code_keys: FxHashMap<u64, Zeroizing<[u8; 16]>>,
+    pending_tclk_keys: FxHashMap<u64, (u32, Zeroizing<[u8; 16]>)>,
     pending_tclk_seq: u32,
-    tclk_cipher_cache: Vec<(u64, Aes128)>,
+    tclk_cipher_cache: [Option<(u64, Aes128)>; TCLK_CIPHER_CACHE_CAP],
+    tclk_cipher_cache_next: u8,
     tclk_rng_seed: Option<[u8; 32]>,
     tclk_rng_counter: u64,
     permit_join_until_us: Option<u64>,
@@ -660,18 +662,8 @@ pub struct ZigbeeHost {
 
 impl Drop for ZigbeeHost {
     fn drop(&mut self) {
-        for key in self
-            .install_code_keys
-            .values_mut()
-            .chain(self.pending_tclk_keys.values_mut().map(|(_, k)| k))
-        {
-            key.zeroize();
-        }
         if let Some(ref mut seed) = self.tclk_rng_seed {
             seed.zeroize();
-        }
-        if let Some((_, ref mut prev_key, _)) = self.prev_network_key {
-            prev_key.zeroize();
         }
     }
 }
@@ -690,6 +682,7 @@ impl ZigbeeHost {
             config,
             nwk_cipher,
             prev_network_key: None,
+            prev_nwk_incoming_fc: FxHashMap::default(),
             well_known_data_cipher,
             well_known_ktk_cipher,
             well_known_klk_cipher,
@@ -719,7 +712,8 @@ impl ZigbeeHost {
             install_code_keys: FxHashMap::default(),
             pending_tclk_keys: FxHashMap::default(),
             pending_tclk_seq: 0,
-            tclk_cipher_cache: Vec::new(),
+            tclk_cipher_cache: core::array::from_fn(|_| None),
+            tclk_cipher_cache_next: 0,
             tclk_rng_seed,
             tclk_rng_counter: 0,
             permit_join_until_us: None,
@@ -824,9 +818,6 @@ impl ZigbeeHost {
                 .map(|(&k, _)| k);
             let evict_ieee = evict_ieee?;
             self.devices.remove(&evict_ieee);
-            if let Some((_, ref mut key)) = self.pending_tclk_keys.get_mut(&evict_ieee) {
-                key.zeroize();
-            }
             self.pending_tclk_keys.remove(&evict_ieee);
         }
         let rec = self.devices.entry(ieee).or_default();
@@ -1254,7 +1245,7 @@ impl ZigbeeHost {
                 }
                 HostScheduledTx::Broadcast(bcast) => {
                     if let Ok(len) =
-                        self.build_broadcast_spinel_into(&bcast, now_us, &mut spinel_buf)
+                        self.build_broadcast_spinel_into(&bcast, now_us, true, &mut spinel_buf)
                     {
                         emit(&spinel_buf[..len]);
                     }
@@ -1418,9 +1409,7 @@ impl ZigbeeHost {
             self.aps_dup_table.remove_src(short_addr);
             self.shaper.purge_device(short_addr);
         }
-        if let Some((_, k)) = self.pending_tclk_keys.get_mut(&device_ieee) {
-            k.zeroize();
-        }
+        self.prev_nwk_incoming_fc.remove(&device_ieee);
         self.pending_tclk_keys.remove(&device_ieee);
         self.invalidate_tclk_cipher_cache(device_ieee);
         self.remove_end_device_child(device_ieee);

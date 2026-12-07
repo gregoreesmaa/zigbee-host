@@ -4,16 +4,16 @@
 
 use alloc::vec::Vec;
 
-use ieee802154_core::aes_ccm::Aes128;
+use ieee802154_core::aes_ccm::{Aes128, CcmError};
 use ieee802154_core::frame::{FrameError, FrameType, MAX_PSDU_LEN};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::aps_zcl::{
-    build_aps_tunnel_data, build_remove_device_aps, build_switch_key_aps, build_transport_key_aps,
+    build_remove_device_aps, build_switch_key_aps, build_transport_key_aps,
     build_transport_key_aps_with_cipher, decrypt_aps_command_payload_into, ApsDeliveryMode,
     ApsHeader, ApsZclError, RemoveDeviceCommand, SwitchKeyCommand, TransportKeyCommand,
-    UpdateDeviceCommand, UpdateDeviceStatus, APS_CMD_REQUEST_KEY, APS_CMD_UPDATE_DEVICE,
-    APS_CMD_VERIFY_KEY,
+    UpdateDeviceCommand, UpdateDeviceStatus, APS_CMD_REQUEST_KEY, APS_CMD_TUNNEL_DATA,
+    APS_CMD_UPDATE_DEVICE, APS_CMD_VERIFY_KEY,
 };
 use crate::host::bdb_13_0402::sec10_tclk::{
     DIAG_APS_CMD_DUP, DIAG_APS_CMD_ERR, DIAG_ASSOC_JOIN, DIAG_DEV_LEAVE,
@@ -22,7 +22,7 @@ use crate::host::{
     HostError, HostEvent, RxApsMeta, ZigbeeHost, COORDINATOR_SHORT_ADDR, DEV_FLAG_HAS_APS_FC,
     DEV_FLAG_HAS_NWK_FC, DEV_FLAG_SENT_EXT_NONCE,
 };
-use crate::nwk::{NwkFrameControl, NwkHeader, NWK_BROADCAST_RX_ON_IDLE};
+use crate::nwk::{NwkError, NwkFrameControl, NwkHeader, NWK_BROADCAST_RX_ON_IDLE};
 use crate::storm_shaper::BroadcastTx;
 
 impl ZigbeeHost {
@@ -33,13 +33,23 @@ impl ZigbeeHost {
         dst_ieee: u64,
         inner_aps_bytes: &[u8],
     ) -> Result<Vec<u8>, HostError> {
-        let tunnel_payload = build_aps_tunnel_data(dst_ieee, inner_aps_bytes);
         let outer_aps_cnt = self.shaper.alloc_aps_counter();
         // Zigbee PRO `05-3474-23` §4.4.11 (p. 461) & Table 4-7 (p. 429):
         // Tunnel-Data outer APS header sets security = false, ack_request = false.
-        let mut outer_aps = ApsHeader::command(outer_aps_cnt, false, false).encode();
-        outer_aps.extend_from_slice(&tunnel_payload);
-        self.build_encrypted_nwk_data_spinel(router_short, true, &outer_aps)
+        let mut outer_aps = [0u8; MAX_PSDU_LEN];
+        let hdr_len =
+            ApsHeader::command(outer_aps_cnt, false, false).try_encode_into(&mut outer_aps)?;
+        let total_len = hdr_len
+            .checked_add(9)
+            .and_then(|n| n.checked_add(inner_aps_bytes.len()))
+            .ok_or(HostError::Frame(FrameError::BufferTooSmall))?;
+        if total_len > MAX_PSDU_LEN {
+            return Err(HostError::Frame(FrameError::BufferTooSmall));
+        }
+        outer_aps[hdr_len] = APS_CMD_TUNNEL_DATA;
+        outer_aps[hdr_len + 1..hdr_len + 9].copy_from_slice(&dst_ieee.to_le_bytes());
+        outer_aps[hdr_len + 9..total_len].copy_from_slice(inner_aps_bytes);
+        self.build_encrypted_nwk_data_spinel(router_short, true, &outer_aps[..total_len])
     }
 
     /// Build a Spinel `IID 1` `StreamRaw` frame carrying an NWK-encrypted APS `Tunnel-Data`
@@ -96,7 +106,7 @@ impl ZigbeeHost {
         nwk_hdr.try_encode_into(&mut nwk_buf[..hdr_len])?;
         nwk_buf[hdr_len..total_nwk].copy_from_slice(aps_bytes);
 
-        let frame = self.wrap_mac_data_spinel(dst_short, true, &nwk_buf[..total_nwk])?;
+        let frame = self.wrap_mac_data_ext_dst_spinel(dst_ieee, true, &nwk_buf[..total_nwk])?;
         self.mark_sent_ext_nonce_ieee(dst_ieee);
         self.mark_sent_ext_nonce_short(dst_short);
         Ok(frame)
@@ -137,12 +147,12 @@ impl ZigbeeHost {
         let src_addr = nwk_header.src_addr;
         let mut verified_pending_aps_fc: Option<u32> = None;
         if aps.security {
-            let mut aps_dec_buf = [0u8; MAX_PSDU_LEN];
+            let mut aps_dec_buf = Zeroizing::new([0u8; MAX_PSDU_LEN]);
             let (aps_fc, dec_len, used_pending_key) = match self.decrypt_aps_with_device_key(
                 nwk_payload,
                 aps_len,
                 aps_originator_ieee,
-                &mut aps_dec_buf,
+                aps_dec_buf.as_mut_slice(),
             ) {
                 Ok((fc, len)) => (fc, len, false),
                 Err(err) => {
@@ -153,7 +163,7 @@ impl ZigbeeHost {
                             aps_len,
                             pending_key,
                             Some(aps_originator_ieee),
-                            &mut aps_dec_buf,
+                            aps_dec_buf.as_mut_slice(),
                         ) {
                             Ok((fc, len)) => (fc, len, true),
                             Err(pend_err) => {
@@ -399,9 +409,7 @@ impl ZigbeeHost {
         let src_addr = nwk_header.src_addr;
         let cmd_id = *cmd_payload.first().ok_or(ApsZclError::TooShort)?;
         if verified_pending_aps_fc.is_some() && cmd_id != APS_CMD_VERIFY_KEY {
-            return Err(HostError::ApsZcl(ApsZclError::Crypto(
-                ieee802154_core::aes_ccm::CcmError::AuthFailed,
-            )));
+            return Err(HostError::ApsZcl(ApsZclError::Crypto(CcmError::AuthFailed)));
         }
         match cmd_id {
             APS_CMD_UPDATE_DEVICE => {
@@ -411,6 +419,11 @@ impl ZigbeeHost {
                     return Err(HostError::ApsZcl(ApsZclError::InvalidDeliveryMode(
                         aps.delivery_mode as u8,
                     )));
+                }
+                let is_known_originator = self.devices.contains_key(&aps_originator_ieee)
+                    || self.short_to_ieee.get(&src_addr) == Some(&aps_originator_ieee);
+                if !is_known_originator {
+                    return Err(HostError::ApsZcl(ApsZclError::Crypto(CcmError::AuthFailed)));
                 }
                 let originator_has_unique_key = self
                     .device_custom_link_key_ref(aps_originator_ieee)
@@ -530,11 +543,13 @@ impl ZigbeeHost {
                         rec.incoming_nwk_fc = 0;
                         rec.incoming_aps_fc = 0;
                         rec.flags = 0;
+                        self.rx_fc_dirty = true;
                         remove_rec = rec.is_empty();
                     }
                     if remove_rec {
                         self.devices.remove(&upd.device_ieee);
                     }
+                    self.prev_nwk_incoming_fc.remove(&upd.device_ieee);
                     self.invalidate_tclk_cipher_cache(upd.device_ieee);
                     self.pending_tclk_keys.remove(&upd.device_ieee);
                     self.aps_dup_table.remove_src(upd.device_short);
@@ -573,17 +588,16 @@ impl ZigbeeHost {
                             )
                         }
                     });
-                    if let Ok(frame) = tk_frame {
-                        if parent_short == COORDINATOR_SHORT_ADDR {
-                            self.enqueue_indirect_or_immediate_for_ieee(
-                                upd.device_ieee,
-                                upd.device_short,
-                                frame,
-                                now_us,
-                            );
-                        } else {
-                            self.immediate_tx.push_back(frame);
-                        }
+                    let frame = tk_frame?;
+                    if parent_short == COORDINATOR_SHORT_ADDR {
+                        self.enqueue_indirect_or_immediate_for_ieee(
+                            upd.device_ieee,
+                            upd.device_short,
+                            frame,
+                            now_us,
+                        );
+                    } else {
+                        self.immediate_tx.push_back(frame);
                     }
                 }
                 Ok(HostEvent::UpdateDevice {
@@ -647,6 +661,9 @@ impl ZigbeeHost {
                         rec.flags &= !(DEV_FLAG_HAS_NWK_FC | DEV_FLAG_SENT_EXT_NONCE);
                         self.rx_fc_dirty = true;
                     }
+                    self.prev_nwk_incoming_fc.remove(&upd.device_ieee);
+                    self.aps_dup_table.remove_src(upd.device_short);
+                    self.shaper.purge_device(upd.device_short);
                     let aps_fc = self.alloc_aps_frame_counter()?;
                     let cmd = TransportKeyCommand {
                         network_key: self.config.network_key,
@@ -682,17 +699,16 @@ impl ZigbeeHost {
                             )
                         }
                     });
-                    if let Ok(frame) = tk_frame {
-                        if parent_short == COORDINATOR_SHORT_ADDR {
-                            self.enqueue_indirect_or_immediate_for_ieee(
-                                upd.device_ieee,
-                                upd.device_short,
-                                frame,
-                                now_us,
-                            );
-                        } else {
-                            self.immediate_tx.push_back(frame);
-                        }
+                    let frame = tk_frame?;
+                    if parent_short == COORDINATOR_SHORT_ADDR {
+                        self.enqueue_indirect_or_immediate_for_ieee(
+                            upd.device_ieee,
+                            upd.device_short,
+                            frame,
+                            now_us,
+                        );
+                    } else {
+                        self.immediate_tx.push_back(frame);
                     }
                 }
                 Ok(HostEvent::UpdateDevice {
@@ -752,7 +768,7 @@ impl ZigbeeHost {
             payload: aps_bytes,
         };
         let mut out = [0u8; MAX_PSDU_LEN + 8];
-        let len = self.build_broadcast_spinel_into(&bcast, 0, &mut out)?;
+        let len = self.build_broadcast_spinel_into(&bcast, 0, false, &mut out)?;
         Ok(out[..len].to_vec())
     }
 
@@ -776,19 +792,23 @@ impl ZigbeeHost {
         new_key: [u8; 16],
         new_key_seq_num: u8,
     ) -> Result<Vec<u8>, HostError> {
+        if new_key_seq_num == self.config.network_key_seq_num {
+            return Err(HostError::Nwk(NwkError::InvalidKeySeqNum(new_key_seq_num)));
+        }
         let switch_frame = self.build_switch_key_broadcast_spinel(new_key_seq_num)?;
         let old_seq = self.config.network_key_seq_num;
-        let old_key = self.config.network_key;
-        let old_cipher = Aes128::new(&old_key);
-        if let Some((_, ref mut prior_key, _)) = self.prev_network_key {
-            prior_key.zeroize();
-        }
+        let old_key = Zeroizing::new(self.config.network_key);
+        let old_cipher = core::mem::replace(&mut self.nwk_cipher, Aes128::new(&new_key));
         self.prev_network_key = Some((old_seq, old_key, old_cipher));
         self.config.network_key = new_key;
         self.config.network_key_seq_num = new_key_seq_num;
-        self.nwk_cipher = Aes128::new(&self.config.network_key);
+        self.pending_passive_acks.clear();
         self.nwk_frame_counter = 1;
-        for rec in self.devices.values_mut() {
+        self.prev_nwk_incoming_fc.clear();
+        for (&ieee, rec) in &mut self.devices {
+            if rec.has_nwk_fc() {
+                self.prev_nwk_incoming_fc.insert(ieee, rec.incoming_nwk_fc);
+            }
             rec.incoming_nwk_fc = 0;
             rec.flags &= !DEV_FLAG_HAS_NWK_FC;
         }
@@ -799,19 +819,16 @@ impl ZigbeeHost {
     /// Explicitly stage a previous network key for incoming NWK decryption fallback during
     /// key rotation (`05-3474-23` §4.7.3.12.6, p. 523).
     pub fn set_previous_network_key(&mut self, prev_key_seq_num: u8, prev_key: [u8; 16]) {
-        if let Some((_, ref mut prior_key, _)) = self.prev_network_key {
-            prior_key.zeroize();
-        }
+        let prev_key = Zeroizing::new(prev_key);
         let cipher = Aes128::new(&prev_key);
         self.prev_network_key = Some((prev_key_seq_num, prev_key, cipher));
+        self.prev_nwk_incoming_fc.clear();
     }
 
     /// Clear and zeroize the previous network key fallback once the rotation transition window ends.
     pub fn clear_previous_network_key(&mut self) {
-        if let Some((_, ref mut prior_key, _)) = self.prev_network_key {
-            prior_key.zeroize();
-        }
         self.prev_network_key = None;
+        self.prev_nwk_incoming_fc.clear();
     }
 
     /// Return whether `allowRejoinsWithWellKnownKey` (`05-3474-23` §4.7.3) is enabled.
@@ -822,5 +839,65 @@ impl ZigbeeHost {
     /// Configure `allowRejoinsWithWellKnownKey` (`05-3474-23` §4.7.3).
     pub fn set_allow_rejoins_with_well_known_key(&mut self, allow: bool) {
         self.config.allow_rejoins_with_well_known_key = allow;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::ZigbeeHostConfig;
+
+    #[test]
+    fn update_device_requires_known_originator_ieee() {
+        let cfg = ZigbeeHostConfig::new(0x1A62, 0x0012_4B00_0000_0001, [0x11; 16], 15);
+        let mut host = ZigbeeHost::new(cfg);
+
+        let router_short = 0x2400;
+        let unknown_ieee = 0x0015_8D00_DEAD_0001;
+        let nwk_hdr = NwkHeader {
+            frame_ctrl: NwkFrameControl::data_secured(),
+            dst_addr: COORDINATOR_SHORT_ADDR,
+            src_addr: router_short,
+            radius: 10,
+            seq_num: 1,
+            dst_ieee: None,
+            src_ieee: Some(unknown_ieee),
+            multicast_ctrl: None,
+            source_route: None,
+        };
+        let aps_hdr = ApsHeader::command(1, false, false);
+        let upd = UpdateDeviceCommand {
+            device_ieee: 0x0015_8D00_7777_0001,
+            device_short: 0x2401,
+            status: UpdateDeviceStatus::StandardUnsecuredJoin,
+        };
+        let payload = upd.encode();
+
+        // Unknown originator (not in devices and not bound in short_to_ieee) -> rejected!
+        assert_eq!(
+            host.dispatch_aps_command_payload(
+                &nwk_hdr,
+                &aps_hdr,
+                &payload,
+                unknown_ieee,
+                None,
+                1_000,
+            ),
+            Err(HostError::ApsZcl(ApsZclError::Crypto(CcmError::AuthFailed)))
+        );
+
+        // Once bound via short_to_ieee / devices, legitimate router is accepted.
+        assert!(host.bind_short_to_ieee(router_short, unknown_ieee));
+        assert!(matches!(
+            host.dispatch_aps_command_payload(
+                &nwk_hdr,
+                &aps_hdr,
+                &payload,
+                unknown_ieee,
+                None,
+                2_000,
+            ),
+            Ok((HostEvent::UpdateDevice { parent_short, .. }, None)) if parent_short == router_short
+        ));
     }
 }

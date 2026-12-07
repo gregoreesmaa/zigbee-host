@@ -20,7 +20,7 @@ use crate::host::bdb_13_0402::sec10_tclk::DIAG_DEV_LEAVE;
 use crate::host::{
     HostError, HostEvent, RxApsMeta, ZigbeeHost, COORDINATOR_SHORT_ADDR, DEV_FLAG_HAS_NWK_FC,
     DEV_FLAG_SENT_EXT_NONCE, MAC_ASSOC_STATUS_PAN_ACCESS_DENIED, MAC_ASSOC_STATUS_PAN_AT_CAPACITY,
-    MAC_ASSOC_STATUS_SUCCESS, MAC_BROADCAST_ADDR, MAX_DENIED_ASSOC_INDIRECT_DEVICES,
+    MAC_ASSOC_STATUS_SUCCESS, MAC_BROADCAST_ADDR, MAX_DENIED_ASSOC_INDIRECT_DEVICES, MAX_DEVICES,
     MAX_INDIRECT_TX_DEVICES, MAX_PENDING_REJOIN_SLEEPY, PENDING_REJOIN_SLEEPY_TTL_US,
     UNSECURED_REJOIN_COOLDOWN_CAP, UNSECURED_REJOIN_GLOBAL_MAX_PER_SEC,
     UNSECURED_REJOIN_GLOBAL_WINDOW_US, UNSECURED_REJOIN_PER_IEEE_COOLDOWN_US,
@@ -155,7 +155,19 @@ impl ZigbeeHost {
         if auth_src_ieee == self.config.ext_addr {
             return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
         }
-        if !used_prev_nwk_key {
+        if used_prev_nwk_key {
+            if let Some(&prev_fc) = self.prev_nwk_incoming_fc.get(&auth_src_ieee) {
+                if aux.frame_counter <= prev_fc {
+                    // Enforce strict monotonicity under the previous network key sequence number
+                    // during rotation transition so captured old-key frames cannot be replayed.
+                    return Err(HostError::Nwk(NwkError::ReplayDetected));
+                }
+            } else if self.prev_nwk_incoming_fc.len() >= MAX_DEVICES {
+                return Err(HostError::Nwk(NwkError::ReplayDetected));
+            }
+            self.prev_nwk_incoming_fc
+                .insert(auth_src_ieee, aux.frame_counter);
+        } else {
             let Some(rec) = self.ensure_device_entry_mut(auth_src_ieee) else {
                 return Err(HostError::Nwk(NwkError::ReplayDetected));
             };
@@ -1290,7 +1302,7 @@ impl ZigbeeHost {
             payload,
         };
         let mut out = [0u8; MAX_PSDU_LEN + 8];
-        let len = self.build_broadcast_spinel_into(&bcast, now_us, &mut out)?;
+        let len = self.build_broadcast_spinel_into(&bcast, now_us, false, &mut out)?;
         Ok(out[..len].to_vec())
     }
 

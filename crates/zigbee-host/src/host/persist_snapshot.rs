@@ -210,6 +210,7 @@ impl ZigbeeHost {
         self.config.network_key = snap.network_key;
         self.config.network_key_seq_num = snap.network_key_seq_num;
         self.nwk_cipher = Aes128::new(&self.config.network_key);
+        self.prev_nwk_incoming_fc.clear();
 
         let safe_nwk_fc = snap.outgoing_nwk_fc.saturating_add(SNAPSHOT_FC_SAFETY_JUMP);
         let safe_aps_fc = snap.outgoing_aps_fc.saturating_add(SNAPSHOT_FC_SAFETY_JUMP);
