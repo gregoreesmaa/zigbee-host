@@ -121,16 +121,18 @@ pub mod zdo {
     pub use crate::aps_zcl::{
         build_mgmt_lqi_req, build_mgmt_rtg_req, build_node_desc_req, build_power_desc_req,
         build_zdo_mgmt_permit_joining_req, parse_match_desc_req_header, parse_mgmt_lqi_req,
-        parse_mgmt_rtg_req, parse_node_desc_req, parse_power_desc_req,
+        parse_mgmt_rtg_req, parse_node_desc_req, parse_parent_annce_header, parse_power_desc_req,
         parse_zdo_mgmt_permit_joining_req, ActiveEpRsp, AddrRsp, DeviceAnnce, IeeeAddrReq,
         MatchDescReq, MatchDescRsp, MgmtLqiNeighborEntry, MgmtLqiRsp, MgmtRtgEntry, MgmtRtgRsp,
-        NodeDescRsp, NodeDescriptor, NwkAddrReq, PowerDescRsp, SimpleDescRsp, SimpleDescriptor,
-        COORDINATOR_POWER_DESC, MGMT_LQI_MAX_ENTRIES_PER_RSP, MGMT_RTG_MAX_ENTRIES_PER_RSP,
-        PROFILE_ZDO, ZDO_ACTIVE_EP_REQ, ZDO_ACTIVE_EP_RSP, ZDO_CLUSTER_MGMT_PERMIT_JOINING_REQ,
-        ZDO_IEEE_ADDR_REQ, ZDO_IEEE_ADDR_RSP, ZDO_MATCH_DESC_REQ, ZDO_MATCH_DESC_RSP,
-        ZDO_MGMT_LQI_REQ, ZDO_MGMT_LQI_RSP, ZDO_MGMT_RTG_REQ, ZDO_MGMT_RTG_RSP, ZDO_NODE_DESC_REQ,
-        ZDO_NODE_DESC_RSP, ZDO_NWK_ADDR_REQ, ZDO_NWK_ADDR_RSP, ZDO_POWER_DESC_REQ,
-        ZDO_POWER_DESC_RSP, ZDO_SIMPLE_DESC_REQ, ZDO_SIMPLE_DESC_RSP, ZDO_STATUS_INVALID_EP,
+        NodeDescRsp, NodeDescriptor, NwkAddrReq, ParentAnnce, ParentAnnceRsp, PowerDescRsp,
+        SimpleDescRsp, SimpleDescriptor, COORDINATOR_POWER_DESC, MGMT_LQI_MAX_ENTRIES_PER_RSP,
+        MGMT_RTG_MAX_ENTRIES_PER_RSP, PROFILE_ZDO, ZDO_ACTIVE_EP_REQ, ZDO_ACTIVE_EP_RSP,
+        ZDO_CLUSTER_MGMT_PERMIT_JOINING_REQ, ZDO_IEEE_ADDR_REQ, ZDO_IEEE_ADDR_RSP,
+        ZDO_MATCH_DESC_REQ, ZDO_MATCH_DESC_RSP, ZDO_MGMT_LQI_REQ, ZDO_MGMT_LQI_RSP,
+        ZDO_MGMT_RTG_REQ, ZDO_MGMT_RTG_RSP, ZDO_NODE_DESC_REQ, ZDO_NODE_DESC_RSP, ZDO_NWK_ADDR_REQ,
+        ZDO_NWK_ADDR_RSP, ZDO_PARENT_ANNCE, ZDO_PARENT_ANNCE_RSP, ZDO_POWER_DESC_REQ,
+        ZDO_POWER_DESC_RSP, ZDO_SIMPLE_DESC_REQ, ZDO_SIMPLE_DESC_RSP, ZDO_STATUS_DEVICE_NOT_FOUND,
+        ZDO_STATUS_INVALID_EP, ZDO_STATUS_INV_REQUESTTYPE, ZDO_STATUS_NOT_ACTIVE,
         ZDO_STATUS_SUCCESS,
     };
 }
@@ -143,14 +145,15 @@ pub use aps_zcl::{
     decrypt_aps_command_payload_into, derive_domain_key, derive_install_code_link_key,
     derive_key_load_key, derive_key_verify_hash, parse_aps_tunnel_data,
     parse_match_desc_req_header, parse_mgmt_lqi_req, parse_mgmt_rtg_req, parse_node_desc_req,
-    parse_power_desc_req, parse_transport_link_key_aps, parse_zcl_read_attributes,
-    parse_zcl_read_attributes_response, parse_zdo_mgmt_permit_joining_req,
-    scan_zcl_read_attr_rsp_on_off, scan_zcl_report_on_off, zigbee_alliance_09_key_load_key,
-    zigbee_alliance_09_key_transport_key, zigbee_install_code_crc16, ActiveEpRsp, AddrRsp,
-    ApsDeliveryMode, ApsDupTable, ApsFrameType, ApsHeader, ApsTunnelData, ApsZclError,
-    AttributeReport, ConfirmKeyCommand, DeviceAnnce, IeeeAddrReq, MatchDescReq, MatchDescRsp,
-    MgmtLqiNeighborEntry, MgmtLqiRsp, MgmtRtgEntry, MgmtRtgRsp, MoveToLevelWithOnOff, NodeDescRsp,
-    NodeDescriptor, NwkAddrReq, OnOffCmd, PowerDescRsp, ReadAttributeStatusRecord, ReportingConfig,
+    parse_parent_annce_header, parse_power_desc_req, parse_transport_link_key_aps,
+    parse_zcl_read_attributes, parse_zcl_read_attributes_response,
+    parse_zdo_mgmt_permit_joining_req, scan_zcl_read_attr_rsp_on_off, scan_zcl_report_on_off,
+    zigbee_alliance_09_key_load_key, zigbee_alliance_09_key_transport_key,
+    zigbee_install_code_crc16, ActiveEpRsp, AddrRsp, ApsDeliveryMode, ApsDupTable, ApsFrameType,
+    ApsHeader, ApsTunnelData, ApsZclError, AttributeReport, ConfirmKeyCommand, DeviceAnnce,
+    IeeeAddrReq, MatchDescReq, MatchDescRsp, MgmtLqiNeighborEntry, MgmtLqiRsp, MgmtRtgEntry,
+    MgmtRtgRsp, MoveToLevelWithOnOff, NodeDescRsp, NodeDescriptor, NwkAddrReq, OnOffCmd,
+    ParentAnnce, ParentAnnceRsp, PowerDescRsp, ReadAttributeStatusRecord, ReportingConfig,
     RequestKeyCommand, SimpleDescRsp, SimpleDescriptor, TransportKeyCommand,
     TransportLinkKeyCommand, UpdateDeviceCommand, UpdateDeviceStatus, VerifyKeyCommand,
     ZclDirection, ZclFrameType, ZclHeader, ZclValue, APS_CMD_CONFIRM_KEY, APS_CMD_REQUEST_KEY,
@@ -166,10 +169,11 @@ pub use aps_zcl::{
     ZCL_CMD_READ_ATTRIBUTES_RESPONSE, ZCL_STATUS_SUCCESS, ZDO_ACTIVE_EP_REQ, ZDO_ACTIVE_EP_RSP,
     ZDO_CLUSTER_MGMT_PERMIT_JOINING_REQ, ZDO_IEEE_ADDR_REQ, ZDO_IEEE_ADDR_RSP, ZDO_MATCH_DESC_REQ,
     ZDO_MATCH_DESC_RSP, ZDO_MGMT_LQI_REQ, ZDO_MGMT_LQI_RSP, ZDO_MGMT_RTG_REQ, ZDO_MGMT_RTG_RSP,
-    ZDO_NODE_DESC_REQ, ZDO_NODE_DESC_RSP, ZDO_NWK_ADDR_REQ, ZDO_NWK_ADDR_RSP, ZDO_POWER_DESC_REQ,
-    ZDO_POWER_DESC_RSP, ZDO_SIMPLE_DESC_REQ, ZDO_SIMPLE_DESC_RSP, ZDO_STATUS_INVALID_EP,
-    ZDO_STATUS_SUCCESS, ZIGBEE_ALLIANCE_09_KEY, ZIGBEE_ALLIANCE_09_KEY_LOAD_KEY,
-    ZIGBEE_ALLIANCE_09_KEY_TRANSPORT_KEY,
+    ZDO_NODE_DESC_REQ, ZDO_NODE_DESC_RSP, ZDO_NWK_ADDR_REQ, ZDO_NWK_ADDR_RSP, ZDO_PARENT_ANNCE,
+    ZDO_PARENT_ANNCE_RSP, ZDO_POWER_DESC_REQ, ZDO_POWER_DESC_RSP, ZDO_SIMPLE_DESC_REQ,
+    ZDO_SIMPLE_DESC_RSP, ZDO_STATUS_DEVICE_NOT_FOUND, ZDO_STATUS_INVALID_EP,
+    ZDO_STATUS_INV_REQUESTTYPE, ZDO_STATUS_NOT_ACTIVE, ZDO_STATUS_SUCCESS, ZIGBEE_ALLIANCE_09_KEY,
+    ZIGBEE_ALLIANCE_09_KEY_LOAD_KEY, ZIGBEE_ALLIANCE_09_KEY_TRANSPORT_KEY,
 };
 pub use green_power::{
     build_gp_nonce, decrypt_gp_frame_into, encode_gp_frame_into, encrypt_gp_frame_into,
@@ -230,7 +234,8 @@ pub use storm_shaper::{
     UnicastTx, BTT_MAX_ACTIVE, BTT_WINDOW_US, DEFAULT_STATE_TTL_US, DEFAULT_VERIFICATION_DELAY_US,
     DEFAULT_VERIFICATION_STAGGER_US, DEFAULT_VERIFICATION_TIMEOUT_US, GENERAL_BCAST_MAX_ACTIVE,
     GENERAL_BCAST_SPACING_US, INTERACTIVE_GEAR1_SPACING_US, INTERACTIVE_GEAR2_SPACING_US,
-    INTERACTIVE_SETTLE_IDLE_US, LINK_STATUS_SPACING_US, PRIORITY_BCAST_SPACING_US,
+    INTERACTIVE_SETTLE_IDLE_US, LINK_STATUS_SPACING_US, MAX_KNOWN_LIGHT_STATES,
+    PRIORITY_BCAST_SPACING_US,
 };
 
 #[cfg(test)]
@@ -278,6 +283,29 @@ mod tests {
         nwk_frame_type: NwkFrameType,
         payload: &[u8],
     ) -> Vec<u8> {
+        wrap_device_spinel_data_dst(
+            pan_id,
+            src_short,
+            src_ieee,
+            COORDINATOR_SHORT_ADDR,
+            nwk_key,
+            frame_counter,
+            nwk_frame_type,
+            payload,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn wrap_device_spinel_data_dst(
+        pan_id: u16,
+        src_short: u16,
+        src_ieee: u64,
+        nwk_dst: u16,
+        nwk_key: &[u8; 16],
+        frame_counter: u32,
+        nwk_frame_type: NwkFrameType,
+        payload: &[u8],
+    ) -> Vec<u8> {
         let mut nwk_fcf = if nwk_frame_type == NwkFrameType::Command {
             NwkFrameControl::command_secured()
         } else {
@@ -286,7 +314,7 @@ mod tests {
         nwk_fcf.security = true;
         let nwk_hdr = NwkHeader {
             frame_ctrl: nwk_fcf,
-            dst_addr: COORDINATOR_SHORT_ADDR,
+            dst_addr: nwk_dst,
             src_addr: src_short,
             radius: 10,
             seq_num: 42,
@@ -298,12 +326,17 @@ mod tests {
         let aux = NwkAuxSecHeader::network_key(frame_counter, src_ieee, 0);
         let enc_nwk = encrypt_nwk_frame(&nwk_hdr, &aux, payload, nwk_key).unwrap();
 
+        let mac_dst = if nwk_dst >= 0xFFF8 {
+            crate::host::MAC_BROADCAST_ADDR
+        } else {
+            COORDINATOR_SHORT_ADDR
+        };
         let mac_builder = FrameBuilder {
             fcf: FrameControl {
                 frame_type: FrameType::Data,
                 security_enabled: false,
                 frame_pending: false,
-                ack_request: true,
+                ack_request: mac_dst != crate::host::MAC_BROADCAST_ADDR,
                 pan_id_compression: true,
                 seq_num_suppression: false,
                 ie_present: false,
@@ -313,7 +346,7 @@ mod tests {
             },
             seq_num: Some(7),
             dst_pan_id: Some(pan_id),
-            dst_addr: Addr::Short(COORDINATOR_SHORT_ADDR),
+            dst_addr: Addr::Short(mac_dst),
             src_pan_id: None,
             src_addr: Addr::Short(src_short),
             aux_security: None,
@@ -10368,7 +10401,7 @@ mod tests {
             &build_simple_desc_req(14, COORDINATOR_SHORT_ADDR, 9),
         ))
         .unwrap();
-        assert_eq!(sd_bad.status, ZDO_STATUS_INVALID_EP);
+        assert_eq!(sd_bad.status, ZDO_STATUS_NOT_ACTIVE);
         assert!(sd_bad.descriptor.is_none());
 
         // 5. Mgmt_Lqi_req with 260 neighbors -> clamped to 0xFF!
@@ -10379,6 +10412,16 @@ mod tests {
             &build_mgmt_lqi_req(15, 0),
         ))
         .unwrap();
+
+        let sd_oob = SimpleDescRsp::parse(&send_zdo(
+            ZDO_SIMPLE_DESC_REQ,
+            16,
+            16,
+            &build_simple_desc_req(16, COORDINATOR_SHORT_ADDR, 241),
+        ))
+        .unwrap();
+        assert_eq!(sd_oob.status, ZDO_STATUS_INVALID_EP);
+        assert!(sd_oob.descriptor.is_none());
         assert_eq!(lqi_rsp.status, ZDO_STATUS_SUCCESS);
         assert_eq!(lqi_rsp.neighbor_table_entries, u8::MAX);
         assert_eq!(lqi_rsp.entries.len(), MGMT_LQI_MAX_ENTRIES_PER_RSP);
@@ -12091,20 +12134,31 @@ mod tests {
         let mut md_aps4 =
             ApsHeader::zdo(ApsDeliveryMode::Broadcast, ZDO_MATCH_DESC_REQ, 4, false).encode();
         md_aps4.extend_from_slice(&md_nomatch.encode());
-        let rx4 = wrap_device_spinel_data(
+        let rx4 = wrap_device_spinel_data_dst(
             0x1A62,
             0x3333,
             DEVICE_IEEE,
+            0xFFFD,
             &TEST_NWK_KEY,
             4,
             NwkFrameType::Data,
             &md_aps4,
         );
-        host.handle_spinel_rx(&rx4, 4_000).unwrap();
-        assert!(
-            host.tick(4_000).is_empty(),
+        let ev4 = host.handle_spinel_rx(&rx4, 4_000).unwrap();
+        assert_eq!(
+            ev4,
+            HostEvent::IgnoredMacFrame(FrameType::Data),
             "broadcast Match_Desc_req with empty match_list must suppress Match_Desc_rsp"
         );
+        // No unicast Match_Desc_rsp should be emitted to 0x3333 (any TX is only NWK broadcast rebroadcast).
+        for tx in host.tick(4_000) {
+            let mac = parse_frame(decode_spinel_frame(&tx).unwrap().payload).unwrap();
+            assert_ne!(
+                mac.prefix.dst_addr,
+                Addr::Short(0x3333),
+                "broadcast Match_Desc_req with empty match_list must suppress Match_Desc_rsp"
+            );
+        }
 
         // 5. Unregister EP 242 and cap at MAX_LOCAL_ENDPOINTS (32)
         assert!(host.unregister_local_endpoint(242));
@@ -14495,12 +14549,13 @@ mod tests {
         let req_short = 0x2018u16;
         let req_ieee = 0x0015_8D00_4418_0001u64;
 
-        // Seed 3 neighbors on coordinator for extended NWK_addr_rsp / IEEE_addr_rsp pagination.
+        // Seed 3 EndDevice children + 1 Router sibling on coordinator for extended
+        // NWK_addr_rsp / IEEE_addr_rsp pagination (only EndDevice children are listed).
         for &s in &[0x3003u16, 0x3001, 0x3002] {
             host.neighbors_mut().upsert(NeighborEntry {
                 short_addr: s,
                 ext_addr: Some(0x0015_8D00_0000_0000 + u64::from(s)),
-                device_type: DeviceType::Router,
+                device_type: DeviceType::EndDevice,
                 incoming_cost: 1,
                 outgoing_cost: 1,
                 age: 0,
@@ -14508,6 +14563,16 @@ mod tests {
                 last_seen_us: 1_000,
             });
         }
+        host.neighbors_mut().upsert(NeighborEntry {
+            short_addr: 0x3004,
+            ext_addr: Some(0x0015_8D00_0000_3004),
+            device_type: DeviceType::Router,
+            incoming_cost: 1,
+            outgoing_cost: 1,
+            age: 0,
+            lqi: 240,
+            last_seen_us: 1_000,
+        });
 
         // 1. ZDO Match_Desc_req with wildcard profile_id=0xFFFF and nwk_addr=0xFFFF matches ep 1!
         let mut match_aps =
@@ -14563,7 +14628,7 @@ mod tests {
         let rsp = AddrRsp::parse(&dec.payload[aps_len..]).unwrap();
         assert_eq!(rsp.tsn, 0x33);
         assert_eq!(rsp.nwk_addr, COORDINATOR_SHORT_ADDR);
-        assert_eq!(rsp.extended, Some((3, 1, vec![0x3002, 0x3003])));
+        assert_eq!(rsp.extended, Some((2, 1, vec![0x3002, 0x3003])));
     }
 
     #[test]
@@ -19944,5 +20009,41 @@ mod tests {
                 0x0015_8D00_0000_0003
             ]
         );
+    }
+
+    #[test]
+    fn r1_a2_5_mgmt_lqi_unknown_ieee_encodes_u64_max() {
+        let mut host = ZigbeeHost::new(ZigbeeHostConfig::new(0x1A62, COORD_IEEE, TEST_NWK_KEY, 15));
+        host.neighbors_mut().upsert(NeighborEntry {
+            short_addr: 0x5555,
+            ext_addr: None,
+            device_type: DeviceType::Router,
+            incoming_cost: 1,
+            outgoing_cost: 1,
+            age: 0,
+            lqi: 210,
+            last_seen_us: 100,
+        });
+        let mut aps = ApsHeader::zdo(ApsDeliveryMode::Unicast, ZDO_MGMT_LQI_REQ, 1, false).encode();
+        aps.extend_from_slice(&build_mgmt_lqi_req(1, 0));
+        let rx = wrap_device_spinel_data(
+            0x1A62,
+            0x4444,
+            DEVICE_IEEE,
+            &TEST_NWK_KEY,
+            1,
+            NwkFrameType::Data,
+            &aps,
+        );
+        host.handle_spinel_rx(&rx, 1_000).unwrap();
+        let tx = host.tick(1_000);
+        assert_eq!(tx.len(), 1);
+        let mac = parse_frame(decode_spinel_frame(&tx[0]).unwrap().payload).unwrap();
+        let dec = decrypt_nwk_frame(mac.payload, &TEST_NWK_KEY, None).unwrap();
+        let (_, aps_len) = ApsHeader::parse(&dec.payload).unwrap();
+        let lqi = MgmtLqiRsp::parse(&dec.payload[aps_len..]).unwrap();
+        assert_eq!(lqi.entries.len(), 1);
+        assert_eq!(lqi.entries[0].network_addr, 0x5555);
+        assert_eq!(lqi.entries[0].extended_addr, u64::MAX);
     }
 }

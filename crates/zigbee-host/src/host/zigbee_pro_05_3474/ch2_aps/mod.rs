@@ -49,7 +49,23 @@ impl ZigbeeHost {
         let (aps, aps_len) = ApsHeader::parse(nwk_payload)?;
 
         if aps.frame_type == ApsFrameType::Ack {
-            let matched = self.shaper.on_aps_ack_at(src_addr, aps.aps_counter, now_us);
+            let matched = if !aps.ack_format {
+                match (aps.cluster_id, aps.src_endpoint, aps.dst_endpoint) {
+                    (Some(cluster_id), Some(src_ep), Some(dst_ep)) => {
+                        self.shaper.on_aps_data_ack_at(
+                            src_addr,
+                            aps.aps_counter,
+                            cluster_id,
+                            src_ep,
+                            dst_ep,
+                            now_us,
+                        )
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            };
             return Ok((
                 HostEvent::ApsAck {
                     src_addr,
@@ -283,6 +299,25 @@ impl ZigbeeHost {
                     .aps_dup_table
                     .contains(src_addr, aps.aps_counter, now_us)
             {
+                if aps.extended_header {
+                    if let Some(eh) = aps.ext_hdr {
+                        if eh.fragmentation == 0x01 || eh.fragmentation == 0x02 {
+                            let ack_blk = if eh.fragmentation == 0x01 {
+                                0
+                            } else {
+                                eh.block_number.unwrap_or(0)
+                            };
+                            self.enqueue_aps_frag_ack(src_addr, aps, ack_blk, 0xFF, now_us);
+                            return Ok((
+                                HostEvent::DuplicateApsFrame {
+                                    src_addr,
+                                    aps_counter: aps.aps_counter,
+                                },
+                                None,
+                            ));
+                        }
+                    }
+                }
                 self.maybe_enqueue_aps_ack(src_addr, aps, now_us);
                 return Ok((
                     HostEvent::DuplicateApsFrame {
@@ -297,6 +332,21 @@ impl ZigbeeHost {
         rec.incoming_aps_fc = aps_fc;
         rec.flags |= DEV_FLAG_HAS_APS_FC;
         self.rx_fc_dirty = true;
+        if aps.extended_header
+            && matches!(aps.ext_hdr, Some(eh) if eh.fragmentation == 0x01 || eh.fragmentation == 0x02)
+        {
+            return self.handle_aps_fragmented_data_rx(
+                nwk_header,
+                mac_src,
+                aps,
+                &aps_dec_buf[..dec_len],
+                now_us,
+                incoming_cost,
+                lqi,
+                capture_meta,
+                raw_zcl_only,
+            );
+        }
         if self
             .aps_dup_table
             .check_and_insert(src_addr, aps.aps_counter, now_us)
@@ -548,6 +598,8 @@ impl ZigbeeHost {
 
     /// Handle an incoming fragmented APS Data frame (`05-3474-23` §2.2.8.4.5.4, p. 105,
     /// `apscWindowSize = 1`).
+    #[cold]
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn handle_aps_fragmented_data_rx(
         &mut self,
@@ -561,6 +613,9 @@ impl ZigbeeHost {
         capture_meta: bool,
         raw_zcl_only: bool,
     ) -> Result<(HostEvent, Option<RxApsMeta>), HostError> {
+        if aps.delivery_mode != ApsDeliveryMode::Unicast || !aps.ack_request {
+            return Err(HostError::ApsZcl(ApsZclError::UnsupportedExtendedHeader));
+        }
         let src_addr = nwk_header.src_addr;
         let eh = aps
             .ext_hdr
@@ -581,6 +636,14 @@ impl ZigbeeHost {
             .aps_dup_table
             .contains(src_addr, aps.aps_counter, now_us)
         {
+            if aps.ack_request {
+                let ack_blk = if eh.fragmentation == 0x01 {
+                    0
+                } else {
+                    blk_field
+                };
+                self.enqueue_aps_frag_ack(src_addr, aps, ack_blk, 0xFF, now_us);
+            }
             return Ok((
                 HostEvent::DuplicateApsFrame {
                     src_addr,
@@ -807,10 +870,38 @@ impl ZigbeeHost {
         aps_counter: u8,
         out: &mut [u8],
     ) -> Result<usize, HostError> {
-        let Some(tx) = self.shaper.get_in_flight(dst_addr, aps_counter).cloned() else {
-            return Err(HostError::Frame(FrameError::TooShort));
+        let mut payload_buf = [0u8; MAX_PSDU_LEN];
+        let (dst_ep, src_ep, cluster_id, profile_id, ack_request, radius, payload_len) = {
+            let Some(tx) = self.shaper.get_in_flight(dst_addr, aps_counter) else {
+                return Err(HostError::Frame(FrameError::TooShort));
+            };
+            let len = tx.payload.len();
+            if len > MAX_PSDU_LEN {
+                return Err(HostError::Frame(FrameError::BufferTooSmall));
+            }
+            payload_buf[..len].copy_from_slice(&tx.payload);
+            (
+                tx.dst_ep,
+                tx.src_ep,
+                tx.cluster_id,
+                tx.profile_id,
+                tx.ack_request,
+                tx.radius,
+                len,
+            )
         };
-        self.build_unicast_tx_spinel_into(&tx, out)
+        self.build_unicast_parts_spinel_into(
+            dst_addr,
+            dst_ep,
+            src_ep,
+            cluster_id,
+            profile_id,
+            aps_counter,
+            ack_request,
+            radius,
+            &payload_buf[..payload_len],
+            out,
+        )
     }
 
     #[inline(never)]
@@ -819,18 +910,40 @@ impl ZigbeeHost {
         tx: &crate::storm_shaper::UnicastTx,
         out: &mut [u8],
     ) -> Result<usize, HostError> {
-        let dst_addr = tx.dst_addr;
-        let mut aps_hdr = ApsHeader::unicast_ha(
+        self.build_unicast_parts_spinel_into(
+            tx.dst_addr,
             tx.dst_ep,
             tx.src_ep,
             tx.cluster_id,
+            tx.profile_id,
             tx.aps_counter,
             tx.ack_request,
-        );
-        aps_hdr.profile_id = Some(tx.profile_id);
+            tx.radius,
+            tx.payload.as_slice(),
+            out,
+        )
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn build_unicast_parts_spinel_into(
+        &mut self,
+        dst_addr: u16,
+        dst_ep: u8,
+        src_ep: u8,
+        cluster_id: u16,
+        profile_id: u16,
+        aps_counter: u8,
+        ack_request: bool,
+        radius: u8,
+        payload: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, HostError> {
+        let mut aps_hdr =
+            ApsHeader::unicast_ha(dst_ep, src_ep, cluster_id, aps_counter, ack_request);
+        aps_hdr.profile_id = Some(profile_id);
         let mut aps_hdr_buf = [0u8; 9];
         let aps_len = aps_hdr.try_encode_into(&mut aps_hdr_buf)?;
-        let payload = tx.payload.as_slice();
 
         let nwk_seq = self.nwk_seq;
         self.nwk_seq = self.nwk_seq.wrapping_add(1);
@@ -857,7 +970,7 @@ impl ZigbeeHost {
             frame_ctrl: nwk_fcf,
             dst_addr,
             src_addr: COORDINATOR_SHORT_ADDR,
-            radius: if tx.radius == 0 { 30 } else { tx.radius },
+            radius: if radius == 0 { 30 } else { radius },
             seq_num: nwk_seq,
             dst_ieee: None,
             src_ieee: None,
