@@ -76,10 +76,10 @@ Protocol stacks rot when vendor workarounds get silently tangled into core state
 
 - **IEEE 802.15.4-2015** — MAC framing, association, beacons, indirect TX, AES-128-CCM\*, CRC-16, and OpenThread Multi-IID Spinel / HDLC-Lite
 - **Zigbee PRO (`05-3474`)** — NWK framing, source routing, MTORR, neighbor tables, 15 s Link Status, APS framing/dedup/tunneling, NWK/APS AES-128-CCM\* security, and ZDO discovery/commissioning
-- **Base Device Behavior (`13-0402`)** — Trust Center Link Keys, BDB Install Codes, and **Inter-PAN / Touchlink** commissioning
-- **Zigbee Green Power (`14-0563`)** — Stub NWK framing (`AppId::SrcId` & `AppId::Ieee`), AES-128-CCM\* `MIC-32` / `ENC-MIC-32` security, and bounded replay protection (`green_power`)
+- **Base Device Behavior (`13-0402 §10`)** — Trust Center Link Keys, BDB Install Codes, and **Inter-PAN / Touchlink** commissioning with per-frame `PROP_STREAM_RAW` channel metadata (`[channel, 4, 0]` / `[channel]`) for opportunistic off-channel scans
+- **Zigbee Green Power (`14-0563`)** — Stub NWK framing (`AppId::SrcId` & `AppId::Ieee`), AES-128-CCM\* `MIC-32` / `ENC-MIC-32` security, and persisted `GpReplayTable` + `gp_keys` (verified live on EP 242 GP Proxy Basic `0x0021`)
 - **Zigbee Cluster Library (`ZCL r8`)** — attribute read/report codecs and core clusters (On/Off, Level Control, Color Control, Groups, Green Power, Touchlink)
-- **TI Z-Stack 3.x.0 ZNP** — Monitor & Test (MT) wire protocol server (`zigbee-znp`) with `NvStore` persistence for stock Zigbee2MQTT and Home Assistant ZHA
+- **TI Z-Stack 3.x.0 ZNP** — Monitor & Test (MT) wire protocol server (`zigbee-znp`, advertising `SYS_PING` `MT_CAP_APP_CNF = 0x0400`) with full `coordinator_backup.json` restore & symmetric export (`NV_NIB`, `EX_ADDRMGR`, `EX_DEVICE_LIST` direct SED restore, `EX_TCLK_TABLE`, `NV_APS_LINK_KEY_TABLE`, `EX_APS_KEY_DATA_TABLE`) for stock Zigbee2MQTT and Home Assistant ZHA
 
 1. **Modules mirror the specifications.** `zigbee-host` is structured directly along **Zigbee PRO (`05-3474`)**, **BDB (`13-0402`)**, **Green Power (`14-0563`)**, and **ZCL r8**:
    - `mac` — IEEE 802.15.4-2015 association, beacons, and indirect TX constants
@@ -98,11 +98,10 @@ Protocol stacks rot when vendor workarounds get silently tangled into core state
    - Capping dead sleepy-child indirect TX queues at `MAX_INDIRECT_TX_PER_DEVICE` (16)
 
 3. **Onboard `StormShaper` & MultiPAN airtime discipline.** Built directly into `zigbee-host` so both Z2M and ZHA benefit with zero host plugins:
-   - **100 ms multi-bulb Groupcast coalescer** — collapses a 20-light Siri/scene stampede into a single APS Groupcast (with optional staggered unicast verification sweeps).
-   - **2 s NWK broadcast token bucket** (burst capacity 2) — prevents broadcast storms from starving Thread or wedging routers.
-   - **State-aware deduplication** (30 s TTL) — skips redundant `On`/`Off` commands for lights already known to be in the target state.
-   - **Paced APS unicast queue** — 20 ms inter-frame spacing, APS ACK tracking, and bounded retries (max 3 retries, 1,500 ms timeout).
-   - **MultiPAN-native defaults** — `MAX_END_DEVICE_CHILDREN = 0` (`end_device_capacity = false` in beacons) keeps sleepy end devices on mains-powered routers instead of the shared radio, and ZCL `disable_default_response = true` cuts routine Zigbee airtime by ~40%.
+   - **Two-Gear 9 s BTT sliding-window governor** — caps coordinator multi-hop broadcasts at `<= 7` per 9 s Broadcast Transaction Table window (leaving `>= 2` of 9 minimum router BTT slots free for mesh RREQs): 50 ms spacing for 1-hop `Link Status`, 250 ms for priority `Off`/`On`, 550 ms Gear 1 / 1.2 s Gear 2 for interactive `Level`/`Color` drags (with 400 ms finger-lift settle borrow on Slot 7), and `< 5` active BTT / 550 ms spacing for general broadcasts — eliminating multi-second group dimming lag.
+   - **Absolute-only semantic Groupcast coalescing** — collapses 100 ms multi-bulb `On`/`Off` stampedes and full-group absolute `Level`/`Color` commands into single APS Groupcasts while preserving relative commands (`Step`/`Move`/`Toggle`), with optional staggered unicast verification sweeps.
+   - **State-aware deduplication** (30 s TTL) & **paced APS unicast queue** — skips redundant `On`/`Off` commands, enforces 20 ms inter-frame unicast spacing, tracks APS ACKs, and bounds retries (max 3 retries, 1,500 ms timeout).
+   - **MultiPAN-native defaults, direct SED hardening & rapid route recovery** — `MAX_END_DEVICE_CHILDREN = 0` (`end_device_capacity = false` in beacons) steers new sleepy children onto mains routers while restored direct SEDs (`EX_DEVICE_LIST`) still receive indirect TX (with `EndDeviceTimeoutReq` / `Rejoin` / `Device_annce` router & non-sleepy protection and transition-only `addr_table_dirty` persistence); cold-boot (`+2 s`) and rate-limited failover `MTORR` rebuild source routes automatically, and ZCL `disable_default_response = true` cuts routine airtime by ~40%.
 
 ---
 
@@ -242,7 +241,7 @@ idf.py -B build-ncp \
   build
 ```
 
-`partitions_ncp.csv` reserves a dedicated **128 KB `nvs` partition at `0x9000`** for Z-Stack NV items (network key, device table, frame counters, TCLK seed) and places the `factory` application at **`0x30000`**.
+`partitions_ncp.csv` reserves a dedicated **128 KB `nvs` partition at `0x9000`** for Z-Stack NV items (network key, device table, frame counters, TCLK seed, GP keys/replay state) and places the `factory` application at **`0x30000`**. Inbound-only RX frame counter updates (`rx_fc_dirty`) coalesce on a **30-minute flush cadence** (~30× NOR flash wear reduction) while outbound FC jumps and key/table mutations persist immediately.
 
 #### 3. Flash the ZBT-2 ESP32-S3 via `esptool`
 
@@ -320,25 +319,26 @@ zigbee_ncp_destroy(ncp);
 
 ## Testing & Verification
 
-The workspace ships with **340 unit and integration tests** covering IEEE 802.15.4 framing/AES-CCM\*, Zigbee PRO NWK routing & APS/ZDO security, Z-Stack 3.x.0 ZNP wire compliance, storm shaping at scale, and end-to-end ZNP ↔ Spinel flows:
+The workspace ships with **496 unit and integration tests** (`0` clippy warnings, `cargo fmt --check` clean) covering IEEE 802.15.4 framing/AES-CCM\*, Zigbee PRO NWK routing & APS/ZDO security, Green Power (`14-0563`), Touchlink/Inter-PAN (`13-0402 §10`), Z-Stack 3.x.0 ZNP wire compliance & backup parity, Two-Gear BTT storm shaping, direct SED indirect TX, and end-to-end ZNP ↔ Spinel flows:
 
 ```bash
-# Run all 340 workspace tests (including std host binary support)
-cargo test --workspace --all-features
+# Run all 496 workspace tests
+cargo test --workspace
 
 # Verify pure no_std compilation of core crates
 cargo check --workspace --no-default-features
 
-# Lint with clippy
-cargo clippy --workspace --all-targets --all-features -- -D warnings
+# Lint with clippy & check formatting
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all -- --check
 ```
 
 | Crate | Verified Tests | Focus |
 | :--- | :---: | :--- |
 | `ieee802154-core` | 74 | 802.15.4 MAC, AES-128-CCM\*, CRC-16, Spinel/HDLC-Lite clean-room spec vectors |
-| `zigbee-host` | 160 | NWK routing/MTORR/Link Status, APS/ZCL, CCM\* security, ZDO, NV persistence, `StormShaper` |
-| `zigbee-znp` | 44 | MT framing/FCS, Z-Stack 3.x.0 startup & AF/ZDO/NV/BDB wire compliance |
-| `zigbee-ncp` | 62 | ZNP ↔ Spinel E2E, border/edge cases, storm & scale, release regression suite |
+| `zigbee-host` | 257 | NWK routing/MTORR/Link Status, APS/ZCL, CCM\* security, ZDO, Green Power, Touchlink, SED indirect TX, NV persistence, Two-Gear BTT `StormShaper` |
+| `zigbee-ncp` | 103 | ZNP ↔ Spinel E2E, backup restore/export, GP/Inter-PAN channel metadata, SED & MTORR hardening, storm/scale, multi-round regression suite |
+| `zigbee-znp` | 62 | MT framing/FCS, Z-Stack 3.x.0 startup, `SYS_PING` capabilities, AF/ZDO/NV/BDB/GP/Inter-PAN wire compliance |
 
 ---
 

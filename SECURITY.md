@@ -13,14 +13,14 @@ The following invariants are enforced across the workspace and covered by automa
    - Authentication tags (MIC-32) and BDB `Verify-Key` / `Confirm-Key` AES-MMO-128 hashes are compared strictly in constant time via `subtle::ConstantTimeEq`.
 
 2. **Secret Zeroization (`zeroize`):**
-   - Network keys, Trust Center Link Keys (TCLK), install-code-derived keys, key-transport/key-load derived keys, and intermediate plaintext/MMO hash buffers are explicitly zeroized on drop or scope exit via `zeroize::Zeroize`.
+   - Network keys, Trust Center Link Keys (TCLK), install-code-derived keys, Green Power keys (`gp_keys`), key-transport/key-load derived keys, and intermediate plaintext/MMO hash buffers are explicitly zeroized on drop or scope exit via `zeroize::Zeroize` / `Zeroizing`.
 
 3. **Strict Monotonic Frame Counters (Replay Protection):**
    - Outbound NWK and APS frame counters are strictly monotonic and never reused with the same key.
-   - Inbound per-device NWK and APS frame counters are strictly enforced to reject replayed or stale frames.
+   - Inbound per-device NWK, APS, and Green Power (`GpReplayTable`) frame counters are strictly enforced and persisted to reject replayed or stale frames.
 
 4. **Crash-Safe `+1024` Frame Counter Jump on Restore:**
-   - When restoring persisted coordinator state from non-volatile storage (`CoordinatorSnapshot`), the outgoing NWK frame counter advances by `SNAPSHOT_FC_SAFETY_JUMP` (`+1024`) to guarantee nonce uniqueness across unexpected power loss or flash write coalescing.
+   - When restoring persisted coordinator state from non-volatile storage (`CoordinatorSnapshot`), the outgoing NWK frame counter advances by `SNAPSHOT_FC_SAFETY_JUMP` (`+1024`) to guarantee nonce uniqueness across unexpected power loss or flash write coalescing (including the 30-minute `rx_fc_dirty` flush cadence used to cut embedded NOR flash wear by ~30×).
 
 5. **Broadcast `Verify-Key` Rejection:**
    - Unauthenticated or broadcast APS `Verify-Key` commands are unconditionally rejected; key verification must be unicast to the Trust Center and match the expected constant-time MMO-128 hash for the device's IEEE address and link key.

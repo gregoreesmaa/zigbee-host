@@ -10,7 +10,7 @@ Thank you for your interest in contributing to `zigbee-host`! This project aims 
 
 `zigbee-host` is a **100% clean-room implementation** derived solely from public specifications:
 - IEEE 802.15.4-2015
-- Zigbee PRO (`05-3474-23`) & Zigbee Base Device Behavior (`13-0402`)
+- Zigbee PRO (`05-3474-23`), Zigbee Base Device Behavior (`13-0402`), & Zigbee Green Power (`14-0563`)
 - Zigbee Cluster Library (ZCL)
 - Public OpenThread Spinel & Z-Stack Monitor & Test (MT) wire-protocol documentation
 
