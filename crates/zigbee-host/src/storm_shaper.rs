@@ -305,6 +305,41 @@ struct PendingVerification {
     probe_aps_counter: Option<u8>,
 }
 
+/// Orthogonal color axes in ZCL Color Control (`0x0300`, `07-5123-08` §5.2.2.3 Table 5.13,
+/// PDF pp. 384–390):
+/// - `Hue` (`Move to Hue` `0x00`) modifies Hue only and MUST NOT overwrite `Saturation`.
+/// - `Saturation` (`Move to Saturation` `0x03`) modifies Saturation only and MUST NOT overwrite `Hue`.
+/// - `Full` (`Move to Hue and Saturation` `0x06`, `Move to Color` `0x07`,
+///   `Move to Color Temperature` `0x0A`) specifies complete chromaticity and supersedes any
+///   earlier color command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColorSubKind {
+    Hue,
+    Saturation,
+    Full,
+}
+
+impl ColorSubKind {
+    #[inline]
+    fn from_cmd_id(cmd_id: u8) -> Option<Self> {
+        match cmd_id {
+            0x00 => Some(Self::Hue),
+            0x03 => Some(Self::Saturation),
+            0x06 | 0x07 | 0x0A => Some(Self::Full),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn supersedes(self, existing: Self) -> bool {
+        match self {
+            Self::Hue => existing == Self::Hue,
+            Self::Saturation => existing == Self::Saturation,
+            Self::Full => true,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GroupcastKind {
     /// `OnOff::Off` (`0x00`), `OnOff::OffWithEffect` (`0x40`), or `MoveToLevelWithOnOff(level == 0)`.
@@ -313,8 +348,8 @@ enum GroupcastKind {
     On,
     /// `MoveToLevel` (`0x00`) or `MoveToLevelWithOnOff` (`0x04`, `level > 0`).
     Level { with_on_off: bool },
-    /// Absolute `ColorControl` (`0x00 | 0x03 | 0x06 | 0x07 | 0x0A`).
-    Color,
+    /// Absolute `ColorControl` (`0x00` Hue, `0x03` Saturation, or `0x06 | 0x07 | 0x0A` Full).
+    Color(ColorSubKind),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1242,7 +1277,8 @@ impl StormShaper {
             let zcl = self.encode_coalesced_zcl(&cmd);
             return self.enqueue_unicast(short_addr, 1, src_ep, cmd.cluster_id, PROFILE_HA, zcl);
         }
-        // Supersede any stale in-flight or queued unicast for the same (short_addr, ep=1, cluster).
+        // Supersede any stale in-flight or queued unicast for the same (short_addr, ep=1, cluster)
+        // whose command axis is superseded by `cmd` (preserving orthogonal Hue vs Saturation).
         remove_in_flight_for_addr(
             &mut self.in_flight,
             &mut self.next_in_flight_timeout_us,
@@ -1251,6 +1287,7 @@ impl StormShaper {
                 tx.dst_ep == 1
                     && tx.cluster_id == cmd.cluster_id
                     && Self::is_coalesceable_actuator_zcl(tx.cluster_id, &tx.payload)
+                    && Self::zcl_cmd_supersedes(cmd.cluster_id, cmd.cmd_id, tx.payload[2])
             },
         );
         if !self.unicast_queue.is_empty() {
@@ -1258,21 +1295,34 @@ impl StormShaper {
                 !(tx.dst_addr == short_addr
                     && tx.dst_ep == 1
                     && tx.cluster_id == cmd.cluster_id
-                    && Self::is_coalesceable_actuator_zcl(tx.cluster_id, &tx.payload))
+                    && Self::is_coalesceable_actuator_zcl(tx.cluster_id, &tx.payload)
+                    && Self::zcl_cmd_supersedes(cmd.cluster_id, cmd.cmd_id, tx.payload[2]))
             });
         }
         if self.coalesce_window_start_us.is_none() {
             self.coalesce_window_start_us = Some(now_us);
         }
-        if let Some(existing) = self
-            .pending_zcl
-            .iter_mut()
-            .find(|(addr, _, c)| *addr == short_addr && c.cluster_id == cmd.cluster_id)
-        {
-            existing.1 = src_ep;
-            existing.2 = cmd;
-            self.stats.deduped_commands += 1;
-        } else {
+        let mut replaced = false;
+        let mut write = 0usize;
+        for read in 0..self.pending_zcl.len() {
+            let entry = self.pending_zcl[read];
+            if entry.0 == short_addr
+                && entry.2.cluster_id == cmd.cluster_id
+                && Self::zcl_cmd_supersedes(cmd.cluster_id, cmd.cmd_id, entry.2.cmd_id)
+            {
+                if !replaced {
+                    self.pending_zcl[write] = (short_addr, src_ep, cmd);
+                    write += 1;
+                    replaced = true;
+                }
+                self.stats.deduped_commands += 1;
+            } else {
+                self.pending_zcl[write] = entry;
+                write += 1;
+            }
+        }
+        self.pending_zcl.truncate(write);
+        if !replaced {
             self.pending_zcl.push((short_addr, src_ep, cmd));
         }
         true
@@ -1318,28 +1368,57 @@ impl StormShaper {
         }
     }
 
+    /// Check whether `payload` is a coalesceable absolute ZCL actuator command.
+    ///
+    /// Per ZCL `07-5123-08` §2.4.1.1 (Figure 2-3, PDF p. 60), §2.4.1.1.4 (PDF p. 61), and
+    /// §2.5.12.2 (PDF p. 81), bit 4 (`0x10`) is `Disable Default Response`. Commands with
+    /// `Disable Default Response == 0` expect a ZCL Default Response matching their TSN and
+    /// MUST NOT be silently overwritten or cancelled when superseded.
     #[inline]
     fn is_coalesceable_actuator_zcl(cluster_id: u16, payload: &[u8]) -> bool {
-        if payload.len() < 3 || (payload[0] & 0x0F) != 0x01 {
+        // Cluster-specific (bits 0..1 = 01), non-manufacturer (bit 2 = 0),
+        // client-to-server (bit 3 = 0), Disable Default Response = 1 (bit 4 = 1) => 0x11.
+        if payload.len() < 3 || (payload[0] & 0x1F) != 0x11 {
             return false;
         }
         let cmd_id = payload[2];
         match cluster_id {
             CLUSTER_ON_OFF => matches!(cmd_id, 0x00 | 0x01 | 0x40),
             CLUSTER_LEVEL_CONTROL => matches!(cmd_id, 0x00 | 0x04),
-            CLUSTER_COLOR_CONTROL => matches!(cmd_id, 0x00 | 0x03 | 0x06 | 0x07 | 0x0A),
+            CLUSTER_COLOR_CONTROL => ColorSubKind::from_cmd_id(cmd_id).is_some(),
             _ => false,
         }
     }
 
+    /// Return `true` if `incoming_cmd_id` semantically supersedes `existing_cmd_id` on `cluster_id`.
+    ///
+    /// For `ColorControl` (`0x0300`), `MoveToHue` (`0x00`) and `MoveToSaturation` (`0x03`) are
+    /// orthogonal axes (`07-5123-08` §5.2.2.3.4 / §5.2.2.3.7, PDF pp. 386–390) and MUST NOT
+    /// supersede each other.
+    #[inline]
+    fn zcl_cmd_supersedes(cluster_id: u16, incoming_cmd_id: u8, existing_cmd_id: u8) -> bool {
+        if cluster_id == CLUSTER_COLOR_CONTROL {
+            match (
+                ColorSubKind::from_cmd_id(incoming_cmd_id),
+                ColorSubKind::from_cmd_id(existing_cmd_id),
+            ) {
+                (Some(inc), Some(ext)) => inc.supersedes(ext),
+                _ => false,
+            }
+        } else {
+            true
+        }
+    }
+
     /// Enqueue an APS unicast frame with deduplication restricted to cluster-specific actuator
-    /// commands (`OnOff`, `LevelControl`, `ColorControl`) matching
-    /// `(dst_addr, dst_ep, src_ep, cluster_id, profile_id)`.
+    /// commands (`OnOff`, `LevelControl`, `ColorControl`) with `Disable Default Response == 1`
+    /// matching `(dst_addr, dst_ep, src_ep, cluster_id, profile_id)` on the same command axis.
     ///
     /// ZDO requests, ZCL Global commands (`ReadAttributes`, `WriteAttributes`,
-    /// `ConfigureReporting`, etc.), and non-actuator clusters (`Basic`, `Groups`, `OTA`,
-    /// `GreenPower`, etc.) are never superseded or overwritten so distinct pipelined
-    /// transactions are preserved.
+    /// `ConfigureReporting`, etc.), commands awaiting a ZCL Default Response
+    /// (`Disable Default Response == 0`), orthogonal Color Control commands (`MoveToHue` vs
+    /// `MoveToSaturation`), and non-actuator clusters (`Basic`, `Groups`, `OTA`, `GreenPower`,
+    /// etc.) are never superseded or overwritten so distinct pipelined transactions are preserved.
     ///
     /// Returns `true` on dedup or push, and `false` (backpressure, without evicting older queued
     /// frames) when `unicast_queue.len() >= max_unicast_queue`.
@@ -1355,6 +1434,7 @@ impl StormShaper {
         let is_zdo = profile_id == PROFILE_ZDO || dst_ep == 0;
         let can_supersede = !is_zdo && Self::is_coalesceable_actuator_zcl(cluster_id, &payload);
         if can_supersede {
+            let incoming_cmd_id = payload[2];
             let existing_idx = self.unicast_queue.iter().position(|u| {
                 u.dst_addr == dst_addr
                     && u.dst_ep == dst_ep
@@ -1362,11 +1442,12 @@ impl StormShaper {
                     && u.cluster_id == cluster_id
                     && u.profile_id == profile_id
                     && Self::is_coalesceable_actuator_zcl(u.cluster_id, &u.payload)
+                    && Self::zcl_cmd_supersedes(cluster_id, incoming_cmd_id, u.payload[2])
             });
             if existing_idx.is_none() && self.unicast_queue.len() >= self.config.max_unicast_queue {
                 return false;
             }
-            // Supersede any un-ACKed in-flight actuator command to the same tuple so stale
+            // Supersede any un-ACKed in-flight actuator command to the same tuple & axis so stale
             // retries cannot rubber-band sliders or reverse newer commands.
             remove_in_flight_for_addr(
                 &mut self.in_flight,
@@ -1378,6 +1459,7 @@ impl StormShaper {
                         && tx.cluster_id == cluster_id
                         && tx.profile_id == profile_id
                         && Self::is_coalesceable_actuator_zcl(tx.cluster_id, &tx.payload)
+                        && Self::zcl_cmd_supersedes(cluster_id, incoming_cmd_id, tx.payload[2])
                 },
             );
             if cluster_id == CLUSTER_ON_OFF && dst_ep == 1 && !self.pending_verifications.is_empty()
@@ -1385,10 +1467,33 @@ impl StormShaper {
                 self.cancel_pending_verifications_for(dst_addr, |_| true);
             }
 
-            // Deduplicate against queued (untransmitted) actuator unicast to the same tuple.
+            // Deduplicate against queued (untransmitted) actuator unicast to the same tuple & axis.
             if let Some(idx) = existing_idx {
                 self.unicast_queue[idx].payload = payload;
                 self.stats.deduped_commands += 1;
+                // If a Full color command superseded both Hue and Saturation in queue, prune any
+                // additional superseded entries after `idx`.
+                if cluster_id == CLUSTER_COLOR_CONTROL
+                    && ColorSubKind::from_cmd_id(incoming_cmd_id) == Some(ColorSubKind::Full)
+                {
+                    let mut i = idx + 1;
+                    while i < self.unicast_queue.len() {
+                        let u = &self.unicast_queue[i];
+                        if u.dst_addr == dst_addr
+                            && u.dst_ep == dst_ep
+                            && u.src_ep == src_ep
+                            && u.cluster_id == cluster_id
+                            && u.profile_id == profile_id
+                            && Self::is_coalesceable_actuator_zcl(u.cluster_id, &u.payload)
+                            && Self::zcl_cmd_supersedes(cluster_id, incoming_cmd_id, u.payload[2])
+                        {
+                            self.unicast_queue.remove(i);
+                            self.stats.deduped_commands += 1;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
                 return true;
             }
         }
@@ -1476,10 +1581,7 @@ impl StormShaper {
                 }
                 _ => return None,
             },
-            CLUSTER_COLOR_CONTROL => match cmd_id {
-                0x00 | 0x03 | 0x06 | 0x07 | 0x0A => GroupcastKind::Color,
-                _ => return None,
-            },
+            CLUSTER_COLOR_CONTROL => GroupcastKind::Color(ColorSubKind::from_cmd_id(cmd_id)?),
             _ => return None,
         };
         Some(GroupcastSemantics { group_id, kind })
@@ -1671,7 +1773,9 @@ impl StormShaper {
                     }
                 }
                 CLUSTER_LEVEL_CONTROL => GroupcastKind::Level { with_on_off: false },
-                _ => GroupcastKind::Color,
+                _ => GroupcastKind::Color(
+                    ColorSubKind::from_cmd_id(cmd.cmd_id).unwrap_or(ColorSubKind::Full),
+                ),
             },
         };
         let class = if matches!(kind, GroupcastKind::Off | GroupcastKind::On) {
@@ -1685,7 +1789,10 @@ impl StormShaper {
                 let before = self.pending_groupcasts.len();
                 self.pending_groupcasts.retain(|q| {
                     !(q.group_id == group_id
-                        && matches!(q.kind, GroupcastKind::Level { .. } | GroupcastKind::Color))
+                        && matches!(
+                            q.kind,
+                            GroupcastKind::Level { .. } | GroupcastKind::Color(_)
+                        ))
                 });
                 self.stats.deduped_commands += (before - self.pending_groupcasts.len()) as u64;
                 if let Some(existing) = self.pending_groupcasts.iter_mut().find(|q| {
@@ -1741,17 +1848,32 @@ impl StormShaper {
                     return;
                 }
             }
-            GroupcastKind::Color => {
-                if let Some(existing) = self
-                    .pending_groupcasts
-                    .iter_mut()
-                    .find(|q| q.group_id == group_id && matches!(q.kind, GroupcastKind::Color))
-                {
-                    existing.payload = payload;
-                    existing.class = class;
-                    existing.kind = kind;
-                    existing.enqueued_at_us = now_us;
+            GroupcastKind::Color(sub) => {
+                if let Some(idx) = self.pending_groupcasts.iter().position(|q| {
+                    q.group_id == group_id
+                        && matches!(q.kind, GroupcastKind::Color(ext) if sub.supersedes(ext))
+                }) {
+                    self.pending_groupcasts[idx].payload = payload;
+                    self.pending_groupcasts[idx].class = class;
+                    self.pending_groupcasts[idx].kind = kind;
+                    self.pending_groupcasts[idx].enqueued_at_us = now_us;
                     self.stats.deduped_commands += 1;
+                    if sub == ColorSubKind::Full {
+                        let mut i = idx + 1;
+                        while i < self.pending_groupcasts.len() {
+                            if self.pending_groupcasts[i].group_id == group_id
+                                && matches!(
+                                    self.pending_groupcasts[i].kind,
+                                    GroupcastKind::Color(_)
+                                )
+                            {
+                                self.pending_groupcasts.remove(i);
+                                self.stats.deduped_commands += 1;
+                            } else {
+                                i += 1;
+                            }
+                        }
+                    }
                     return;
                 }
             }
@@ -1873,7 +1995,7 @@ impl StormShaper {
                             q.groupcast,
                             Some(GroupcastSemantics {
                                 group_id,
-                                kind: GroupcastKind::Level { .. } | GroupcastKind::Color,
+                                kind: GroupcastKind::Level { .. } | GroupcastKind::Color(_),
                             }) if group_id == sem.group_id
                         )
                     });
@@ -1970,21 +2092,38 @@ impl StormShaper {
                         return true;
                     }
                 }
-                GroupcastKind::Color => {
-                    if let Some(existing) = self.broadcast_queue.iter_mut().find(|q| {
+                GroupcastKind::Color(sub) => {
+                    if let Some(idx) = self.broadcast_queue.iter().position(|q| {
                         matches!(
                             q.groupcast,
                             Some(GroupcastSemantics {
                                 group_id,
-                                kind: GroupcastKind::Color,
-                            }) if group_id == sem.group_id
+                                kind: GroupcastKind::Color(ext),
+                            }) if group_id == sem.group_id && sub.supersedes(ext)
                         )
                     }) {
-                        existing.tx = tx;
-                        existing.class = class;
-                        existing.groupcast = groupcast;
-                        existing.enqueued_at_us = enqueued_at_us;
+                        self.broadcast_queue[idx].tx = tx;
+                        self.broadcast_queue[idx].class = class;
+                        self.broadcast_queue[idx].groupcast = groupcast;
+                        self.broadcast_queue[idx].enqueued_at_us = enqueued_at_us;
                         self.stats.deduped_commands += 1;
+                        if sub == ColorSubKind::Full {
+                            let mut i = idx + 1;
+                            while i < self.broadcast_queue.len() {
+                                if matches!(
+                                    self.broadcast_queue[i].groupcast,
+                                    Some(GroupcastSemantics {
+                                        group_id,
+                                        kind: GroupcastKind::Color(_),
+                                    }) if group_id == sem.group_id
+                                ) {
+                                    self.broadcast_queue.remove(i);
+                                    self.stats.deduped_commands += 1;
+                                } else {
+                                    i += 1;
+                                }
+                            }
+                        }
                         return true;
                     }
                 }
@@ -2523,6 +2662,11 @@ impl StormShaper {
                                                     tx.cluster_id,
                                                     &tx.payload,
                                                 )
+                                                && Self::zcl_cmd_supersedes(
+                                                    cmd.cluster_id,
+                                                    cmd.cmd_id,
+                                                    tx.payload[2],
+                                                )
                                         },
                                     );
                                 }
@@ -2534,6 +2678,11 @@ impl StormShaper {
                                         && Self::is_coalesceable_actuator_zcl(
                                             tx.cluster_id,
                                             &tx.payload,
+                                        )
+                                        && Self::zcl_cmd_supersedes(
+                                            cmd.cluster_id,
+                                            cmd.cmd_id,
+                                            tx.payload[2],
                                         )
                                         && members.binary_search(&tx.dst_addr).is_ok())
                                 });

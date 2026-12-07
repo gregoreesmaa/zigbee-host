@@ -134,13 +134,15 @@ impl ZigbeeHost {
             );
         }
         // O(1) APS duplicate rejection BEFORE dispatching ZCL/ZDO.
-        // Per Zigbee PRO §2.2.8.4.2, when a duplicate APS Data frame requests an
-        // APS ACK we MUST still send the APS ACK so the sender stops retrying,
-        // while suppressing duplicate ZCL/ZDO application dispatch.
-        if (aps.ack_request || aps.delivery_mode != ApsDeliveryMode::Unicast)
-            && self
-                .aps_dup_table
-                .check_and_insert(src_addr, aps.aps_counter, now_us)
+        // Per Zigbee PRO `05-3474-23` §2.2.8.4.2 (PDF pp. 101-102), ALL incoming APS frames
+        // (including unicast with `ack_request == false`) are subject to duplicate rejection.
+        // When a duplicate APS Data frame requests an APS ACK (`ack_request == true`), we MUST
+        // still send the APS ACK so the sender stops retrying, while suppressing duplicate
+        // ZCL/ZDO application dispatch. When `ack_request == false`, `maybe_enqueue_aps_ack`
+        // emits no ACK per §2.2.8.4.3.1 (PDF p. 102).
+        if self
+            .aps_dup_table
+            .check_and_insert(src_addr, aps.aps_counter, now_us)
         {
             self.maybe_enqueue_aps_ack(src_addr, &aps, now_us);
             return Ok((
@@ -241,10 +243,9 @@ impl ZigbeeHost {
         rec.incoming_aps_fc = aps_fc;
         rec.flags |= DEV_FLAG_HAS_APS_FC;
         self.rx_fc_dirty = true;
-        if (aps.ack_request || aps.delivery_mode != ApsDeliveryMode::Unicast)
-            && self
-                .aps_dup_table
-                .check_and_insert(src_addr, aps.aps_counter, now_us)
+        if self
+            .aps_dup_table
+            .check_and_insert(src_addr, aps.aps_counter, now_us)
         {
             self.maybe_enqueue_aps_ack(src_addr, aps, now_us);
             return Ok((
