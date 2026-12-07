@@ -635,7 +635,7 @@ fn storm_shaper_coalesces_group_registered_zcl_on_off_via_add_group() {
             src_endpoint: 1,
             cluster_id: CLUSTER_ON_OFF,
             trans_id: 10 + (i as u8),
-            options: 0x30,
+            options: 0x20,
             radius: 30,
             data: build_zcl_on_off(10 + (i as u8), OnOffCmd::Off),
         };
@@ -922,7 +922,7 @@ fn af_data_request_src_rtg_seeds_source_route_and_routes_through_storm_shaper() 
             src_endpoint: 1,
             cluster_id: CLUSTER_ON_OFF,
             trans_id: 10 + (i as u8),
-            options: 0x30,
+            options: 0x20,
             radius: 30,
             relay_list: vec![0x1111],
             data: build_zcl_on_off(10 + (i as u8), OnOffCmd::Off),

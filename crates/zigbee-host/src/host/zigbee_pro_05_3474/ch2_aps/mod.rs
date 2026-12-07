@@ -863,6 +863,29 @@ impl ZigbeeHost {
         )
     }
 
+    /// Maximum APS unicast payload length (in bytes) that fits within [`MAX_PSDU_LEN`] (127 B)
+    /// for `dst_addr`, accounting for MAC+FCS (11 B), NWK header (8 B), current source-route
+    /// relay subframe (`2 + 2 * relays.len()` if routed), NWK AuxSec (6 B or 14 B), NWK MIC-32
+    /// (4 B), and APS unicast header (8 B).
+    pub fn max_unicast_payload_len(&self, dst_addr: u16) -> usize {
+        const MAC_AND_FCS_LEN: usize = 11;
+        const NWK_BASE_LEN: usize = 8;
+        const NWK_MIC_LEN: usize = 4;
+        const APS_UNICAST_HDR_LEN: usize = 8;
+
+        let sr_relays = self.source_routes.get_relays(dst_addr);
+        let sr_len = sr_relays.map_or(0, |r| 2 + r.len() * 2);
+        let mac_dst = sr_relays
+            .and_then(|r| r.last().copied())
+            .unwrap_or(dst_addr);
+        let use_compact =
+            self.config.compact_unicast_nonce && self.is_established_next_hop(mac_dst);
+        let aux_len = if use_compact { 6 } else { 14 };
+        let overhead =
+            MAC_AND_FCS_LEN + NWK_BASE_LEN + sr_len + aux_len + NWK_MIC_LEN + APS_UNICAST_HDR_LEN;
+        MAX_PSDU_LEN.saturating_sub(overhead)
+    }
+
     #[inline(never)]
     pub(in crate::host) fn build_in_flight_unicast_spinel_into(
         &mut self,

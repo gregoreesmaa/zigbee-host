@@ -983,11 +983,17 @@ impl AfRegisterReq {
         let app_dev_ver = r.read_u8()?;
         let latency_req = r.read_u8()?;
         let in_count = usize::from(r.read_u8()?);
+        if r.remaining() < in_count * 2 {
+            return Err(CodecError::Truncated);
+        }
         let mut in_clusters = Vec::with_capacity(in_count);
         for _ in 0..in_count {
             in_clusters.push(r.read_u16()?);
         }
         let out_count = usize::from(r.read_u8()?);
+        if r.remaining() < out_count * 2 {
+            return Err(CodecError::Truncated);
+        }
         let mut out_clusters = Vec::with_capacity(out_count);
         for _ in 0..out_count {
             out_clusters.push(r.read_u16()?);
@@ -1392,6 +1398,9 @@ impl AfDataRequestSrcRtg {
         let options = r.read_u8()?;
         let radius = r.read_u8()?;
         let relay_count = usize::from(r.read_u8()?);
+        if r.remaining() < relay_count * 2 {
+            return Err(CodecError::Truncated);
+        }
         let mut relay_list = Vec::with_capacity(relay_count);
         for _ in 0..relay_count {
             relay_list.push(r.read_u16()?);
@@ -2278,6 +2287,9 @@ impl ZdoSrcRtgInd {
         let mut r = Reader::new(payload);
         let dst_addr = r.read_u16()?;
         let count = usize::from(r.read_u8()?);
+        if r.remaining() < count * 2 {
+            return Err(CodecError::Truncated);
+        }
         let mut relay_list = Vec::with_capacity(count);
         for _ in 0..count {
             relay_list.push(r.read_u16()?);
@@ -2402,6 +2414,9 @@ impl UtilGetDeviceInfoRsp {
         let device_type = r.read_u8()?;
         let device_state = r.read_u8()?;
         let num_assoc = usize::from(r.read_u8()?);
+        if r.remaining() < num_assoc * 2 {
+            return Err(CodecError::Truncated);
+        }
         let mut assoc_devices = Vec::with_capacity(num_assoc);
         for _ in 0..num_assoc {
             assoc_devices.push(r.read_u16()?);

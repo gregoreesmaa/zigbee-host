@@ -334,8 +334,8 @@ impl<N: NvStore> ZigbeeNcp<N> {
 pub(crate) enum SendZdoOutcome {
     /// Answered locally with a typed MT `ZDO_*_RSP` AREQ `(cmd1, payload)` (no RF TX).
     LocalRsp(u8, Vec<u8>),
-    /// Enqueued an OTA ZDO frame over RF.
-    SentRf,
+    /// Enqueued an OTA ZDO frame over RF (with optional newly-bumped `nwkUpdateId`).
+    SentRf { bumped_nwk_update_id: Option<u8> },
     /// Dropped (no host, FC persist blocked, or malformed payload).
     None,
 }
@@ -421,6 +421,7 @@ pub(crate) fn handle_send_zdo(
     }
     let mut leave_body = [0u8; 9];
     let mut nwk_upd_body = [0u8; 8];
+    let mut bumped_nwk_update_id: Option<u8> = None;
     let (dst_short, body): (u16, &[u8]) = match cluster_id {
         // ZDO_NWK_ADDR_REQ (0x0000): MT payload is [IEEE(8), ReqType(1), StartIndex(1)]
         // with no leading DstAddr; broadcast to all rx-on-when-idle devices (0xFFFD).
@@ -485,11 +486,15 @@ pub(crate) fn handle_send_zdo(
                     6
                 }
                 0xFE => {
-                    nwk_upd_body[5] = host.bump_nwk_update_id();
+                    let new_id = host.bump_nwk_update_id();
+                    bumped_nwk_update_id = Some(new_id);
+                    nwk_upd_body[5] = new_id;
                     6
                 }
                 0xFF => {
-                    nwk_upd_body[5] = host.bump_nwk_update_id();
+                    let new_id = host.bump_nwk_update_id();
+                    bumped_nwk_update_id = Some(new_id);
+                    nwk_upd_body[5] = new_id;
                     nwk_upd_body[6..8].copy_from_slice(&payload[9..11]); // NwkManagerAddr
                     8
                 }
@@ -528,7 +533,9 @@ pub(crate) fn handle_send_zdo(
     if !interpan_active {
         flush_host_spinel_into(Some(host), spinel_tx, use_ot_stream_raw_meta, now_us);
     }
-    SendZdoOutcome::SentRf
+    SendZdoOutcome::SentRf {
+        bumped_nwk_update_id,
+    }
 }
 
 /// Build local coordinator `ZDO_NWK_ADDR_RSP` (`0x4580`) or `ZDO_IEEE_ADDR_RSP` (`0x4581`)

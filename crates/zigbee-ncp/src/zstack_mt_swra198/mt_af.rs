@@ -343,7 +343,7 @@ pub(crate) fn handle_send_af_data(
             }
         }
         // Short unicast (or broadcast if dst_short >= 0xFFF8) or IEEE unicast (0x03)
-        _ => {
+        0x02 | 0x03 => {
             if dst_short >= 0xFFF8 && req.dst_addr_mode == 0x02 {
                 let aps_counter = host.alloc_aps_counter();
                 let aps = ApsHeader {
@@ -403,8 +403,15 @@ pub(crate) fn handle_send_af_data(
                     host.seed_source_route(dst_short, req.relay_list, last_tick_us);
                 }
 
+                if req.data.len() > host.max_unicast_payload_len(dst_short) {
+                    return (ZnpStatus::InvalidParam.as_u8(), gp_keys_mutated, None);
+                }
+
                 let ack_req = (req.options & AF_OPT_ACK_REQUEST) != 0;
-                let ok = if req.dst_endpoint == 1
+                let ok = if !ack_req
+                    && profile_id == PROFILE_HA
+                    && effective_src_ep == 1
+                    && req.dst_endpoint == 1
                     && is_in_registered_group(group_members, dst_short)
                 {
                     if req.cluster_id == CLUSTER_ON_OFF {
@@ -471,6 +478,7 @@ pub(crate) fn handle_send_af_data(
                 ok
             }
         }
+        _ => return (ZnpStatus::UnsupportedMode.as_u8(), gp_keys_mutated, None),
     };
 
     let status = if tx_ok {

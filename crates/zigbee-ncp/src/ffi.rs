@@ -218,6 +218,10 @@ impl NvStore for FfiNvStore {
             None => {}
         }
 
+        if out.is_empty() {
+            return self.len(sys_id, item_id, sub_id);
+        }
+
         let get_fn = self.vtable.get?;
         // SAFETY: `out` is valid for `out.len()` writable bytes; caller guarantees
         // `vtable.get` respects `buf_cap` and `vtable.ctx` outlives the handle.

@@ -104,6 +104,9 @@ const SPINEL_STATUS_RESET_MAX: u32 = 120;
 const DEFAULT_LINK_QUALITY: u8 = 200;
 /// Maximum number of queued install codes buffered before network formation.
 const MAX_PENDING_INSTALL_CODES: usize = 32;
+/// Maximum time an async `PendingAfConfirm` entry may remain unresolved before
+/// expiring with `AF_DATA_CONFIRM(ZnpStatus::ApsNoAck)` (15 seconds).
+const PENDING_AF_CONFIRM_TIMEOUT_US: u64 = 15_000_000;
 /// Maximum number of Zigbee groups tracked in `group_members`.
 const MAX_GROUPS: usize = 64;
 
@@ -123,6 +126,7 @@ impl FrameQueue {
     }
 
     fn clear(&mut self) {
+        self.buf.as_mut_slice().zeroize();
         self.buf.clear();
         self.lens.clear();
     }
@@ -188,15 +192,20 @@ impl FrameQueue {
     }
 }
 
-/// Copy-only server actions deferred until `ZnpServer::handle_frame_ref_with_addr_lookup`
+impl Drop for FrameQueue {
+    fn drop(&mut self) {
+        self.buf.as_mut_slice().zeroize();
+    }
+}
+
+/// Server actions deferred until `ZnpServer::handle_frame_ref_with_addr_lookup`
 /// releases its mutable borrow of `self.server`, preserving SRSP-before-AREQ wire order.
-#[derive(Clone, Copy)]
 enum DeferredServerAction {
     FormNetwork {
         channel_mask: u32,
         pan_id: u16,
         extended_pan_id: [u8; 8],
-        network_key: Option<[u8; 16]>,
+        network_key: Option<Zeroizing<[u8; 16]>>,
     },
     StartNetworkSteering,
     PermitJoin {
@@ -235,6 +244,7 @@ struct PendingAfConfirm {
     aps_counter: u8,
     src_endpoint: u8,
     trans_id: u8,
+    enqueued_at_us: u64,
 }
 
 /// Authoritative live NV `SYS_NV_READ` / `SYS_OSAL_NV_READ*` overlay result when `self.host.is_some()`.
@@ -771,11 +781,12 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 None
             };
 
-            let mut deferred = [None; 2];
+            let mut deferred: [Option<DeferredServerAction>; 2] = [const { None }; 2];
             let mut deferred_len = 0usize;
             let mut pending_af_confirm: Option<(u8, u8, u8)> = None;
             let mut async_af_confirm: Option<PendingAfConfirm> = None;
             let mut local_zdo_rsp: Option<(u8, Vec<u8>)> = None;
+            let mut bumped_nwk_update_id: Option<u8> = None;
             let mut sent_spinel = false;
             let mut gp_keys_mutated = false;
             let coord_ieee = self.coordinator_ieee;
@@ -957,8 +968,13 @@ impl<N: NvStore> ZigbeeNcp<N> {
                     let status = if frame.payload.len() < 2 {
                         ZnpStatus::InvalidParam.as_u8()
                     } else if frame.cmd1 == zdo_cmd::EXT_ROUTE_DISC {
-                        if let Some(h) = host.as_mut() {
+                        if fc_persist_blocked {
+                            ZnpStatus::Failure.as_u8()
+                        } else if let Some(h) = host.as_mut() {
                             h.enqueue_mtorr(true);
+                            if !interpan_active {
+                                flush_host_spinel_into(Some(h), spinel_tx, use_ot_meta, now_us);
+                            }
                             sent_spinel = true;
                             ZnpStatus::Success.as_u8()
                         } else {
@@ -1128,6 +1144,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                                         aps_counter,
                                         src_endpoint: req.src_endpoint,
                                         trans_id: req.trans_id,
+                                        enqueued_at_us: now_us,
                                     });
                                 } else {
                                     pending_af_confirm =
@@ -1154,7 +1171,12 @@ impl<N: NvStore> ZigbeeNcp<N> {
                                     SendZdoOutcome::LocalRsp(cmd1, rsp_payload) => {
                                         local_zdo_rsp = Some((cmd1, rsp_payload));
                                     }
-                                    SendZdoOutcome::SentRf => {
+                                    SendZdoOutcome::SentRf {
+                                        bumped_nwk_update_id: bumped,
+                                    } => {
+                                        if bumped.is_some() {
+                                            bumped_nwk_update_id = bumped;
+                                        }
                                         sent_spinel = true;
                                     }
                                     SendZdoOutcome::None => {}
@@ -1205,6 +1227,24 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 }
             }
 
+            if let Some(new_update_id) = bumped_nwk_update_id {
+                let mut nib = [0u8; 110];
+                if self
+                    .server
+                    .nv()
+                    .get_into(NV_SYS_ID_OSAL, NV_NIB, NV_OSAL_SUB_ID, &mut nib)
+                    == Some(110)
+                    && nib[109] != new_update_id
+                {
+                    nib[109] = new_update_id;
+                    let _ =
+                        self.server
+                            .nv_mut()
+                            .try_set(NV_SYS_ID_OSAL, NV_NIB, NV_OSAL_SUB_ID, &nib);
+                }
+                self.snapshot_dirty = true;
+            }
+
             if gp_keys_mutated {
                 self.snapshot_dirty = true;
                 if self.host.is_some() {
@@ -1212,9 +1252,23 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 }
             }
 
+            // Drain any superseded/purged StormShaper confirms BEFORE registering the new
+            // `async_af_confirm` so superseded prior entries resolve cleanly first.
+            self.drain_canceled_aps_confirms_to_af_confirms();
+
             if let Some(entry) = async_af_confirm {
+                self.resolve_pending_af_confirms(
+                    entry.dst_addr,
+                    entry.aps_counter,
+                    ZnpStatus::ApsNoAck.as_u8(),
+                );
                 if self.pending_af_confirms.len() >= 64 {
-                    self.pending_af_confirms.remove(0);
+                    let evicted = self.pending_af_confirms.remove(0);
+                    self.push_af_data_confirm(
+                        ZnpStatus::BufferFull.as_u8(),
+                        evicted.src_endpoint,
+                        evicted.trans_id,
+                    );
                 }
                 self.pending_af_confirms.push(entry);
             }
@@ -1324,6 +1378,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
 
         // Translate `HostEvent` into ZNP AREQ indications + Trust Center actions.
         self.handle_host_event(&event, now_us, rx_lqi, rx_rssi, aps_meta);
+        self.drain_canceled_aps_confirms_to_af_confirms();
         if let Some(host) = self.host.as_mut() {
             if host.take_addr_table_dirty() {
                 self.snapshot_dirty = true;
@@ -1370,6 +1425,8 @@ impl<N: NvStore> ZigbeeNcp<N> {
             }
             self.flush_host_spinel(now_us);
         }
+        self.drain_canceled_aps_confirms_to_af_confirms();
+        self.expire_pending_af_confirms(now_us);
         self.maybe_persist_host_fc(now_us);
 
         if self.host.is_some() {
@@ -1388,6 +1445,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
     pub fn on_host_disconnect(&mut self) {
         self.decoder.reset();
         self.znp_tx.clear();
+        self.pending_af_confirms.clear();
         if self.server.interpan_channel().is_some() {
             self.server.clear_interpan_channel();
             if let Some(ch) = self.host.as_ref().map(|h| h.config().channel) {
@@ -1599,7 +1657,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
         channel_mask: u32,
         pan_id: u16,
         extended_pan_id: [u8; 8],
-        network_key: Option<[u8; 16]>,
+        network_key: Option<Zeroizing<[u8; 16]>>,
         now_us: u64,
     ) {
         let server_ch = self.server.channel();
@@ -1719,18 +1777,19 @@ impl<N: NvStore> ZigbeeNcp<N> {
             }
         };
 
-        let key = network_key.filter(|k| *k != [0u8; 16]).unwrap_or_else(|| {
-            if let Some(ref snap) = persisted_snap {
-                if snap.ext_addr == coord_ieee
-                    && snap.pan_id == pan_id
-                    && (ext_pan_u64 == 0 || snap.extended_pan_id == ext_pan_u64)
-                    && snap.network_key != [0u8; 16]
-                {
-                    return snap.network_key;
+        let key: Zeroizing<[u8; 16]> =
+            network_key.filter(|k| **k != [0u8; 16]).unwrap_or_else(|| {
+                if let Some(ref snap) = persisted_snap {
+                    if snap.ext_addr == coord_ieee
+                        && snap.pan_id == pan_id
+                        && (ext_pan_u64 == 0 || snap.extended_pan_id == ext_pan_u64)
+                        && snap.network_key != [0u8; 16]
+                    {
+                        return Zeroizing::new(snap.network_key);
+                    }
                 }
-            }
-            self.derive_default_network_key()
-        });
+                Zeroizing::new(self.derive_default_network_key())
+            });
 
         let persisted_nwk_fc = fc_nwk.max(sec_mat_fc);
         let safe_persisted_nwk_fc = if persisted_nwk_fc > 0 {
@@ -1744,7 +1803,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
             0
         };
 
-        let mut cfg = ZigbeeHostConfig::new(pan_id, coord_ieee, key, channel);
+        let mut cfg = ZigbeeHostConfig::new(pan_id, coord_ieee, *key, channel);
         cfg.extended_pan_id = ext_pan_u64;
         cfg.network_key_seq_num = network_key_seq_num;
         cfg.nwk_update_id = nwk_update_id;
@@ -1759,6 +1818,9 @@ impl<N: NvStore> ZigbeeNcp<N> {
         cfg.passive_ack_retries = 2;
 
         let mut host = Box::new(ZigbeeHost::new(cfg));
+        // Disable StormShaper's cached On/Off state-dedup TTL in NCP mode so explicit Z2M
+        // `On`/`Off` commands are never silently suppressed by stale cached state.
+        host.set_state_ttl_us(0);
         host.set_next_mtorr_due_us(now_us.saturating_add(120_000_000));
         host.set_periodic_link_status(true);
         host.set_link_status_jitter_us(LINK_STATUS_JITTER_US);
@@ -1773,7 +1835,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
             if snap.ext_addr == coord_ieee
                 && snap.pan_id == pan_id
                 && (ext_pan_u64 == 0 || snap.extended_pan_id == ext_pan_u64)
-                && bool::from(snap.network_key.ct_eq(&key))
+                && bool::from(snap.network_key.ct_eq(&*key))
             {
                 channel_changed = snap.channel != channel;
                 snap.channel = channel;
@@ -2146,7 +2208,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 .host
                 .as_ref()
                 .map_or(network_key_seq_num, |h| h.config().network_key_seq_num);
-            active_key_info[1..17].copy_from_slice(&key);
+            active_key_info[1..17].copy_from_slice(&*key);
             self.server
                 .nv_mut()
                 .set_osal(NV_NWK_ACTIVE_KEY_INFO, &active_key_info[..]);
@@ -2613,7 +2675,40 @@ impl<N: NvStore> ZigbeeNcp<N> {
         }
     }
 
+    fn drain_canceled_aps_confirms_to_af_confirms(&mut self) {
+        let canceled = match self.host.as_mut() {
+            Some(host) => host.take_canceled_aps_confirms(),
+            None => return,
+        };
+        for (dst_addr, aps_counter, is_superseded) in canceled {
+            let status = if is_superseded {
+                ZnpStatus::Success.as_u8()
+            } else {
+                ZnpStatus::Failure.as_u8()
+            };
+            self.resolve_pending_af_confirms(dst_addr, aps_counter, status);
+        }
+    }
+
+    fn expire_pending_af_confirms(&mut self, now_us: u64) {
+        let mut i = 0;
+        while i < self.pending_af_confirms.len() {
+            let entry = self.pending_af_confirms[i];
+            if now_us.saturating_sub(entry.enqueued_at_us) >= PENDING_AF_CONFIRM_TIMEOUT_US {
+                self.pending_af_confirms.swap_remove(i);
+                self.push_af_data_confirm(
+                    ZnpStatus::ApsNoAck.as_u8(),
+                    entry.src_endpoint,
+                    entry.trans_id,
+                );
+            } else {
+                i += 1;
+            }
+        }
+    }
+
     fn drain_aps_tx_failures_to_af_confirms(&mut self) {
+        self.drain_canceled_aps_confirms_to_af_confirms();
         let failures = match self.host.as_mut() {
             Some(host) => host.drain_aps_tx_failures(),
             None => return,
@@ -2741,17 +2836,10 @@ impl<N: NvStore> ZigbeeNcp<N> {
 // ---------------------------------------------------------------------------
 
 pub(crate) fn push_znp_frame_ref_into(znp_tx: &mut FrameQueue, frame: MtFrameRef<'_>) {
-    let clamped = if frame.payload.len() > MAX_PAYLOAD_LEN {
-        MtFrameRef::new(
-            frame.cmd_type,
-            frame.subsys,
-            frame.cmd1,
-            &frame.payload[..MAX_PAYLOAD_LEN],
-        )
-    } else {
-        frame
-    };
-    znp_tx.push_with(clamped.encoded_len(), |buf| clamped.encode_into(buf).ok());
+    if frame.payload.len() > MAX_PAYLOAD_LEN {
+        return;
+    }
+    znp_tx.push_with(frame.encoded_len(), |buf| frame.encode_into(buf).ok());
 }
 
 #[inline(never)]

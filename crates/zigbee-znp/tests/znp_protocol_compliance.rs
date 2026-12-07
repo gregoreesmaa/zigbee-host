@@ -2138,7 +2138,7 @@ fn review1_virtual_backup_restore_nv_table_defaults_and_key_fallback() {
     );
     match &out.actions[0] {
         ZnpAction::FormNetwork { network_key, .. } => {
-            assert_eq!(*network_key, Some(restored_key));
+            assert_eq!(network_key.as_deref(), Some(&restored_key));
         }
         other => panic!("unexpected action: {other:?}"),
     }
@@ -2189,7 +2189,9 @@ fn review2_all_zero_key_rejected_in_form_network_and_set_network_formed() {
         ZdoStartupFromAppReq { start_delay: 0 }.to_frame(),
     );
     match &out.actions[0] {
-        ZnpAction::FormNetwork { network_key, .. } => assert_eq!(*network_key, Some(real_key)),
+        ZnpAction::FormNetwork { network_key, .. } => {
+            assert_eq!(network_key.as_deref(), Some(&real_key))
+        }
         other => panic!("unexpected action: {other:?}"),
     }
 
