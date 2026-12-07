@@ -606,6 +606,7 @@ fn spec_4_7_3_trust_center_rejoin_well_known_key_policy_and_nwk_fc_reset() {
         &annce_aps,
     );
     host.handle_spinel_rx(&annce_rx, 1_000).unwrap();
+    let _ = host.tick(1_000); // Drain §3.6.6 broadcast relay of Device_annce
     assert!(!host.is_permit_join_open(2_000));
 
     // 1. Authenticated Update-Device(TrustCenterRejoin) while permit_join is CLOSED -> ALLOWED.
@@ -698,6 +699,7 @@ fn spec_4_7_3_trust_center_rejoin_well_known_key_policy_and_nwk_fc_reset() {
     strict_cfg.allow_rejoins_with_well_known_key = false;
     let mut strict_host = ZigbeeHost::new(strict_cfg);
     strict_host.handle_spinel_rx(&annce_rx, 1_000).unwrap();
+    let _ = strict_host.tick(1_000); // Drain §3.6.6 broadcast relay of Device_annce
     strict_host.handle_spinel_rx(&tcr_rx, 2_000).unwrap();
     assert!(
         extract_stream_raw_frames(&strict_host.tick(2_000)).is_empty(),

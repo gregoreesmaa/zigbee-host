@@ -752,7 +752,7 @@ impl ZigbeeHost {
             payload: aps_bytes,
         };
         let mut out = [0u8; MAX_PSDU_LEN + 8];
-        let len = self.build_broadcast_spinel_into(&bcast, &mut out)?;
+        let len = self.build_broadcast_spinel_into(&bcast, 0, &mut out)?;
         Ok(out[..len].to_vec())
     }
 
