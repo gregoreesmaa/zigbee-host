@@ -494,6 +494,7 @@ pub struct ZigbeeHost {
     neighbor_link_costs: FxHashMap<u16, (u8, u8)>,
     source_routes: SourceRouteCache,
     route_discovery: RouteDiscoveryTable,
+    incoming_btt: zigbee_pro_05_3474::ch3_nwk::broadcast::IncomingBtt,
     short_to_ieee: FxHashMap<u16, u64>,
     devices: FxHashMap<u64, DeviceRecord>,
     device_access_seq: u32,
@@ -579,6 +580,7 @@ impl ZigbeeHost {
             neighbor_link_costs: FxHashMap::default(),
             source_routes: SourceRouteCache::new(),
             route_discovery: RouteDiscoveryTable::default(),
+            incoming_btt: zigbee_pro_05_3474::ch3_nwk::broadcast::IncomingBtt::new(),
             short_to_ieee: FxHashMap::default(),
             devices: FxHashMap::default(),
             device_access_seq: 0,
@@ -1078,11 +1080,16 @@ impl ZigbeeHost {
                     }
                 }
                 HostScheduledTx::Broadcast(bcast) => {
-                    if let Ok(len) = self.build_broadcast_spinel_into(&bcast, &mut spinel_buf) {
+                    if let Ok(len) =
+                        self.build_broadcast_spinel_into(&bcast, now_us, &mut spinel_buf)
+                    {
                         emit(&spinel_buf[..len]);
                     }
                 }
             }
+        }
+        while let Some(imm) = self.immediate_tx.pop_front() {
+            emit(&imm);
         }
         self.scheduled_scratch = scheduled;
     }

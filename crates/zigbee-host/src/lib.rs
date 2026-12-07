@@ -10515,6 +10515,8 @@ mod tests {
         assert_eq!(host.short_to_ieee(remote_short), Some(remote_ieee));
         assert!(host.neighbors().get(remote_short).is_none());
         assert!(!host.is_sleepy_direct_neighbor(remote_short));
+        // Drain the relayed multi-hop Device_annce broadcast (05-3474-23 §3.6.6, radius 10 -> 9).
+        assert_eq!(host.tick(1_000).len(), 1);
 
         // 3. Incoming Link Status from an absent router repopulates it as Router & sets outgoing_cost
         let ls = build_link_status_cmd(

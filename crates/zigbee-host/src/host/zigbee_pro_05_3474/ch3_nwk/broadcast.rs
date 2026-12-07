@@ -1,4 +1,8 @@
-//! Zigbee PRO Network Layer Broadcasts & BTT Helpers (`05-3474-23` §3.6.5, `specs/INDEX.md` #1):
+//! Zigbee PRO Network Layer Broadcasts & BTT Helpers (`05-3474-23` §3.6.6 / R21 §3.6.5, `specs/INDEX.md` #1):
+//! - Incoming multi-hop NWK broadcast relay (`radius > 1` -> `radius - 1`) and 9 s incoming BTT
+//!   deduplication keyed on `(src_addr, nwk_seq)` (`05-3474-23` §3.6.6 pp. 392–395, Table 3-81).
+//! - `NWK_BROADCAST_ALL (0xFFFF)` MAC-unicast buffering into `indirect_tx_queue` for direct sleepy
+//!   end-device children (`05-3474-23` §3.6.6 pp. 394–395, items 1a–1c).
 //! - APS broadcast enqueueing, Permit-Join ZDO broadcast, and encrypted NWK broadcast Spinel builder.
 
 use alloc::vec::Vec;
@@ -12,9 +16,70 @@ use crate::aps_zcl::{
 use crate::host::{HostError, ZigbeeHost, COORDINATOR_SHORT_ADDR, MAC_BROADCAST_ADDR};
 use crate::nwk::{
     encrypt_nwk_frame_into, NwkAuxSecHeader, NwkDiscoverRoute, NwkFrameControl, NwkHeader,
-    NWK_BROADCAST_ROUTERS,
+    NWK_BROADCAST_ALL, NWK_BROADCAST_ROUTERS, NWK_BROADCAST_RX_ON_IDLE,
 };
-use crate::storm_shaper::BroadcastTx;
+use crate::storm_shaper::{BroadcastTx, BTT_WINDOW_US};
+
+/// Maximum concurrent entries in the incoming Broadcast Transaction Table (`05-3474-23` Table 3-81).
+pub(in crate::host) const MAX_INCOMING_BTT_ENTRIES: usize = 32;
+
+/// Single Broadcast Transaction Record (`05-3474-23` §3.6.6 Table 3-81, p. 394).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct IncomingBttEntry {
+    src_addr: u16,
+    seq_num: u8,
+    inserted_at_us: u64,
+}
+
+/// Incoming NWK Broadcast Transaction Table (BTT) keyed on `(src_addr, seq_num)` with
+/// `nwkNetworkBroadcastDeliveryTime` (`9 s` = [`BTT_WINDOW_US`]) expiry (`05-3474-23` §3.6.6 p. 394).
+#[derive(Clone, Debug, Default)]
+pub(in crate::host) struct IncomingBtt {
+    entries: Vec<IncomingBttEntry>,
+}
+
+impl IncomingBtt {
+    pub(in crate::host) fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    /// Prune expired BTRs and record `(src_addr, seq_num)` at `now_us`.
+    ///
+    /// Returns `true` if this is a brand-new broadcast transaction, or `false` if it is a
+    /// duplicate within `BTT_WINDOW_US` (9 s) or if the BTT is full (`05-3474-23` §3.6.6 p. 394).
+    pub(in crate::host) fn record(&mut self, src_addr: u16, seq_num: u8, now_us: u64) -> bool {
+        self.entries
+            .retain(|e| now_us.saturating_sub(e.inserted_at_us) < BTT_WINDOW_US);
+        if self
+            .entries
+            .iter()
+            .any(|e| e.src_addr == src_addr && e.seq_num == seq_num)
+        {
+            return false;
+        }
+        if self.entries.len() >= MAX_INCOMING_BTT_ENTRIES {
+            return false;
+        }
+        self.entries.push(IncomingBttEntry {
+            src_addr,
+            seq_num,
+            inserted_at_us: now_us,
+        });
+        true
+    }
+}
+
+/// Return `true` iff `dst_addr` is a NWK broadcast destination that matches a Zigbee Coordinator
+/// (`05-3474-23` §3.6.6 Table 3-80, p. 392: `0xFFFF`, `0xFFFD`, `0xFFFC`).
+#[inline]
+pub(in crate::host) const fn is_coordinator_broadcast_dst(dst_addr: u16) -> bool {
+    matches!(
+        dst_addr,
+        NWK_BROADCAST_ALL | NWK_BROADCAST_RX_ON_IDLE | NWK_BROADCAST_ROUTERS
+    )
+}
 
 impl ZigbeeHost {
     /// Enqueue an APS data broadcast frame through the StormShaper broadcast token bucket.
@@ -52,10 +117,99 @@ impl ZigbeeHost {
         self.enqueue_aps_broadcast(NWK_BROADCAST_ROUTERS, 30, zdo_aps)
     }
 
+    /// Buffer an encrypted `NWK_BROADCAST_ALL (0xFFFF)` frame into `indirect_tx_queue` as a MAC
+    /// unicast (`ack_request = true`) for every direct sleepy end-device child except `nwk_src`
+    /// (`05-3474-23` §3.6.6 pp. 394–395, items 1a–1c).
+    pub(in crate::host) fn buffer_broadcast_for_sleepy_children(
+        &mut self,
+        nwk_src: u16,
+        encrypted_nwk_bytes: &[u8],
+        now_us: u64,
+    ) {
+        if self.sleepy_neighbors.is_empty() {
+            return;
+        }
+        let targets: Vec<(u16, u64)> = self
+            .sleepy_neighbors
+            .iter()
+            .copied()
+            .filter(|&short_addr| {
+                short_addr != nwk_src && self.is_sleepy_direct_neighbor(short_addr)
+            })
+            .filter_map(|short_addr| {
+                self.short_to_ieee
+                    .get(&short_addr)
+                    .copied()
+                    .map(|ieee| (short_addr, ieee))
+            })
+            .collect();
+        for (child_short, child_ieee) in targets {
+            if let Ok(frame) = self.wrap_mac_data_spinel(child_short, true, encrypted_nwk_bytes) {
+                self.enqueue_indirect_spinel_for_ieee(child_ieee, frame, now_us);
+            }
+        }
+    }
+
+    /// Process an incoming NWK broadcast (`0xFFFF`, `0xFFFD`, `0xFFFC`) against the 9 s incoming
+    /// BTT, relaying once with `radius - 1` when `radius > 1` and buffering `0xFFFF` for direct
+    /// sleepy children (`05-3474-23` §3.6.6 pp. 392–395 & §3.3.1.1.8 p. 291).
+    ///
+    /// Returns `Ok(true)` if the broadcast is new and should be delivered locally, or `Ok(false)`
+    /// if it is a duplicate (or BTT full) and MUST be dropped.
+    pub(in crate::host) fn handle_incoming_broadcast(
+        &mut self,
+        nwk_header: &NwkHeader,
+        nwk_payload: &[u8],
+        now_us: u64,
+    ) -> Result<bool, HostError> {
+        if !self
+            .incoming_btt
+            .record(nwk_header.src_addr, nwk_header.seq_num, now_us)
+        {
+            return Ok(false);
+        }
+        if nwk_header.radius > 1 {
+            let nwk_fc = self.alloc_nwk_frame_counter()?;
+            let mut relay_hdr = nwk_header.clone();
+            relay_hdr.radius -= 1;
+            relay_hdr.frame_ctrl.discover_route = NwkDiscoverRoute::Suppress;
+            relay_hdr.frame_ctrl.source_route = false;
+            relay_hdr.frame_ctrl.end_device_initiator = false;
+            relay_hdr.source_route = None;
+            let relay_aux = NwkAuxSecHeader::network_key(
+                nwk_fc,
+                self.config.ext_addr,
+                self.config.network_key_seq_num,
+            );
+            let mut nwk_buf = [0u8; MAX_PSDU_LEN];
+            let nwk_len = encrypt_nwk_frame_into(
+                &relay_hdr,
+                &relay_aux,
+                nwk_payload,
+                &self.nwk_cipher,
+                &mut nwk_buf,
+            )?;
+            if let Ok(frame) =
+                self.wrap_mac_data_spinel(MAC_BROADCAST_ADDR, false, &nwk_buf[..nwk_len])
+            {
+                self.immediate_tx.push_back(frame);
+            }
+            if nwk_header.dst_addr == NWK_BROADCAST_ALL {
+                self.buffer_broadcast_for_sleepy_children(
+                    nwk_header.src_addr,
+                    &nwk_buf[..nwk_len],
+                    now_us,
+                );
+            }
+        }
+        Ok(true)
+    }
+
     #[inline(never)]
     pub(in crate::host) fn build_broadcast_spinel_into(
         &mut self,
         bcast: &BroadcastTx,
+        now_us: u64,
         out: &mut [u8],
     ) -> Result<usize, HostError> {
         let mut nwk_fcf = if bcast.is_nwk_command {
@@ -88,6 +242,13 @@ impl ZigbeeHost {
             &self.nwk_cipher,
             &mut nwk_buf,
         )?;
+        if bcast.dst_addr == NWK_BROADCAST_ALL {
+            self.buffer_broadcast_for_sleepy_children(
+                COORDINATOR_SHORT_ADDR,
+                &nwk_buf[..nwk_len],
+                now_us,
+            );
+        }
         self.wrap_mac_data_spinel_into(MAC_BROADCAST_ADDR, false, &nwk_buf[..nwk_len], out)
     }
 }
