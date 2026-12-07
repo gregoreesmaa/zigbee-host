@@ -21,11 +21,11 @@ use zigbee_znp::{
     ZdoExtNwkInfoRsp, ZdoExtRemoveGroupReq, ZdoLeaveInd, ZdoMgmtPermitJoinReq,
     ZdoMgmtPermitJoinRsp, ZdoMsgCbIncoming, ZdoMsgCbRegisterReq, ZdoPermitJoinInd, ZdoSrcRtgInd,
     ZdoStartupFromAppReq, ZdoStateChangeInd, ZdoTcDevInd, ZnpAction, ZnpOutput, ZnpServer,
-    ZnpStatus, EX_ADDRMGR, EX_APS_KEY_DATA_TABLE, EX_LEGACY_ZNP, EX_NWK_SEC_MATERIAL_TABLE,
-    EX_TCLK_IC_TABLE, EX_TCLK_TABLE, MAX_FRAME_LEN, MAX_PAYLOAD_LEN, MIN_FRAME_LEN,
-    NV_BDBNODEISONANETWORK, NV_CHANLIST, NV_EXTADDR, NV_EXTENDED_PAN_ID, NV_NIB, NV_NWKKEY,
-    NV_NWK_ACTIVE_KEY_INFO, NV_NWK_ALTERN_KEY_INFO, NV_OSAL_SUB_ID, NV_PANID, NV_PRECFGKEY,
-    NV_SECURITY_LEVEL, NV_STARTUP_OPTION, NV_SYS_ID_OSAL, NV_SYS_ID_ZSTACK,
+    ZnpStatus, EX_ADDRMGR, EX_APS_KEY_DATA_TABLE, EX_DEVICE_LIST, EX_LEGACY_ZNP,
+    EX_NWK_SEC_MATERIAL_TABLE, EX_TCLK_IC_TABLE, EX_TCLK_TABLE, MAX_FRAME_LEN, MAX_PAYLOAD_LEN,
+    MIN_FRAME_LEN, NV_BDBNODEISONANETWORK, NV_CHANLIST, NV_EXTADDR, NV_EXTENDED_PAN_ID, NV_NIB,
+    NV_NWKKEY, NV_NWK_ACTIVE_KEY_INFO, NV_NWK_ALTERN_KEY_INFO, NV_OSAL_SUB_ID, NV_PANID,
+    NV_PRECFGKEY, NV_SECURITY_LEVEL, NV_STARTUP_OPTION, NV_SYS_ID_OSAL, NV_SYS_ID_ZSTACK,
     NV_ZNP_HAS_CONFIGURED_ZSTACK3, SOF,
 };
 
@@ -1332,9 +1332,11 @@ fn app_cnf_bdb_channel_commissioning_installcode_and_tc_key_exchange_roundtrip()
     assert_eq!(out.responses[0].payload, vec![ZnpStatus::Success.as_u8()]);
     assert!(matches!(out.actions[0], ZnpAction::FormNetwork { .. }));
 
-    // APP_CNF_BDB_ADD_INSTALLCODE (valid 18-byte code + invalid empty code)
+    // APP_CNF_BDB_ADD_INSTALLCODE (valid 18-byte code with CRC-16-X25 + invalid empty code)
     let dev_ieee = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
-    let code = vec![0xAA; 18];
+    let mut code = vec![0xAA; 16];
+    let crc = test_install_code_crc16(&code);
+    code.extend_from_slice(&crc.to_le_bytes());
     let out = wire_dispatch(
         &mut server,
         AppCnfBdbAddInstallCodeReq {
@@ -3278,11 +3280,14 @@ fn round3_add_installcode_validates_format_01_and_02() {
     let mut server = new_server();
     let ieee = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
 
-    // Format 0x01 (install code + 2-byte CRC): valid lengths 8, 10, 14, 18.
+    // Format 0x01 (install code + 2-byte CRC-16-X25): valid lengths 8, 10, 14, 18.
     for len in [8usize, 10, 14, 18] {
         let mut payload = vec![0x01];
         payload.extend_from_slice(&ieee);
-        payload.extend(std::iter::repeat_n(0x5A, len));
+        let body = vec![0x5A; len - 2];
+        let crc = test_install_code_crc16(&body);
+        payload.extend_from_slice(&body);
+        payload.extend_from_slice(&crc.to_le_bytes());
         let out = wire_dispatch(
             &mut server,
             MtFrame::sreq(MtSubsys::AppCnf, app_cnf_cmd::BDB_ADD_INSTALLCODE, payload),
@@ -3290,6 +3295,23 @@ fn round3_add_installcode_validates_format_01_and_02() {
         assert_eq!(out.responses[0].payload, vec![ZnpStatus::Success.as_u8()]);
         assert_eq!(out.actions.len(), 1);
     }
+
+    // Format 0x01 with corrupted CRC-16 -> InvalidParam, no action.
+    let mut bad_crc = vec![0x01];
+    bad_crc.extend_from_slice(&ieee);
+    let body = [0x5Au8; 16];
+    let wrong_crc = test_install_code_crc16(&body) ^ 0x0001;
+    bad_crc.extend_from_slice(&body);
+    bad_crc.extend_from_slice(&wrong_crc.to_le_bytes());
+    let out = wire_dispatch(
+        &mut server,
+        MtFrame::sreq(MtSubsys::AppCnf, app_cnf_cmd::BDB_ADD_INSTALLCODE, bad_crc),
+    );
+    assert_eq!(
+        out.responses[0].payload,
+        vec![ZnpStatus::InvalidParam.as_u8()]
+    );
+    assert!(out.actions.is_empty());
 
     // Format 0x01 with invalid length 16 -> InvalidParam, no action.
     let mut bad_fmt1 = vec![0x01];
@@ -3829,7 +3851,10 @@ fn round9_sys_reset_clear_state_avoids_768_blind_ex_table_deletes() {
         }
         fn delete(&mut self, sys_id: u8, item_id: u16, sub_id: u16) -> bool {
             if sys_id == NV_SYS_ID_ZSTACK
-                && matches!(item_id, EX_ADDRMGR | EX_TCLK_TABLE | EX_APS_KEY_DATA_TABLE)
+                && matches!(
+                    item_id,
+                    EX_ADDRMGR | EX_DEVICE_LIST | EX_TCLK_TABLE | EX_APS_KEY_DATA_TABLE
+                )
             {
                 self.ex_table_deletes.set(self.ex_table_deletes.get() + 1);
             }
@@ -3840,43 +3865,15 @@ fn round9_sys_reset_clear_state_avoids_768_blind_ex_table_deletes() {
         }
     }
 
-    // Fresh boot: 0 ex-table deletes on clear_state.
-    let nv = DeleteCountingNv {
-        inner: InMemoryNvStore::new(),
-        ex_table_deletes: Cell::new(0),
-    };
-    let mut server = ZnpServer::new(nv, [0x42; 8]);
-    server.nv_mut().set_osal(NV_STARTUP_OPTION, &[0x02]);
-    let _ = server.handle_frame(&SysResetReq { reset_type: 0x01 }.to_frame());
-    assert_eq!(
-        server.nv().ex_table_deletes.get(),
-        0,
-        "fresh boot clear_state must perform 0 blind EX_* table deletes"
-    );
-
-    // After writing EX_ADDRMGR sub_id 2 via SYS_NV_WRITE: only 3 deletes (0..=2).
-    let _ = server.handle_frame(
-        &SysNvWriteReq {
-            sys_id: NV_SYS_ID_ZSTACK,
-            item_id: EX_ADDRMGR,
-            sub_id: 2,
-            offset: 0,
-            value: vec![0x01; 11],
-        }
-        .to_frame(),
-    );
-    server.nv_mut().set_osal(NV_STARTUP_OPTION, &[0x02]);
-    let _ = server.handle_frame(&SysResetReq { reset_type: 0x01 }.to_frame());
-    assert_eq!(server.nv().ex_table_deletes.get(), 3);
-    assert!(server.nv().get(NV_SYS_ID_ZSTACK, EX_ADDRMGR, 2).is_none());
-
-    // Persisted network boot (NV_BDBNODEISONANETWORK = 1): initializes dirty max to 64
-    // so pre-existing entries from a prior boot are still wiped.
+    // Factory reset (clear_state) wipes 0..256 across all 4 EX_* tables including
+    // EX_DEVICE_LIST and entries >= 64 persisted from a prior boot.
     let mut persisted = InMemoryNvStore::new();
     persisted.set_osal(NV_BDBNODEISONANETWORK, &[0x01]);
     persisted.set(NV_SYS_ID_ZSTACK, EX_ADDRMGR, 5, &[0x02; 11]);
+    persisted.set(NV_SYS_ID_ZSTACK, EX_ADDRMGR, 200, &[0x02; 11]);
+    persisted.set(NV_SYS_ID_ZSTACK, EX_DEVICE_LIST, 70, &[0x05; 18]);
     persisted.set(NV_SYS_ID_ZSTACK, EX_TCLK_TABLE, 10, &[0x03; 19]);
-    persisted.set(NV_SYS_ID_ZSTACK, EX_APS_KEY_DATA_TABLE, 15, &[0x04; 24]);
+    persisted.set(NV_SYS_ID_ZSTACK, EX_APS_KEY_DATA_TABLE, 150, &[0x04; 24]);
     let nv2 = DeleteCountingNv {
         inner: persisted,
         ex_table_deletes: Cell::new(0),
@@ -3884,16 +3881,39 @@ fn round9_sys_reset_clear_state_avoids_768_blind_ex_table_deletes() {
     let mut server2 = ZnpServer::new(nv2, [0x42; 8]);
     server2.nv_mut().set_osal(NV_STARTUP_OPTION, &[0x02]);
     let _ = server2.handle_frame(&SysResetReq { reset_type: 0x01 }.to_frame());
-    assert_eq!(server2.nv().ex_table_deletes.get(), 64 * 3);
+    assert_eq!(server2.nv().ex_table_deletes.get(), 256 * 4);
     assert!(server2.nv().get(NV_SYS_ID_ZSTACK, EX_ADDRMGR, 5).is_none());
+    assert!(server2
+        .nv()
+        .get(NV_SYS_ID_ZSTACK, EX_ADDRMGR, 200)
+        .is_none());
+    assert!(server2
+        .nv()
+        .get(NV_SYS_ID_ZSTACK, EX_DEVICE_LIST, 70)
+        .is_none());
     assert!(server2
         .nv()
         .get(NV_SYS_ID_ZSTACK, EX_TCLK_TABLE, 10)
         .is_none());
     assert!(server2
         .nv()
-        .get(NV_SYS_ID_ZSTACK, EX_APS_KEY_DATA_TABLE, 15)
+        .get(NV_SYS_ID_ZSTACK, EX_APS_KEY_DATA_TABLE, 150)
         .is_none());
+}
+
+fn test_install_code_crc16(data: &[u8]) -> u16 {
+    let mut crc: u16 = 0xFFFF;
+    for &byte in data {
+        crc ^= u16::from(byte);
+        for _ in 0..8 {
+            if (crc & 0x0001) != 0 {
+                crc = (crc >> 1) ^ 0x8408;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
 }
 
 #[test]
@@ -3910,4 +3930,59 @@ fn round9_remove_assoc_short_addr_works_with_external_addr_mgr() {
     server.remove_assoc_short_addr(0x1111);
     server.register_device_addr(ieee, 0x3333);
     assert_eq!(server.assoc_devices(), &[0x2222, 0x3333]);
+}
+
+#[test]
+fn r1_s11_a8_assoc_relation_guard_leave_cleanup_and_sys_reset_flags() {
+    let mut server = new_server();
+    let _ = server.set_network_formed(0x1A62, [0xAA; 8], 15);
+
+    // S11 #5: set_assoc_node_relation ignores coordinator (0x0000) and unassociated short_addrs.
+    server.set_assoc_node_relation(0x0000, 0x05);
+    server.set_assoc_node_relation(0x4444, 0x05);
+    let dev_ieee = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+    server.register_device_addr(dev_ieee, 0x4444);
+    server.set_assoc_node_relation(0x4444, 0x01); // child_rfd (sleepy)
+
+    // Verify UTIL_ASSOC_FIND_DEVICE reports node_relation == 0x01.
+    let out = wire_dispatch(&mut server, UtilAssocFindDeviceReq { number: 0 }.to_frame());
+    let rsp = UtilAssocFindDeviceRsp::decode(&out.responses[0].payload).unwrap();
+    assert_eq!(rsp.short_addr, 0x4444);
+    assert_eq!(rsp.node_relation, 0x01);
+
+    // S12 #4 / A8 #4: build_zdo_leave_ind(rejoin=0) removes assoc_relations so re-adding defaults to 0x02.
+    let _ = server.build_zdo_leave_ind(&ZdoLeaveInd {
+        src_addr: 0x4444,
+        ext_addr: dev_ieee,
+        request: 0,
+        remove: 0,
+        rejoin: 0,
+    });
+    server.register_device_addr(dev_ieee, 0x4444);
+    let out2 = wire_dispatch(&mut server, UtilAssocFindDeviceReq { number: 0 }.to_frame());
+    let rsp2 = UtilAssocFindDeviceRsp::decode(&out2.responses[0].payload).unwrap();
+    assert_eq!(rsp2.short_addr, 0x4444);
+    assert_eq!(rsp2.node_relation, 0x02);
+
+    // A8 #5: SYS_RESET_REQ resets tc_require_key_exchange = true and join_uses_install_code_key = false.
+    let _ = wire_dispatch(
+        &mut server,
+        AppCnfBdbSetTcRequireKeyExchangeReq {
+            require_key_exchange: false,
+        }
+        .to_frame(),
+    );
+    let _ = wire_dispatch(
+        &mut server,
+        AppCnfBdbSetJoinUsesInstallCodeKeyReq {
+            join_uses_install_code_key: true,
+        }
+        .to_frame(),
+    );
+    assert!(!server.tc_require_key_exchange());
+    assert!(server.join_uses_install_code_key());
+
+    let _ = wire_dispatch(&mut server, SysResetReq { reset_type: 0x01 }.to_frame());
+    assert!(server.tc_require_key_exchange());
+    assert!(!server.join_uses_install_code_key());
 }

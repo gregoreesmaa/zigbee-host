@@ -315,7 +315,6 @@ pub struct ZnpServer<N: NvStore> {
     assoc_relations: BTreeMap<u16, u8>,
     groups: Vec<(u8, u16, Vec<u8>)>,
     deleted_virtual_nv: Vec<u64>,
-    ex_table_dirty_max: [u16; 3],
     interpan_channel: Option<u8>,
     interpan_endpoint: Option<u8>,
 }
@@ -369,17 +368,6 @@ impl<N: NvStore> ZnpServer<N> {
 
         let channel = first_channel_from_mask(primary_channel_mask).unwrap_or(DEFAULT_CHANNEL);
 
-        let mut bdb_buf = [0u8; 1];
-        let on_network = nv
-            .get_into(
-                NV_SYS_ID_OSAL,
-                NV_BDBNODEISONANETWORK,
-                NV_OSAL_SUB_ID,
-                &mut bdb_buf,
-            )
-            .is_some_and(|len| len >= 1 && bdb_buf[0] != 0);
-        let ex_table_dirty_max = if on_network { [64, 64, 64] } else { [0, 0, 0] };
-
         let mut server = Self {
             nv,
             ieee_addr: persisted_ieee,
@@ -403,7 +391,6 @@ impl<N: NvStore> ZnpServer<N> {
             assoc_relations: BTreeMap::new(),
             groups: Vec::new(),
             deleted_virtual_nv: Vec::new(),
-            ex_table_dirty_max,
             interpan_channel: None,
             interpan_endpoint: None,
         };
@@ -552,7 +539,7 @@ impl<N: NvStore> ZnpServer<N> {
     /// Record the Z-Stack `nodeRelation` (`0x00`=parent, `0x01`=child_rfd, `0x02`=child_rfd_rx_idle,
     /// `0x03`=child_ffd, `0x04`=child_ffd_rx_idle, `0x05`=neighbor) for an associated device.
     pub fn set_assoc_node_relation(&mut self, short_addr: u16, node_relation: u8) {
-        if short_addr != 0x0000 {
+        if short_addr != 0x0000 && self.assoc_devices.contains(&short_addr) {
             self.assoc_relations.insert(short_addr, node_relation);
         }
     }
@@ -741,6 +728,7 @@ impl<N: NvStore> ZnpServer<N> {
         if ind.rejoin == 0 {
             self.addr_mgr.remove(&u64::from_le_bytes(ind.ext_addr));
             self.assoc_devices.retain(|&a| a != ind.src_addr);
+            self.assoc_relations.remove(&ind.src_addr);
         }
         ind.to_frame()
     }
@@ -885,15 +873,15 @@ impl<N: NvStore> ZnpServer<N> {
                     self.deleted_virtual_nv.clear();
                     self.nv.delete_osal(NV_APS_LINK_KEY_TABLE);
                     self.nv.delete_osal(NV_TCLK_SEED);
-                    for (idx, item_id) in [EX_ADDRMGR, EX_TCLK_TABLE, EX_APS_KEY_DATA_TABLE]
-                        .into_iter()
-                        .enumerate()
-                    {
-                        let limit = self.ex_table_dirty_max[idx].min(256);
-                        for sub_id in 0u16..limit {
+                    for item_id in [
+                        EX_ADDRMGR,
+                        EX_DEVICE_LIST,
+                        EX_TCLK_TABLE,
+                        EX_APS_KEY_DATA_TABLE,
+                    ] {
+                        for sub_id in 0u16..256 {
                             self.nv.delete(NV_SYS_ID_ZSTACK, item_id, sub_id);
                         }
-                        self.ex_table_dirty_max[idx] = 0;
                     }
                 }
                 if clear_config {
@@ -917,6 +905,8 @@ impl<N: NvStore> ZnpServer<N> {
                 self.zdo_callbacks.clear();
                 self.interpan_channel = None;
                 self.interpan_endpoint = None;
+                self.tc_require_key_exchange = true;
+                self.join_uses_install_code_key = false;
 
                 on_action(ZnpActionRef::SoftReset {
                     reset_type,
@@ -1214,7 +1204,6 @@ impl<N: NvStore> ZnpServer<N> {
                         let len = req.length as usize;
                         let zeros = vec![0u8; len];
                         if self.nv.try_set(sys_id, item_id, sub_id, &zeros) {
-                            self.record_ex_table_write(sys_id, item_id, sub_id);
                             self.clear_virtual_nv_tombstone(sys_id, item_id, sub_id);
                             ZnpStatus::Success.as_u8()
                         } else {
@@ -2432,8 +2421,11 @@ impl<N: NvStore> ZnpServer<N> {
                     let mut ieee_addr = [0u8; 8];
                     ieee_addr.copy_from_slice(&frame.payload[1..9]);
                     let code = &frame.payload[9..];
-                    let valid = (format == 0x01 && matches!(code.len(), 8 | 10 | 14 | 18))
-                        || (format == 0x02 && code.len() == 16);
+                    let valid = (format == 0x01 && matches!(code.len(), 8 | 10 | 14 | 18) && {
+                        let (body, crc_bytes) = code.split_at(code.len() - 2);
+                        let expected_crc = u16::from_le_bytes([crc_bytes[0], crc_bytes[1]]);
+                        zigbee_install_code_crc16(body) == expected_crc
+                    }) || (format == 0x02 && code.len() == 16);
                     if valid {
                         emit_status_srsp(
                             MtSubsys::AppCnf,
@@ -2829,28 +2821,10 @@ impl<N: NvStore> ZnpServer<N> {
             }
         }
         if self.nv.try_set(sys_id, item_id, sub_id, value) {
-            self.record_ex_table_write(sys_id, item_id, sub_id);
             self.clear_virtual_nv_tombstone(sys_id, item_id, sub_id);
             true
         } else {
             false
-        }
-    }
-
-    #[inline]
-    fn record_ex_table_write(&mut self, sys_id: u8, item_id: u16, sub_id: u16) {
-        if sys_id != NV_SYS_ID_ZSTACK {
-            return;
-        }
-        let idx = match item_id {
-            EX_ADDRMGR => 0,
-            EX_TCLK_TABLE => 1,
-            EX_APS_KEY_DATA_TABLE => 2,
-            _ => return,
-        };
-        let next = sub_id.saturating_add(1).min(256);
-        if next > self.ex_table_dirty_max[idx] {
-            self.ex_table_dirty_max[idx] = next;
         }
     }
 
@@ -2904,7 +2878,6 @@ impl<N: NvStore> ZnpServer<N> {
             data.as_mut_slice().zeroize();
             return ZnpStatus::NvOperFailed.as_u8();
         }
-        self.record_ex_table_write(sys_id, item_id, sub_id);
         self.clear_virtual_nv_tombstone(sys_id, item_id, sub_id);
         if sys_id == NV_SYS_ID_OSAL && sub_id == NV_OSAL_SUB_ID {
             self.sync_from_osal_nv(item_id, &data);
@@ -3131,4 +3104,21 @@ fn update_unaligned_nib(
     nib[36..40].copy_from_slice(&chan_mask.to_le_bytes()); // channelList
     nib[53..61].copy_from_slice(&extended_pan_id); // extendedPANID
     nib[61] = 1; // nwkKeyLoaded
+}
+
+/// Zigbee 3.0 BDB (`13-0402` §10.1.1) install code CRC-16-X25
+/// (reflected polynomial `0x8408`, init `0xFFFF`, final XOR `0xFFFF`).
+fn zigbee_install_code_crc16(data: &[u8]) -> u16 {
+    let mut crc: u16 = 0xFFFF;
+    for &byte in data {
+        crc ^= u16::from(byte);
+        for _ in 0..8 {
+            if (crc & 0x0001) != 0 {
+                crc = (crc >> 1) ^ 0x8408;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
 }

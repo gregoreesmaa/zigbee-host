@@ -80,7 +80,7 @@ impl ZigbeeHost {
                 self.current_end_device_children,
             );
             let beacon_spinel = self.build_beacon_spinel(&beacon, now_us)?;
-            self.immediate_tx.push_back(beacon_spinel);
+            self.push_immediate_tx(beacon_spinel);
             return Ok((HostEvent::BeaconRequestReplied { beacon }, None));
         }
         if mac.payload.first() == Some(&MAC_CMD_ASSOCIATION_REQUEST)
@@ -135,7 +135,7 @@ impl ZigbeeHost {
                                         self.next_indirect_tx_expiry_us = u64::MAX;
                                     }
                                     for frame in self.build_src_match_remove_frames(evict_ieee) {
-                                        self.immediate_tx.push_back(frame);
+                                        self.push_immediate_tx(frame);
                                     }
                                 }
                             }
@@ -208,7 +208,7 @@ impl ZigbeeHost {
                             self.next_indirect_tx_expiry_us = u64::MAX;
                         }
                         for frame in self.remove_rejoin_poll_aliases_for_ieee(device_ieee) {
-                            self.immediate_tx.push_back(frame);
+                            self.push_immediate_tx(frame);
                         }
                     }
                     let was_empty = self.indirect_tx_len(device_ieee) == 0;
@@ -216,7 +216,7 @@ impl ZigbeeHost {
                         && was_empty
                     {
                         for frame in self.build_src_match_insert_frames(device_ieee) {
-                            self.immediate_tx.push_back(frame);
+                            self.push_immediate_tx(frame);
                         }
                     }
                 }
@@ -333,7 +333,7 @@ impl ZigbeeHost {
                         }
                     }
                     let spinel = self.encode_spinel_set(SpinelProp::StreamRaw, &psdu);
-                    self.immediate_tx.push_back(spinel);
+                    self.push_immediate_tx(spinel);
                     for mut followup_psdu in direct_followup {
                         if followup_psdu.len() >= 5
                             && matches!(followup_psdu[0] & 0x07, 0x01 | 0x03)
@@ -346,7 +346,7 @@ impl ZigbeeHost {
                         }
                         let followup_spinel =
                             self.encode_spinel_set(SpinelProp::StreamRaw, &followup_psdu);
-                        self.immediate_tx.push_back(followup_spinel);
+                        self.push_immediate_tx(followup_spinel);
                     }
                     true
                 } else {
@@ -357,7 +357,7 @@ impl ZigbeeHost {
                 }
                 if queue_emptied {
                     for frame in self.build_src_match_remove_frames(device_ieee) {
-                        self.immediate_tx.push_back(frame);
+                        self.push_immediate_tx(frame);
                     }
                 } else if !frame_sent {
                     // 05-3474-23 R23.1 §3.6.10.4 & §3.6.10.4.1 (p. 402; R21/R22 §3.6.11.2):
@@ -407,7 +407,7 @@ impl ZigbeeHost {
                             );
                             let realign =
                                 self.build_coordinator_realignment_spinel(device_ieee, short_addr)?;
-                            self.immediate_tx.push_back(realign);
+                            self.push_immediate_tx(realign);
                             return Ok((
                                 HostEvent::OrphanRealigned {
                                     device_ieee,
@@ -448,11 +448,11 @@ impl ZigbeeHost {
                             self.next_indirect_tx_expiry_us = u64::MAX;
                         }
                         for frame in self.build_src_match_remove_frames(device_ieee) {
-                            self.immediate_tx.push_back(frame);
+                            self.push_immediate_tx(frame);
                         }
                     }
                     for frame in self.remove_rejoin_poll_aliases_for_ieee(device_ieee) {
-                        self.immediate_tx.push_back(frame);
+                        self.push_immediate_tx(frame);
                     }
                     if let Some(s) = short_addr {
                         self.neighbors.remove(s);
@@ -525,11 +525,11 @@ impl ZigbeeHost {
             if self.enqueue_indirect_tx_inner(device_ieee, spinel_frame, now_us, None) && was_empty
             {
                 for frame in self.build_src_match_insert_frames(device_ieee) {
-                    self.immediate_tx.push_back(frame);
+                    self.push_immediate_tx(frame);
                 }
             }
         } else {
-            self.immediate_tx.push_back(spinel_frame);
+            self.push_immediate_tx(spinel_frame);
         }
     }
 
@@ -548,7 +548,7 @@ impl ZigbeeHost {
                 return;
             }
         }
-        self.immediate_tx.push_back(spinel_frame);
+        self.push_immediate_tx(spinel_frame);
     }
 
     /// Queue a Spinel `StreamRaw` frame behind any pending indirect TX (e.g. an unpolled MAC
@@ -583,7 +583,7 @@ impl ZigbeeHost {
             }
             if emptied && !is_sleepy {
                 for frame in self.build_src_match_remove_frames(device_ieee) {
-                    self.immediate_tx.push_back(frame);
+                    self.push_immediate_tx(frame);
                 }
             }
         }
@@ -591,7 +591,7 @@ impl ZigbeeHost {
             self.enqueue_indirect_spinel_for_ieee(device_ieee, spinel_frame, now_us);
             return;
         }
-        self.immediate_tx.push_back(spinel_frame);
+        self.push_immediate_tx(spinel_frame);
     }
 
     pub(in crate::host) fn has_unexpired_indirect_aps_counter(
@@ -684,7 +684,7 @@ impl ZigbeeHost {
                 SpinelProp::MacSrcMatchShortEntries,
                 &old_short.to_le_bytes(),
             );
-            self.immediate_tx.push_back(frame);
+            self.push_immediate_tx(frame);
         }
     }
 

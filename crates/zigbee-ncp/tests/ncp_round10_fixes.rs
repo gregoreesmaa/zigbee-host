@@ -265,7 +265,12 @@ fn cold_boot_mtorr_fires_once_after_coordinator_startup() {
         "cold-boot MTORR must fire ~2 s after coordinator startup"
     );
 
-    // Subsequent ticks must not repeat the one-shot boot MTORR.
+    // Passive-ACK retries (nwkMaxBroadcastRetries = 2 at 500 ms intervals) fire when no router
+    // echoes the boot MTORR, then no further MTORR fires until the 120 s periodic interval.
+    ncp.tick(2_504_000);
+    let _ = ncp.drain_spinel_tx();
+    ncp.tick(3_004_000);
+    let _ = ncp.drain_spinel_tx();
     ncp.tick(5_000_000);
     assert_eq!(count_mtorr(&ncp.drain_spinel_tx()), 0);
 }

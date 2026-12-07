@@ -208,18 +208,18 @@ fn storm_shaper_coalesces_level_and_color_group_commands() {
         // Level::MoveToLevelWithOnOff (0x04, len 6)
         (
             CLUSTER_LEVEL_CONTROL,
-            &[0x01, 1, ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF, 128, 10, 0],
+            &[0x11, 1, ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF, 128, 10, 0],
         ),
         // Level::MoveToLevel (0x00, len 8 with optionsMask/optionsOverride)
         (
             CLUSTER_LEVEL_CONTROL,
-            &[0x01, 2, ZCL_CMD_LEVEL_MOVE_TO_LEVEL, 200, 5, 0, 0, 0],
+            &[0x11, 2, ZCL_CMD_LEVEL_MOVE_TO_LEVEL, 200, 5, 0, 0, 0],
         ),
         // Color::MoveToColorTemperature (0x0A, len 7)
         (
             CLUSTER_COLOR_CONTROL,
             &[
-                0x01,
+                0x11,
                 3,
                 ZCL_CMD_COLOR_MOVE_TO_COLOR_TEMPERATURE,
                 0xFA,
@@ -232,7 +232,7 @@ fn storm_shaper_coalesces_level_and_color_group_commands() {
         (
             CLUSTER_COLOR_CONTROL,
             &[
-                0x01,
+                0x11,
                 4,
                 ZCL_CMD_COLOR_MOVE_TO_HUE_AND_SATURATION,
                 100,
@@ -245,7 +245,7 @@ fn storm_shaper_coalesces_level_and_color_group_commands() {
         (
             CLUSTER_COLOR_CONTROL,
             &[
-                0x01,
+                0x11,
                 5,
                 ZCL_CMD_COLOR_MOVE_TO_COLOR,
                 0x00,
@@ -295,6 +295,9 @@ fn storm_shaper_coalesces_level_and_color_group_commands() {
             }
             let mac = parse_frame(sp.payload).unwrap();
             let nwk = decrypt_nwk_frame(mac.payload, &TEST_NWK_KEY, Some(COORD_IEEE)).unwrap();
+            if nwk.header.frame_ctrl.frame_type != zigbee_host::NwkFrameType::Data {
+                continue;
+            }
             let (aps, _) = ApsHeader::parse(&nwk.payload).unwrap();
             if aps.delivery_mode == ApsDeliveryMode::Group && aps.group_id == Some(group_id) {
                 assert_eq!(aps.cluster_id, Some(cluster_id));

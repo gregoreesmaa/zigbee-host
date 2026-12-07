@@ -415,11 +415,17 @@ fn nwk_and_aps_frame_counters_never_collide_across_mixed_tx_paths() {
     );
 
     // Flush StormShaper's broadcast token bucket (2 s refill) so both groupcast and broadcast emit.
+    // Note: passive-ACK retries (Zigbee PRO §3.6.6) intentionally re-transmit the exact same
+    // encrypted broadcast bytes (same NWK seq + FC), so deduplicate identical raw frames.
     ncp.tick(2_200_000);
     let frames = ncp.drain_spinel_tx();
+    let mut seen_raw = BTreeSet::new();
     let mut seen_fcs = BTreeSet::new();
     let mut fc_list = Vec::new();
     for raw in &frames {
+        if !seen_raw.insert(raw.as_slice()) {
+            continue;
+        }
         let sp = decode_spinel_frame(raw).unwrap();
         if sp.prop == Some(SpinelProp::StreamRaw) {
             let mac = parse_frame(sp.payload).unwrap();
@@ -511,6 +517,7 @@ fn snapshot_persists_to_nv_and_restores_across_cold_reboot_with_fc_jump() {
     assert!(prev_aps_fc >= 2, "APS FC must advance on Transport-Key");
 
     // Verify internal snapshot key (0xFE, 0x0001, 0x0000) is persisted in NvStore.
+    ncp.flush_persistence(20_000);
     assert!(ncp.server().nv().get(0xFE, 0x0001, 0x0000).is_some());
 
     // Simulate cold reboot with the persisted NV store.

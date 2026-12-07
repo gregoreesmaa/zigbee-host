@@ -546,9 +546,10 @@ fn fc_persist_failure_on_initial_boot_blocks_both_af_and_zdo_tx() {
         "secured ZDO TX must be blocked when initial FC persistence failed"
     );
 
-    // 3. Once NV writes recover, ZDO TX retries persist_host_fc_now(true) and succeeds!
+    // 3. Once NV writes recover (after 5 s NV failure backoff), ZDO TX retries
+    // persist_host_fc_now(true) and succeeds!
     ncp.server_mut().nv_mut().fail_fc_writes = false;
-    ncp.feed_znp_bytes(&zdo_req.encode(), 4_000);
+    ncp.feed_znp_bytes(&zdo_req.encode(), 6_000_000);
     let _ = ncp.drain_znp_tx();
     assert!(
         !ncp.drain_spinel_tx().is_empty(),

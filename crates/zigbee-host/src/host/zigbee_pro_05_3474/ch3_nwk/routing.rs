@@ -212,6 +212,12 @@ impl ZigbeeHost {
         }
     }
 
+    /// Schedule the next periodic `MTORR` deadline explicitly (e.g., to defer periodic
+    /// `MTORR` until after a one-shot post-boot `MTORR` has fired).
+    pub fn set_next_mtorr_due_us(&mut self, due_us: u64) {
+        self.next_mtorr_due_us = Some(due_us);
+    }
+
     /// Advance the periodic concentrator `MTORR` timer (`05-3474-23` §3.6.4.5.1):
     /// enqueues an `MTORR` broadcast when `mtorr_period_us` is configured (`Some(p)` with `p > 0`)
     /// and due. Returns `true` if an `MTORR` was enqueued.

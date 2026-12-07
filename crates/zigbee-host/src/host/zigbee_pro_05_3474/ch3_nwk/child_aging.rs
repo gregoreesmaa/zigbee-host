@@ -245,7 +245,7 @@ impl ZigbeeHost {
                 self.next_indirect_tx_expiry_us = u64::MAX;
             }
             for frame in self.build_src_match_remove_frames(device_ieee) {
-                self.immediate_tx.push_back(frame);
+                self.push_immediate_tx(frame);
             }
         }
         for frame in self.remove_rejoin_poll_aliases_for_ieee(device_ieee) {

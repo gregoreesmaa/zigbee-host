@@ -19900,4 +19900,49 @@ mod tests {
             "EndDeviceTimeoutRsp must be emitted immediately for an awake child"
         );
     }
+
+    #[test]
+    fn r1_s11_s12_host_boxed_subtables_immediate_tx_cap_bump_nwk_update_id_and_sorted_export() {
+        // S11 #2: Boxing large fixed subtables drops ZigbeeHost stack size by ~3.5 KB (from ~9.2 KB to < 6 KB on 64-bit).
+        assert!(
+            core::mem::size_of::<ZigbeeHost>() < 6144,
+            "ZigbeeHost stack size must stay compact (< 6144 B), got {}",
+            core::mem::size_of::<ZigbeeHost>()
+        );
+
+        let cfg = ZigbeeHostConfig::new(0x1A62, COORD_IEEE, TEST_NWK_KEY, 15);
+        let mut host = ZigbeeHost::new(cfg);
+
+        // S11 #6: push_immediate_tx caps immediate_tx at MAX_IMMEDIATE_TX (64), dropping oldest.
+        for i in 0u8..100 {
+            host.push_immediate_tx(vec![i]);
+        }
+        let drained = host.tick(1_000);
+        assert_eq!(drained.len(), host::MAX_IMMEDIATE_TX);
+        assert_eq!(drained.first().unwrap(), &vec![36u8]);
+        assert_eq!(drained.last().unwrap(), &vec![99u8]);
+
+        // S12 #6: bump_nwk_update_id increments and wraps cleanly.
+        assert_eq!(host.config().nwk_update_id, 0);
+        assert_eq!(host.bump_nwk_update_id(), 1);
+        assert_eq!(host.bump_nwk_update_id(), 2);
+        assert_eq!(host.config().nwk_update_id, 2);
+
+        // S12 #9: export_device_entries yields deterministic ascending IEEE order.
+        host.import_backup_device(0x2003, 0x0015_8D00_0000_0003, None);
+        host.import_backup_device(0x2001, 0x0015_8D00_0000_0001, None);
+        host.import_backup_device(0x2002, 0x0015_8D00_0000_0002, None);
+        let ieees: Vec<u64> = host
+            .export_device_entries()
+            .map(|(_, ieee, _)| ieee)
+            .collect();
+        assert_eq!(
+            ieees,
+            vec![
+                0x0015_8D00_0000_0001,
+                0x0015_8D00_0000_0002,
+                0x0015_8D00_0000_0003
+            ]
+        );
+    }
 }

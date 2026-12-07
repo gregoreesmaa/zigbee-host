@@ -570,7 +570,7 @@ impl ZigbeeHost {
             .ok_or(HostError::ApsZcl(ApsZclError::TooShort))?;
 
         // Expire stale reassembly slots.
-        for slot in &mut self.aps_frag_slots {
+        for slot in self.aps_frag_slots.iter_mut() {
             if slot.in_use && now_us.saturating_sub(slot.last_rx_us) >= APS_FRAG_TTL_US {
                 slot.in_use = false;
             }

@@ -597,7 +597,7 @@ impl ZigbeeHost {
                             now_us,
                         );
                     } else {
-                        self.immediate_tx.push_back(frame);
+                        self.push_immediate_tx(frame);
                     }
                 }
                 Ok(HostEvent::UpdateDevice {
@@ -708,7 +708,7 @@ impl ZigbeeHost {
                             now_us,
                         );
                     } else {
-                        self.immediate_tx.push_back(frame);
+                        self.push_immediate_tx(frame);
                     }
                 }
                 Ok(HostEvent::UpdateDevice {

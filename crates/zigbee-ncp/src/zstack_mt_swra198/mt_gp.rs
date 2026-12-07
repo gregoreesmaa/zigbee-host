@@ -77,7 +77,11 @@ impl<N: NvStore> ZigbeeNcp<N> {
                         *existing = key;
                         if let Some(replay) = self.gp_replay.as_deref_mut() {
                             let (app_id, dev_id, ep) = key_id.to_app_device_and_ep();
-                            replay.remove_ep(app_id, dev_id, ep);
+                            if app_id == GpAppId::Ieee && matches!(ep, 0x00 | 0xFF) {
+                                replay.remove_all_ep(app_id, dev_id);
+                            } else {
+                                replay.remove_ep(app_id, dev_id, ep);
+                            }
                         }
                         mutated = true;
                     }
@@ -124,7 +128,15 @@ impl<N: NvStore> ZigbeeNcp<N> {
             return;
         }
 
+        let commissioning_active = self
+            .gp_commissioning_until_us
+            .is_some_and(|until| now_us < until);
+        if !commissioning_active {
+            self.gp_commissioning_until_us = None;
+        }
+
         let mut plain_buf = Zeroizing::new([0u8; 128]);
+        let mut verified_for_replay: Option<bool> = None;
         let (effective_cmd_id, effective_payload, sec_processing_failed, append_mic): (
             u8,
             &[u8],
@@ -181,26 +193,14 @@ impl<N: NvStore> ZigbeeNcp<N> {
                     if plain_len == 0 {
                         return;
                     }
-                    let gp_replay = self
-                        .gp_replay
-                        .get_or_insert_with(|| Box::new(GpReplayTable::new()));
-                    if gp_replay.check_frame(&gp).is_err() {
-                        return;
-                    }
-                    self.rx_fc_snapshot_dirty = true;
+                    verified_for_replay = Some(true);
                     (plain_buf[0], &plain_buf[1..plain_len], false, None)
                 } else if let Some(plain_len) = fallback_nwk_key.and_then(|key| {
                     decrypt_gp_frame_into(gp_mpdu, &gp, &key, &mut plain_buf[..])
                         .ok()
                         .filter(|&len| len > 0)
                 }) {
-                    let gp_replay = self
-                        .gp_replay
-                        .get_or_insert_with(|| Box::new(GpReplayTable::new()));
-                    if gp_replay.check_frame(&gp).is_err() {
-                        return;
-                    }
-                    self.rx_fc_snapshot_dirty = true;
+                    verified_for_replay = Some(false);
                     (plain_buf[0], &plain_buf[1..plain_len], false, None)
                 } else {
                     // No matching provisioned or shared NWK key: NEVER strip MIC or emit
@@ -217,29 +217,46 @@ impl<N: NvStore> ZigbeeNcp<N> {
             }
         };
 
-        let is_commissioning = sec_processing_failed
-            || gp.auto_commissioning
+        // 14-0563-19 §A.3.8.1 Figures 98–99 (p. 214–215) & §A.3.8.2 (p. 216):
+        // Commissioning-only GPDFs (unverified security, Maintenance, 0xE0/0xE2/0xE3/0xE4)
+        // are forwarded as GP Commissioning Notification (0x04) ONLY while GP Proxy
+        // Commissioning Mode is active and dropped (without advancing replay state) otherwise.
+        // AutoCommissioning = 1 operational Data GPDFs and Decommissioning (0xE1) route to
+        // 0x04 while commissioning_active and to GP Notification (0x00) in operational mode.
+        let commissioning_only = sec_processing_failed
             || gp.frame_type == GpFrameType::Maintenance
             || matches!(effective_cmd_id, 0xE0 | 0xE2 | 0xE3 | 0xE4);
-        // 14-0563-19 §A.3.8.1 Figures 98–99 (p. 214–215) & §A.3.8.2 (p. 216):
-        // Forward GP Commissioning Notification (0x04) ONLY while GP Proxy Commissioning Mode
-        // is active; drop unpaired / commissioning GPDFs in operational mode.
-        let commissioning_active = self
-            .gp_commissioning_until_us
-            .is_some_and(|until| now_us < until);
-        if !commissioning_active {
-            self.gp_commissioning_until_us = None;
-        }
-        if is_commissioning && !commissioning_active {
+        if commissioning_only && !commissioning_active {
             return;
         }
+        if let Some(is_individual) = verified_for_replay {
+            let gp_replay = self
+                .gp_replay
+                .get_or_insert_with(|| Box::new(GpReplayTable::new()));
+            if gp_replay
+                .check_frame_with_key_type(&gp, is_individual)
+                .is_err()
+            {
+                return;
+            }
+            self.rx_fc_snapshot_dirty = true;
+        }
+        let is_commissioning = commissioning_only
+            || (commissioning_active && (gp.auto_commissioning || effective_cmd_id == 0xE1));
         let zcl_cmd = if is_commissioning { 0x04u8 } else { 0x00u8 };
+        let effective_app_id = if gp.frame_type == GpFrameType::Maintenance {
+            GpAppId::SrcId
+        } else {
+            gp.app_id
+        };
         let sec_level = (gp.security_level as u16) & 0x03;
         let sec_key_type: u16 = match gp.security_level {
             GpSecurityLevel::NoSecurity => 0,
             GpSecurityLevel::Full4ByteFc4ByteMic | GpSecurityLevel::Encrypted4ByteFc4ByteMic => {
                 if gp.security_key {
                     4
+                } else if sec_processing_failed {
+                    0
                 } else {
                     1
                 }
@@ -248,23 +265,24 @@ impl<N: NvStore> ZigbeeNcp<N> {
         // ZGP 14-0563 §A.3.3.4.1 (GP Notification 0x00, Table 23) &
         // §A.3.3.4.3 (GP Commissioning Notification 0x04, Table 25).
         let options: u16 = if is_commissioning {
-            ((gp.app_id as u16) & 0x07)
+            ((effective_app_id as u16) & 0x07)
                 | (u16::from(gp.rx_after_tx) << 3)
                 | (sec_level << 4)
                 | (sec_key_type << 6)
                 | (u16::from(sec_processing_failed) << 9) // SecurityProcessingFailed
                 | (1u16 << 11) // ProxyInfoPresent
         } else {
-            ((gp.app_id as u16) & 0x07)
+            ((effective_app_id as u16) & 0x07)
                 | (sec_level << 6)
                 | (sec_key_type << 8)
                 | (u16::from(gp.rx_after_tx) << 11)
+                | (1u16 << 12) // gpTxQueueFull
                 | (1u16 << 14) // ProxyInfoPresent
         };
         let gpp_distance = if rx_rssi == 0 {
             0xFF
         } else {
-            let rssi_6bit = (((i16::from(rx_rssi)).clamp(-110, 16) + 110) / 2) as u8 & 0x3F;
+            let rssi_6bit = (((i16::from(rx_rssi)).clamp(-109, 8) + 110) / 2) as u8 & 0x3F;
             let lqi_2bit = (link_quality >> 6) & 0x03;
             (lqi_2bit << 6) | rssi_6bit
         };
@@ -276,7 +294,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
         zcl_buf[2] = zcl_cmd;
         zcl_buf[3..5].copy_from_slice(&options.to_le_bytes());
         let mut pos = 5;
-        match gp.app_id {
+        match effective_app_id {
             GpAppId::SrcId => {
                 zcl_buf[pos..pos + 4].copy_from_slice(&gp.src_id.unwrap_or(0).to_le_bytes());
                 pos += 4;
@@ -393,11 +411,32 @@ pub(crate) fn sniff_zcl_gp_pairing(
     };
 
     if remove_gpd {
+        let is_wildcard_ieee = matches!(
+            key_id,
+            GpKeyId::Ieee {
+                endpoint: 0x00 | 0xFF,
+                ..
+            }
+        );
         let removed_replay = gp_replay.as_deref_mut().is_some_and(|replay| {
             let (gp_app_id, dev_id, ep) = key_id.to_app_device_and_ep();
-            replay.remove_ep(gp_app_id, dev_id, ep)
+            if is_wildcard_ieee {
+                replay.remove_all_ep(gp_app_id, dev_id)
+            } else {
+                replay.remove_ep(gp_app_id, dev_id, ep)
+            }
         });
-        let removed_key = if let Some(pos) = gp_keys.iter().position(|(id, _)| *id == key_id) {
+        let removed_key = if let GpKeyId::Ieee {
+            ieee,
+            endpoint: 0x00 | 0xFF,
+        } = key_id
+        {
+            let before = gp_keys.len();
+            gp_keys.retain(
+                |(id, _)| !matches!(*id, GpKeyId::Ieee { ieee: k_ieee, .. } if k_ieee == ieee),
+            );
+            gp_keys.len() < before
+        } else if let Some(pos) = gp_keys.iter().position(|(id, _)| *id == key_id) {
             gp_keys.swap_remove(pos);
             true
         } else {
@@ -438,7 +477,11 @@ pub(crate) fn sniff_zcl_gp_pairing(
             *existing = key;
             if let Some(replay) = gp_replay.as_deref_mut() {
                 let (gp_app_id, dev_id, ep) = key_id.to_app_device_and_ep();
-                replay.remove_ep(gp_app_id, dev_id, ep);
+                if gp_app_id == GpAppId::Ieee && matches!(ep, 0x00 | 0xFF) {
+                    replay.remove_all_ep(gp_app_id, dev_id);
+                } else {
+                    replay.remove_ep(gp_app_id, dev_id, ep);
+                }
             }
             return true;
         }

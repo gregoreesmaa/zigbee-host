@@ -242,9 +242,9 @@ fn fc_persist_hard_limit_blocks_with_64_frame_headroom() {
         "delta = FC_PERSIST_HARD_LIMIT (960) must block Spinel TX with 64-frame headroom below 1024"
     );
 
-    // Recovering NV writes unblocks TX immediately on the next frame.
+    // Recovering NV writes unblocks TX once the 5 s NV failure backoff elapses.
     fail_writes.set(false);
-    ncp.feed_spinel_frame(&build_beacon_request_spinel(3), 150_000)
+    ncp.feed_spinel_frame(&build_beacon_request_spinel(3), 5_150_000)
         .unwrap();
     assert!(
         !ncp.drain_spinel_tx().is_empty(),
