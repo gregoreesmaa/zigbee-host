@@ -104,6 +104,7 @@ impl ZigbeeHost {
                     let mut child_state_changed = false;
                     let mut cleared_sleepy = false;
                     let dev_type = if annce.is_ffd() {
+                        self.pending_rejoin_sleepy.remove(&annce.ieee_addr);
                         child_state_changed |= self.remove_end_device_child(annce.ieee_addr);
                         if self.sleepy_neighbors.remove(&annce.nwk_addr) {
                             child_state_changed = true;
@@ -120,6 +121,15 @@ impl ZigbeeHost {
                     let is_direct_hop = mac_src == Addr::Short(annce.nwk_addr)
                         || mac_src == Addr::Extended(annce.ieee_addr);
                     if is_direct_hop {
+                        if dev_type == DeviceType::EndDevice
+                            && !self.end_device_children.contains(&annce.ieee_addr)
+                            && self.restore_pending_rejoin_sleepy_on_device_annce(
+                                annce.ieee_addr,
+                                now_us,
+                            )
+                        {
+                            child_state_changed = true;
+                        }
                         let allow_neighbor = if dev_type == DeviceType::EndDevice {
                             self.end_device_children.contains(&annce.ieee_addr)
                         } else {

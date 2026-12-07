@@ -29,7 +29,9 @@ pub mod mac {
     pub use crate::host::{
         BEACON_COOLDOWN_CLOSED_US, BEACON_COOLDOWN_OPEN_US, MAC_ASSOC_STATUS_PAN_ACCESS_DENIED,
         MAC_ASSOC_STATUS_PAN_AT_CAPACITY, MAC_ASSOC_STATUS_SUCCESS, MAC_CMD_ASSOCIATION_REQUEST,
-        MAC_CMD_ASSOCIATION_RESPONSE, MAC_CMD_DATA_REQUEST, MAC_TRANSACTION_PERSISTENCE_TIME_US,
+        MAC_CMD_ASSOCIATION_RESPONSE, MAC_CMD_COORDINATOR_REALIGNMENT, MAC_CMD_DATA_REQUEST,
+        MAC_CMD_DISASSOCIATION_NOTIFICATION, MAC_CMD_ORPHAN_NOTIFICATION,
+        MAC_TRANSACTION_PERSISTENCE_TIME_US,
     };
 }
 
@@ -51,11 +53,11 @@ pub mod nwk_layer {
         SourceRouteCache, SourceRouteSubframe, ZigbeeBeaconPayload, DEFAULT_MTORR_PERIOD_US,
         ED_TIMEOUT_PARENT_END_DEVICE_TIMEOUT_REQ_KEEPALIVE,
         ED_TIMEOUT_PARENT_MAC_DATA_POLL_KEEPALIVE, ED_TIMEOUT_STATUS_INCORRECT_VALUE,
-        ED_TIMEOUT_STATUS_SUCCESS, LINK_STATUS_MAX_ENTRIES, LINK_STATUS_MAX_MISSED,
-        LINK_STATUS_PERIOD_US, MAX_END_DEVICE_CHILDREN, MAX_NEIGHBORS, MAX_SOURCE_ROUTES_PER_DEST,
-        MAX_SOURCE_ROUTE_DESTS, MAX_SOURCE_ROUTE_HOPS, NWK_BROADCAST_ROUTERS,
-        NWK_CMD_END_DEVICE_TIMEOUT_REQ, NWK_CMD_END_DEVICE_TIMEOUT_RSP, NWK_CMD_LEAVE,
-        NWK_CMD_LINK_STATUS, NWK_CMD_NETWORK_STATUS, NWK_CMD_REJOIN_REQUEST,
+        ED_TIMEOUT_STATUS_SUCCESS, ED_TIMEOUT_STATUS_UNSUPPORTED_FEATURE, LINK_STATUS_MAX_ENTRIES,
+        LINK_STATUS_MAX_MISSED, LINK_STATUS_PERIOD_US, MAX_END_DEVICE_CHILDREN, MAX_NEIGHBORS,
+        MAX_SOURCE_ROUTES_PER_DEST, MAX_SOURCE_ROUTE_DESTS, MAX_SOURCE_ROUTE_HOPS,
+        NWK_BROADCAST_ROUTERS, NWK_CMD_END_DEVICE_TIMEOUT_REQ, NWK_CMD_END_DEVICE_TIMEOUT_RSP,
+        NWK_CMD_LEAVE, NWK_CMD_LINK_STATUS, NWK_CMD_NETWORK_STATUS, NWK_CMD_REJOIN_REQUEST,
         NWK_CMD_REJOIN_RESPONSE, NWK_CMD_ROUTE_RECORD, NWK_CMD_ROUTE_REPLY, NWK_CMD_ROUTE_REQUEST,
         NWK_INTERPAN_FCF, NWK_STATUS_ADDRESS_CONFLICT, NWK_STATUS_LEGACY_LINK_FAILURE,
         NWK_STATUS_LINK_FAILURE, NWK_STATUS_MANY_TO_ONE_ROUTE_FAILURE,
@@ -176,7 +178,8 @@ pub use host::{
     HostError, HostEvent, LocalEndpointDesc, RxApsMeta, ZigbeeHost, ZigbeeHostConfig,
     BEACON_COOLDOWN_CLOSED_US, BEACON_COOLDOWN_OPEN_US, LINK_STATUS_JITTER_US,
     MAC_ASSOC_STATUS_PAN_ACCESS_DENIED, MAC_ASSOC_STATUS_PAN_AT_CAPACITY, MAC_ASSOC_STATUS_SUCCESS,
-    MAC_CMD_ASSOCIATION_REQUEST, MAC_CMD_ASSOCIATION_RESPONSE, MAC_CMD_DATA_REQUEST,
+    MAC_CMD_ASSOCIATION_REQUEST, MAC_CMD_ASSOCIATION_RESPONSE, MAC_CMD_COORDINATOR_REALIGNMENT,
+    MAC_CMD_DATA_REQUEST, MAC_CMD_DISASSOCIATION_NOTIFICATION, MAC_CMD_ORPHAN_NOTIFICATION,
     MAC_TRANSACTION_PERSISTENCE_TIME_US, MAX_DENIED_ASSOC_INDIRECT_DEVICES, MAX_DEVICES,
     MAX_INDIRECT_TX_DEVICES, MAX_INDIRECT_TX_PER_DEVICE, MAX_LOCAL_ENDPOINTS,
     SNAPSHOT_FC_SAFETY_JUMP,
@@ -198,16 +201,17 @@ pub use nwk::{
     SourceRouteCache, SourceRouteSubframe, ZigbeeBeaconPayload, ZigbeeKeyType,
     DEFAULT_MTORR_PERIOD_US, ED_TIMEOUT_PARENT_END_DEVICE_TIMEOUT_REQ_KEEPALIVE,
     ED_TIMEOUT_PARENT_MAC_DATA_POLL_KEEPALIVE, ED_TIMEOUT_STATUS_INCORRECT_VALUE,
-    ED_TIMEOUT_STATUS_SUCCESS, LINK_STATUS_MAX_ENTRIES, LINK_STATUS_MAX_MISSED,
-    LINK_STATUS_PERIOD_US, MAX_END_DEVICE_CHILDREN, MAX_SOURCE_ROUTES_PER_DEST,
-    MAX_SOURCE_ROUTE_DESTS, MAX_SOURCE_ROUTE_HOPS, NWK_BROADCAST_ROUTERS,
-    NWK_CMD_END_DEVICE_TIMEOUT_REQ, NWK_CMD_END_DEVICE_TIMEOUT_RSP, NWK_CMD_LEAVE,
-    NWK_CMD_LINK_STATUS, NWK_CMD_NETWORK_STATUS, NWK_CMD_REJOIN_REQUEST, NWK_CMD_REJOIN_RESPONSE,
-    NWK_CMD_ROUTE_RECORD, NWK_CMD_ROUTE_REPLY, NWK_CMD_ROUTE_REQUEST, NWK_INTERPAN_FCF,
-    NWK_STATUS_ADDRESS_CONFLICT, NWK_STATUS_LEGACY_LINK_FAILURE, NWK_STATUS_LINK_FAILURE,
-    NWK_STATUS_MANY_TO_ONE_ROUTE_FAILURE, NWK_STATUS_NETWORK_ADDRESS_UPDATE,
-    NWK_STATUS_NO_ROUTE_AVAILABLE, NWK_STATUS_PAN_ID_CONFLICT_REPORT, NWK_STATUS_PAN_ID_UPDATE,
-    NWK_STATUS_SOURCE_ROUTE_FAILURE, NWK_STATUS_UNKNOWN_COMMAND,
+    ED_TIMEOUT_STATUS_SUCCESS, ED_TIMEOUT_STATUS_UNSUPPORTED_FEATURE, LINK_STATUS_MAX_ENTRIES,
+    LINK_STATUS_MAX_MISSED, LINK_STATUS_PERIOD_US, MAX_END_DEVICE_CHILDREN,
+    MAX_SOURCE_ROUTES_PER_DEST, MAX_SOURCE_ROUTE_DESTS, MAX_SOURCE_ROUTE_HOPS,
+    NWK_BROADCAST_ROUTERS, NWK_CMD_END_DEVICE_TIMEOUT_REQ, NWK_CMD_END_DEVICE_TIMEOUT_RSP,
+    NWK_CMD_LEAVE, NWK_CMD_LINK_STATUS, NWK_CMD_NETWORK_STATUS, NWK_CMD_REJOIN_REQUEST,
+    NWK_CMD_REJOIN_RESPONSE, NWK_CMD_ROUTE_RECORD, NWK_CMD_ROUTE_REPLY, NWK_CMD_ROUTE_REQUEST,
+    NWK_INTERPAN_FCF, NWK_STATUS_ADDRESS_CONFLICT, NWK_STATUS_LEGACY_LINK_FAILURE,
+    NWK_STATUS_LINK_FAILURE, NWK_STATUS_MANY_TO_ONE_ROUTE_FAILURE,
+    NWK_STATUS_NETWORK_ADDRESS_UPDATE, NWK_STATUS_NO_ROUTE_AVAILABLE,
+    NWK_STATUS_PAN_ID_CONFLICT_REPORT, NWK_STATUS_PAN_ID_UPDATE, NWK_STATUS_SOURCE_ROUTE_FAILURE,
+    NWK_STATUS_UNKNOWN_COMMAND,
 };
 pub use persist::{
     decode_snapshot, encode_snapshot, encode_snapshot_into, snapshot_encoded_len,
@@ -9145,10 +9149,68 @@ mod tests {
                 status: MAC_ASSOC_STATUS_PAN_AT_CAPACITY,
             }
         );
-        let tx_rfd = host.tick(30_000);
-        assert_eq!(tx_rfd.len(), 1);
-        let sp_rfd = decode_spinel_frame(&tx_rfd[0]).unwrap();
-        let mac_rfd = parse_frame(sp_rfd.payload).unwrap();
+        // 05-3474-23 R23.1 §3.6.1.6.1.2 (p. 347): denied Rejoin Response to a sleepy RFD
+        // MUST be queued in indirect_tx_queue (not pushed to immediate_tx).
+        assert_eq!(host.indirect_tx_len(rfd_ieee), 1);
+        let tx_rfd_setup = host.tick(30_000);
+        assert!(tx_rfd_setup
+            .iter()
+            .all(|f| decode_spinel_frame(f).unwrap().cmd == SpinelCmd::PropValueInsert));
+        let mut poll_psdu = [0u8; MAX_PSDU_LEN];
+        let poll_len = build_frame(
+            &FrameBuilder {
+                fcf: FrameControl {
+                    frame_type: FrameType::MacCommand,
+                    security_enabled: false,
+                    frame_pending: false,
+                    ack_request: true,
+                    pan_id_compression: true,
+                    seq_num_suppression: false,
+                    ie_present: false,
+                    dst_addr_mode: AddrMode::Short,
+                    frame_version: FrameVersion::Ieee2003,
+                    src_addr_mode: AddrMode::Short,
+                },
+                seq_num: Some(9),
+                dst_pan_id: Some(0x1A62),
+                dst_addr: Addr::Short(COORDINATOR_SHORT_ADDR),
+                src_pan_id: None,
+                src_addr: Addr::Short(0x3333),
+                aux_security: None,
+                header_ies: &[],
+                payload: &[MAC_CMD_DATA_REQUEST],
+            },
+            &mut poll_psdu,
+        )
+        .unwrap();
+        let mut poll_sp = [0u8; MAX_PSDU_LEN + 32];
+        let poll_sp_len = encode_spinel_frame(
+            &SpinelFrame {
+                header: SpinelHeader::new(Iid::Zigbee, 0),
+                cmd: SpinelCmd::PropValueIs,
+                prop: Some(SpinelProp::StreamRaw),
+                payload: &poll_psdu[..poll_len],
+            },
+            &mut poll_sp,
+        )
+        .unwrap();
+        assert_eq!(
+            host.handle_spinel_rx(&poll_sp[..poll_sp_len], 31_000)
+                .unwrap(),
+            HostEvent::IndirectPoll {
+                device_ieee: rfd_ieee,
+                frame_sent: true,
+            }
+        );
+        let tx_rfd = host.tick(31_000);
+        let rfd_raw = tx_rfd
+            .iter()
+            .find_map(|f| {
+                let d = decode_spinel_frame(f).unwrap();
+                (d.prop == Some(SpinelProp::StreamRaw)).then_some(d.payload)
+            })
+            .expect("denied RejoinResponse delivered on Data Request");
+        let mac_rfd = parse_frame(rfd_raw).unwrap();
         let dec_rfd = decrypt_nwk_frame(mac_rfd.payload, &TEST_NWK_KEY, Some(COORD_IEEE)).unwrap();
         let rsp_rfd = parse_rejoin_response_cmd(&dec_rfd.payload).unwrap();
         assert_eq!(rsp_rfd.status, MAC_ASSOC_STATUS_PAN_AT_CAPACITY);
@@ -9733,8 +9795,11 @@ mod tests {
             );
         }
 
-        // Before 15s -> no second Link Status
-        assert!(host.tick(1_000 + LINK_STATUS_PERIOD_US - 1).is_empty());
+        // Before 15s -> no second Link Status (only expired indirect src-match removals if any)
+        assert!(host
+            .tick(1_000 + LINK_STATUS_PERIOD_US - 1)
+            .iter()
+            .all(|f| decode_spinel_frame(f).unwrap().prop != Some(SpinelProp::StreamRaw)));
 
         // Refresh router 0x2000 via incoming Link Status at t = 20s; leave all others silent
         let ls_in = build_link_status_cmd(&[], true, true);
@@ -15194,6 +15259,21 @@ mod tests {
         let child_short = 0x3201u16;
         let child_ieee = 0x0015_8D00_6200_0010u64;
         host2.import_backup_device(child_short, child_ieee, None);
+        // Register child_short as a tracked non-sleepy EndDevice (rx_on_when_idle = true).
+        let rejoin_awake = build_rejoin_request_cmd(&RejoinRequestCmd {
+            capability: 0b1000_1000, // RFD, rx_on_when_idle = true
+        });
+        let rejoin_rx = wrap_device_spinel_data(
+            0x1A62,
+            child_short,
+            child_ieee,
+            &TEST_NWK_KEY,
+            1,
+            NwkFrameType::Command,
+            &rejoin_awake,
+        );
+        host2.handle_spinel_rx(&rejoin_rx, 500).unwrap();
+        let _ = host2.tick(500);
         host2.enqueue_indirect_tx_at(child_ieee, vec![0x01, 0x02, 0x03], 1_000);
 
         let ed_req = build_end_device_timeout_req_cmd(&EndDeviceTimeoutReqCmd {
@@ -15205,7 +15285,7 @@ mod tests {
             child_short,
             child_ieee,
             &TEST_NWK_KEY,
-            1,
+            2,
             NwkFrameType::Command,
             &ed_req,
         );
@@ -17408,7 +17488,7 @@ mod tests {
         );
         assert!(host.tick(2_000).is_empty());
 
-        // 3. Non-zero end_device_config -> replies INCORRECT_VALUE (parent_info = 0), not admitted.
+        // 3. Non-zero end_device_config -> replies UNSUPPORTED_FEATURE (0x02, parent_info = 0), not admitted.
         let rx_bad_cfg =
             build_ed_timeout_rx(0x3001, 0x3001, Some(child1_ieee), child1_ieee, 3, 8, 1);
         host.handle_spinel_rx(&rx_bad_cfg, 3_000).unwrap();
@@ -17418,21 +17498,65 @@ mod tests {
         let mac_bad = parse_frame(sp_bad.payload).unwrap();
         let dec_bad = decrypt_nwk_frame(mac_bad.payload, &TEST_NWK_KEY, None).unwrap();
         let rsp_bad = parse_end_device_timeout_rsp_cmd(&dec_bad.payload).unwrap();
-        assert_eq!(rsp_bad.status, ED_TIMEOUT_STATUS_INCORRECT_VALUE);
+        assert_eq!(rsp_bad.status, ED_TIMEOUT_STATUS_UNSUPPORTED_FEATURE);
         assert_eq!(rsp_bad.parent_info, 0);
         assert!(host.neighbors().get(0x3001).is_none());
 
-        // 4. Valid direct-hop request from non-sleepy EndDevice -> admits child1 preserving
-        //    rx_on_when_idle == true and emits SUCCESS rsp immediately.
+        // 4. Valid direct-hop request from untracked EndDevice -> admits child1 as sleepy SED
+        //    and queues SUCCESS rsp in indirect_tx_queue.
         let rx_ok = build_ed_timeout_rx(0x3001, 0x3001, Some(child1_ieee), child1_ieee, 4, 8, 0);
         host.handle_spinel_rx(&rx_ok, 4_000).unwrap();
-        assert!(!host.is_sleepy_direct_neighbor(0x3001));
-        assert_eq!(host.indirect_tx_len(child1_ieee), 0);
-        let tx_ok = host.tick(4_000);
+        assert!(host.is_sleepy_direct_neighbor(0x3001));
+        assert_eq!(host.indirect_tx_len(child1_ieee), 1);
+        let tx_setup = host.tick(4_000);
+        assert!(tx_setup
+            .iter()
+            .all(|f| decode_spinel_frame(f).unwrap().prop != Some(SpinelProp::StreamRaw)));
+        let mut poll_psdu = [0u8; MAX_PSDU_LEN];
+        let poll_len = build_frame(
+            &FrameBuilder {
+                fcf: FrameControl {
+                    frame_type: FrameType::MacCommand,
+                    security_enabled: false,
+                    frame_pending: false,
+                    ack_request: true,
+                    pan_id_compression: true,
+                    seq_num_suppression: false,
+                    ie_present: false,
+                    dst_addr_mode: AddrMode::Short,
+                    frame_version: FrameVersion::Ieee2003,
+                    src_addr_mode: AddrMode::Short,
+                },
+                seq_num: Some(1),
+                dst_pan_id: Some(0x1A62),
+                dst_addr: Addr::Short(COORDINATOR_SHORT_ADDR),
+                src_pan_id: None,
+                src_addr: Addr::Short(0x3001),
+                aux_security: None,
+                header_ies: &[],
+                payload: &[MAC_CMD_DATA_REQUEST],
+            },
+            &mut poll_psdu,
+        )
+        .unwrap();
+        let mut poll_sp = [0u8; MAX_PSDU_LEN + 32];
+        let poll_sp_len = encode_spinel_frame(
+            &SpinelFrame {
+                header: SpinelHeader::new(Iid::Zigbee, 0),
+                cmd: SpinelCmd::PropValueIs,
+                prop: Some(SpinelProp::StreamRaw),
+                payload: &poll_psdu[..poll_len],
+            },
+            &mut poll_sp,
+        )
+        .unwrap();
+        host.handle_spinel_rx(&poll_sp[..poll_sp_len], 4_500)
+            .unwrap();
+        let tx_ok = host.tick(4_500);
         let ok_frame = tx_ok
             .iter()
             .find(|f| decode_spinel_frame(f).unwrap().prop == Some(SpinelProp::StreamRaw))
-            .expect("EndDeviceTimeoutRsp emitted immediately for non-sleepy EndDevice");
+            .expect("EndDeviceTimeoutRsp delivered on Data Request for re-admitted SED");
         let sp_ok = decode_spinel_frame(ok_frame).unwrap();
         let mac_ok = parse_frame(sp_ok.payload).unwrap();
         let dec_ok = decrypt_nwk_frame(mac_ok.payload, &TEST_NWK_KEY, None).unwrap();
@@ -17441,7 +17565,7 @@ mod tests {
         assert_ne!(rsp_ok.parent_info, 0);
         assert!(host.neighbors().get(0x3001).is_some());
 
-        // 5. Second child when max_end_device_children == 1 is full -> replies INCORRECT_VALUE.
+        // 5. Second child when max_end_device_children == 1 is full -> replies UNSUPPORTED_FEATURE (0x02).
         let rx_full = build_ed_timeout_rx(0x3002, 0x3002, Some(child2_ieee), child2_ieee, 1, 8, 0);
         host.handle_spinel_rx(&rx_full, 5_000).unwrap();
         let tx_full = host.tick(5_000);
@@ -17450,7 +17574,7 @@ mod tests {
         let mac_full = parse_frame(sp_full.payload).unwrap();
         let dec_full = decrypt_nwk_frame(mac_full.payload, &TEST_NWK_KEY, None).unwrap();
         let rsp_full = parse_end_device_timeout_rsp_cmd(&dec_full.payload).unwrap();
-        assert_eq!(rsp_full.status, ED_TIMEOUT_STATUS_INCORRECT_VALUE);
+        assert_eq!(rsp_full.status, ED_TIMEOUT_STATUS_UNSUPPORTED_FEATURE);
         assert_eq!(rsp_full.parent_info, 0);
     }
 
@@ -18353,6 +18477,22 @@ mod tests {
         let ed_short = 0x4101u16;
         let ed_ieee = 0x0015_8D00_7700_0001u64;
         host.import_backup_device(ed_short, ed_ieee, None);
+        // Establish ed_short as a tracked non-sleepy EndDevice child (rx_on_when_idle = true).
+        let rejoin_awake = build_rejoin_request_cmd(&RejoinRequestCmd {
+            capability: 0b1000_1000,
+        });
+        let rejoin_rx = wrap_device_spinel_data(
+            0x1A62,
+            ed_short,
+            ed_ieee,
+            &TEST_NWK_KEY,
+            1,
+            NwkFrameType::Command,
+            &rejoin_awake,
+        );
+        host.handle_spinel_rx(&rejoin_rx, 1_000).unwrap();
+        let _ = host.tick(1_000);
+        let _ = host.take_addr_table_dirty();
         assert!(!host.is_sleepy_direct_neighbor(ed_short));
 
         let req = build_end_device_timeout_req_cmd(&EndDeviceTimeoutReqCmd {
@@ -18364,7 +18504,7 @@ mod tests {
             ed_short,
             ed_ieee,
             &TEST_NWK_KEY,
-            1,
+            2,
             NwkFrameType::Command,
             &req,
         );
@@ -18398,7 +18538,7 @@ mod tests {
             ed_short,
             ed_ieee,
             &TEST_NWK_KEY,
-            2,
+            3,
             NwkFrameType::Command,
             &req,
         );
@@ -18418,7 +18558,7 @@ mod tests {
             ed_short,
             ed_ieee,
             &TEST_NWK_KEY,
-            3,
+            4,
             NwkFrameType::Command,
             &req_new,
         );
@@ -18493,11 +18633,11 @@ mod tests {
         let rsp_frame = tx
             .iter()
             .find(|f| decode_spinel_frame(f).unwrap().prop == Some(SpinelProp::StreamRaw))
-            .expect("router receives EndDeviceTimeoutRsp(INCORRECT_VALUE)");
+            .expect("router receives EndDeviceTimeoutRsp(UNSUPPORTED_FEATURE)");
         let mac = parse_frame(decode_spinel_frame(rsp_frame).unwrap().payload).unwrap();
         let dec = decrypt_nwk_frame(mac.payload, &TEST_NWK_KEY, None).unwrap();
         let rsp = parse_end_device_timeout_rsp_cmd(&dec.payload).unwrap();
-        assert_eq!(rsp.status, ED_TIMEOUT_STATUS_INCORRECT_VALUE);
+        assert_eq!(rsp.status, ED_TIMEOUT_STATUS_UNSUPPORTED_FEATURE);
         assert_eq!(rsp.parent_info, 0);
     }
 
@@ -19646,6 +19786,21 @@ mod tests {
         let ed_short = 0x4650u16;
         let ed_ieee = 0x0015_8D00_8C00_0050u64;
         host.import_backup_device(ed_short, ed_ieee, Some([0x77; 16]));
+        // Join as a tracked non-sleepy EndDevice child (rx_on_when_idle = true).
+        let rejoin_awake = build_rejoin_request_cmd(&RejoinRequestCmd {
+            capability: 0b1000_1000,
+        });
+        let rejoin_rx = wrap_device_spinel_data(
+            0x1A62,
+            ed_short,
+            ed_ieee,
+            &TEST_NWK_KEY,
+            1,
+            NwkFrameType::Command,
+            &rejoin_awake,
+        );
+        host.handle_spinel_rx(&rejoin_rx, 500).unwrap();
+        let _ = host.tick(500);
         let ed_req = build_end_device_timeout_req_cmd(&EndDeviceTimeoutReqCmd {
             requested_timeout: 4,
             end_device_config: 0,
@@ -19655,7 +19810,7 @@ mod tests {
             ed_short,
             ed_ieee,
             &TEST_NWK_KEY,
-            1,
+            2,
             NwkFrameType::Command,
             &ed_req,
         );
@@ -19709,7 +19864,7 @@ mod tests {
             ed_short,
             ed_ieee,
             &TEST_NWK_KEY,
-            2,
+            3,
             NwkFrameType::Command,
             &ed_req,
         );

@@ -72,10 +72,12 @@ pub const NWK_CMD_END_DEVICE_TIMEOUT_REQ: u8 = 0x0B;
 /// NWK Command ID: End Device Timeout Response (Zigbee PRO r22 §3.4.12).
 pub const NWK_CMD_END_DEVICE_TIMEOUT_RSP: u8 = 0x0C;
 
-/// End Device Timeout Response Status: Success (`0x00`).
+/// End Device Timeout Response Status: Success (`0x00`, `05-3474-23` Table 3-61).
 pub const ED_TIMEOUT_STATUS_SUCCESS: u8 = 0x00;
-/// End Device Timeout Response Status: Incorrect Value (`0x01`).
+/// End Device Timeout Response Status: Incorrect Value (`0x01`, `05-3474-23` Table 3-61).
 pub const ED_TIMEOUT_STATUS_INCORRECT_VALUE: u8 = 0x01;
+/// End Device Timeout Response Status: Unsupported Feature (`0x02`, `05-3474-23` Table 3-61).
+pub const ED_TIMEOUT_STATUS_UNSUPPORTED_FEATURE: u8 = 0x02;
 
 /// End Device Timeout Response Parent Information bit 0: MAC Data Poll Keepalive supported.
 pub const ED_TIMEOUT_PARENT_MAC_DATA_POLL_KEEPALIVE: u8 = 0x01;

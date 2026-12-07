@@ -20,10 +20,10 @@ use crate::host::bdb_13_0402::sec10_tclk::DIAG_DEV_LEAVE;
 use crate::host::{
     HostError, HostEvent, RxApsMeta, ZigbeeHost, COORDINATOR_SHORT_ADDR, DEV_FLAG_HAS_NWK_FC,
     DEV_FLAG_SENT_EXT_NONCE, MAC_ASSOC_STATUS_PAN_ACCESS_DENIED, MAC_ASSOC_STATUS_PAN_AT_CAPACITY,
-    MAC_ASSOC_STATUS_SUCCESS, MAC_BROADCAST_ADDR, MAX_PENDING_REJOIN_SLEEPY,
-    PENDING_REJOIN_SLEEPY_TTL_US, UNSECURED_REJOIN_COOLDOWN_CAP,
-    UNSECURED_REJOIN_GLOBAL_MAX_PER_SEC, UNSECURED_REJOIN_GLOBAL_WINDOW_US,
-    UNSECURED_REJOIN_PER_IEEE_COOLDOWN_US,
+    MAC_ASSOC_STATUS_SUCCESS, MAC_BROADCAST_ADDR, MAX_DENIED_ASSOC_INDIRECT_DEVICES,
+    MAX_INDIRECT_TX_DEVICES, MAX_PENDING_REJOIN_SLEEPY, PENDING_REJOIN_SLEEPY_TTL_US,
+    UNSECURED_REJOIN_COOLDOWN_CAP, UNSECURED_REJOIN_GLOBAL_MAX_PER_SEC,
+    UNSECURED_REJOIN_GLOBAL_WINDOW_US, UNSECURED_REJOIN_PER_IEEE_COOLDOWN_US,
 };
 use crate::nwk::{
     build_leave_cmd, build_network_status_cmd, build_rejoin_response_cmd, decrypt_nwk_frame_into,
@@ -578,7 +578,8 @@ impl ZigbeeHost {
             Addr::Short(s) => s,
             _ => nwk_dst,
         };
-        let sleepy_rejoin = status == MAC_ASSOC_STATUS_SUCCESS && (req.capability & (1 << 3)) == 0;
+        let is_sleepy_req = (req.capability & (1 << 3)) == 0;
+        let sleepy_rejoin = status == MAC_ASSOC_STATUS_SUCCESS && is_sleepy_req;
         if sleepy_rejoin {
             if !self.end_device_children.contains(&device_ieee)
                 && !self
@@ -616,10 +617,29 @@ impl ZigbeeHost {
                         self.immediate_tx.push_back(frame);
                     }
                 }
-                if sleepy_rejoin {
-                    self.enqueue_indirect_spinel_for_ieee(device_ieee, frame, now_us);
-                    if mac_dst != assigned_short && self.indirect_tx_len(device_ieee) > 0 {
-                        self.register_rejoin_poll_alias(mac_dst, device_ieee);
+                if is_sleepy_req {
+                    // 05-3474-23 R23.1 §3.6.1.6.1.2 (p. 347; R21/R22 §3.6.1.4.2):
+                    // Both accepted and denied Rejoin Responses for SEDs MUST be queued in
+                    // indirect_tx_queue so the polling SED receives them on Data Request.
+                    let should_enqueue = if status == MAC_ASSOC_STATUS_SUCCESS {
+                        true
+                    } else {
+                        self.indirect_tx_queue.contains_key(&device_ieee)
+                            || (self.indirect_tx_queue.len() < MAX_INDIRECT_TX_DEVICES
+                                && self
+                                    .indirect_tx_queue
+                                    .keys()
+                                    .filter(|&&ieee| self.ieee_to_short(ieee).is_none())
+                                    .count()
+                                    < MAX_DENIED_ASSOC_INDIRECT_DEVICES)
+                    };
+                    if should_enqueue {
+                        self.enqueue_indirect_spinel_for_ieee(device_ieee, frame, now_us);
+                        if self.indirect_tx_len(device_ieee) > 0
+                            && (status != MAC_ASSOC_STATUS_SUCCESS || mac_dst != assigned_short)
+                        {
+                            self.register_rejoin_poll_alias(mac_dst, device_ieee);
+                        }
                     }
                 } else {
                     let reply_dst = if status == MAC_ASSOC_STATUS_SUCCESS {
@@ -804,17 +824,30 @@ impl ZigbeeHost {
                         self.immediate_tx.push_back(frame);
                     }
                 }
-                let reply_dst = if status == MAC_ASSOC_STATUS_SUCCESS {
-                    assigned_short
+                let is_sleepy_req = (req.capability & (1 << 3)) == 0;
+                if is_sleepy_req {
+                    // 05-3474-23 R23.1 §3.6.1.6.1.2 (p. 347; R21/R22 §3.6.1.4.2):
+                    // Both accepted and denied secured Rejoin Responses for SEDs MUST be queued
+                    // in indirect_tx_queue (not pushed to immediate_tx).
+                    self.enqueue_indirect_spinel_for_ieee(device_ieee, frame, now_us);
+                    if self.indirect_tx_len(device_ieee) > 0
+                        && (status != MAC_ASSOC_STATUS_SUCCESS || mac_dst != assigned_short)
+                    {
+                        self.register_rejoin_poll_alias(mac_dst, device_ieee);
+                    }
                 } else {
-                    mac_dst
-                };
-                self.enqueue_reply_spinel(reply_dst, frame, now_us);
-                if status == MAC_ASSOC_STATUS_SUCCESS
-                    && mac_dst != assigned_short
-                    && self.indirect_tx_len(device_ieee) > 0
-                {
-                    self.register_rejoin_poll_alias(mac_dst, device_ieee);
+                    let reply_dst = if status == MAC_ASSOC_STATUS_SUCCESS {
+                        assigned_short
+                    } else {
+                        mac_dst
+                    };
+                    self.enqueue_reply_spinel(reply_dst, frame, now_us);
+                    if status == MAC_ASSOC_STATUS_SUCCESS
+                        && mac_dst != assigned_short
+                        && self.indirect_tx_len(device_ieee) > 0
+                    {
+                        self.register_rejoin_poll_alias(mac_dst, device_ieee);
+                    }
                 }
             }
         }
