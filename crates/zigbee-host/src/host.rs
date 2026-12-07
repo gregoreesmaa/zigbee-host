@@ -24,8 +24,8 @@ use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::aps_zcl::{
-    aes_mmo_hash, build_aps_ack_into, build_aps_tunnel_data, build_transport_key_aps,
-    build_transport_key_aps_with_cipher, build_transport_link_key_aps,
+    aes_mmo_hash, build_aps_ack_into, build_aps_tunnel_data, build_confirm_key_aps,
+    build_transport_key_aps, build_transport_key_aps_with_cipher, build_transport_link_key_aps,
     build_transport_link_key_aps_with_cipher, build_zdo_mgmt_permit_joining_req,
     decrypt_aps_command_payload_into, decrypt_aps_command_payload_with_cipher_into,
     derive_install_code_link_key, derive_key_verify_hash, parse_active_ep_req,
@@ -2004,17 +2004,46 @@ impl ZigbeeHost {
             dst_ieee: cmd.src_ieee,
         };
         let aps_cnt = self.shaper.alloc_aps_counter();
-        let mut aps_buf = [0u8; 16];
-        let hdr_len = ApsHeader::command(aps_cnt, false, true).try_encode_into(&mut aps_buf)?;
-        let confirm_bytes = confirm.encode();
-        aps_buf[hdr_len..hdr_len + confirm_bytes.len()].copy_from_slice(&confirm_bytes);
-        let frame = self.build_encrypted_nwk_data_spinel_with_ieee(
-            src_short,
-            Some(cmd.src_ieee),
-            Some(self.config.ext_addr),
-            true,
-            &aps_buf[..hdr_len + confirm_bytes.len()],
-        )?;
+        let frame = if verified {
+            if let Some(&tclk) = self.device_custom_link_key_ref(cmd.src_ieee) {
+                let tclk = Zeroizing::new(tclk);
+                let aps_fc = self.alloc_aps_frame_counter()?;
+                let aps_bytes =
+                    build_confirm_key_aps(&confirm, aps_cnt, aps_fc, self.config.ext_addr, &tclk)?;
+                self.build_encrypted_nwk_data_spinel_with_ieee(
+                    src_short,
+                    Some(cmd.src_ieee),
+                    Some(self.config.ext_addr),
+                    true,
+                    &aps_bytes,
+                )?
+            } else {
+                let mut aps_buf = [0u8; 16];
+                let hdr_len =
+                    ApsHeader::command(aps_cnt, false, true).try_encode_into(&mut aps_buf)?;
+                let confirm_bytes = confirm.encode();
+                aps_buf[hdr_len..hdr_len + confirm_bytes.len()].copy_from_slice(&confirm_bytes);
+                self.build_encrypted_nwk_data_spinel_with_ieee(
+                    src_short,
+                    Some(cmd.src_ieee),
+                    Some(self.config.ext_addr),
+                    true,
+                    &aps_buf[..hdr_len + confirm_bytes.len()],
+                )?
+            }
+        } else {
+            let mut aps_buf = [0u8; 16];
+            let hdr_len = ApsHeader::command(aps_cnt, false, true).try_encode_into(&mut aps_buf)?;
+            let confirm_bytes = confirm.encode();
+            aps_buf[hdr_len..hdr_len + confirm_bytes.len()].copy_from_slice(&confirm_bytes);
+            self.build_encrypted_nwk_data_spinel_with_ieee(
+                src_short,
+                Some(cmd.src_ieee),
+                Some(self.config.ext_addr),
+                true,
+                &aps_buf[..hdr_len + confirm_bytes.len()],
+            )?
+        };
         Ok((verified, frame))
     }
 

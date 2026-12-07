@@ -424,8 +424,15 @@ fn bdb_tclk_handshake_auto_derives_unique_per_device_keys_and_confirms_success()
     let (confirm_a_aps, confirm_a_hdr_len) =
         ApsHeader::parse(&confirm_a_payload).expect("Confirm-Key APS header");
     assert_eq!(confirm_a_aps.frame_type, ApsFrameType::Command);
-    let confirm_a = ConfirmKeyCommand::parse(&confirm_a_payload[confirm_a_hdr_len..])
-        .expect("Confirm-Key A payload");
+    assert!(confirm_a_aps.security);
+    let (_, confirm_a_dec) = zigbee_host::decrypt_aps_command_payload(
+        &confirm_a_payload,
+        confirm_a_hdr_len,
+        &tk_a.link_key,
+        Some(COORD_IEEE),
+    )
+    .expect("Confirm-Key A decrypts with newly verified TCLK");
+    let confirm_a = ConfirmKeyCommand::parse(&confirm_a_dec).expect("Confirm-Key A payload");
     assert_eq!(confirm_a.status, APS_STATUS_SUCCESS);
     assert_eq!(confirm_a.key_type, REQUEST_KEY_TYPE_TC_LINK_KEY);
     assert_eq!(confirm_a.dst_ieee, dev_a_ieee);
@@ -459,10 +466,17 @@ fn bdb_tclk_handshake_auto_derives_unique_per_device_keys_and_confirms_success()
     let confirm_b_tx = host.tick(4_000);
     assert_eq!(confirm_b_tx.len(), 1);
     let (_, confirm_b_payload) = decode_outgoing_nwk(&confirm_b_tx[0]);
-    let (_, confirm_b_hdr_len) =
+    let (confirm_b_aps, confirm_b_hdr_len) =
         ApsHeader::parse(&confirm_b_payload).expect("Confirm-Key B APS header");
-    let confirm_b = ConfirmKeyCommand::parse(&confirm_b_payload[confirm_b_hdr_len..])
-        .expect("Confirm-Key B payload");
+    assert!(confirm_b_aps.security);
+    let (_, confirm_b_dec) = zigbee_host::decrypt_aps_command_payload(
+        &confirm_b_payload,
+        confirm_b_hdr_len,
+        &tk_b.link_key,
+        Some(COORD_IEEE),
+    )
+    .expect("Confirm-Key B decrypts with newly verified TCLK");
+    let confirm_b = ConfirmKeyCommand::parse(&confirm_b_dec).expect("Confirm-Key B payload");
     assert_eq!(confirm_b.status, APS_STATUS_SUCCESS);
     assert_eq!(confirm_b.dst_ieee, dev_b_ieee);
     assert_eq!(host.device_link_key(dev_b_ieee), tk_b.link_key);
@@ -590,9 +604,17 @@ fn bdb_tclk_nwk_only_request_key_allowed_on_initial_join_and_rejected_after_tclk
     let confirm_tx = host.tick(2_000);
     assert_eq!(confirm_tx.len(), 1);
     let (_, confirm_payload) = decode_outgoing_nwk(&confirm_tx[0]);
-    let (_, confirm_hdr_len) = ApsHeader::parse(&confirm_payload).expect("Confirm-Key APS header");
-    let confirm =
-        ConfirmKeyCommand::parse(&confirm_payload[confirm_hdr_len..]).expect("Confirm-Key payload");
+    let (confirm_aps, confirm_hdr_len) =
+        ApsHeader::parse(&confirm_payload).expect("Confirm-Key APS header");
+    assert!(confirm_aps.security);
+    let (_, confirm_dec) = zigbee_host::decrypt_aps_command_payload(
+        &confirm_payload,
+        confirm_hdr_len,
+        &tk.link_key,
+        Some(COORD_IEEE),
+    )
+    .expect("Confirm-Key decrypts with newly verified TCLK");
+    let confirm = ConfirmKeyCommand::parse(&confirm_dec).expect("Confirm-Key payload");
     assert_eq!(confirm.status, APS_STATUS_SUCCESS);
     assert_eq!(confirm.key_type, REQUEST_KEY_TYPE_TC_LINK_KEY);
     assert_eq!(confirm.dst_ieee, dev_ieee);
@@ -1374,8 +1396,21 @@ fn bdb_tclk_retries_not_suppressed_by_aps_dup_table_and_recorded_in_diag() {
         Some(dev_ieee),
         "Confirm-Key must include NWK dst_ieee"
     );
-    let (_, confirm_hdr_len) = ApsHeader::parse(&confirm_payload).expect("confirm hdr");
-    let confirm = ConfirmKeyCommand::parse(&confirm_payload[confirm_hdr_len..]).expect("confirm");
+    let (confirm_aps, confirm_hdr_len) = ApsHeader::parse(&confirm_payload).expect("confirm hdr");
+    assert!(confirm_aps.security);
+    let (confirm_aux, _) =
+        NwkAuxSecHeader::parse(&confirm_payload[confirm_hdr_len..]).expect("confirm aux");
+    assert_eq!(confirm_aux.key_type, ZigbeeKeyType::DataKey);
+    assert!(confirm_aux.extended_nonce);
+    assert_eq!(confirm_aux.source_ieee, Some(COORD_IEEE));
+    let (_, confirm_dec) = zigbee_host::decrypt_aps_command_payload(
+        &confirm_payload,
+        confirm_hdr_len,
+        &tk1.link_key,
+        Some(COORD_IEEE),
+    )
+    .expect("Confirm-Key retry decrypts with newly verified TCLK");
+    let confirm = ConfirmKeyCommand::parse(&confirm_dec).expect("confirm");
     assert_eq!(confirm.status, APS_STATUS_SUCCESS);
 
     // Case 2: APS-encrypted Request-Key verbatim retry (same aps_fc, aps_counter, ack_request=true).

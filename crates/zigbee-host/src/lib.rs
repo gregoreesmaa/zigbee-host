@@ -122,32 +122,32 @@ pub mod zdo {
 }
 
 pub use aps_zcl::{
-    aes_mmo_hash, build_aps_ack_into, build_aps_tunnel_data, build_mgmt_lqi_req,
-    build_mgmt_rtg_req, build_node_desc_req, build_power_desc_req, build_transport_link_key_aps,
-    build_zcl_read_attributes, build_zcl_read_attributes_response,
-    build_zdo_mgmt_permit_joining_req, decrypt_aps_command_payload_into, derive_domain_key,
-    derive_install_code_link_key, derive_key_load_key, derive_key_verify_hash,
-    parse_aps_tunnel_data, parse_match_desc_req_header, parse_mgmt_lqi_req, parse_mgmt_rtg_req,
-    parse_node_desc_req, parse_power_desc_req, parse_transport_link_key_aps,
-    parse_zcl_read_attributes, parse_zcl_read_attributes_response,
-    parse_zdo_mgmt_permit_joining_req, scan_zcl_read_attr_rsp_on_off, scan_zcl_report_on_off,
-    zigbee_alliance_09_key_load_key, zigbee_alliance_09_key_transport_key,
-    zigbee_install_code_crc16, ActiveEpRsp, AddrRsp, ApsDeliveryMode, ApsDupTable, ApsFrameType,
-    ApsHeader, ApsTunnelData, ApsZclError, AttributeReport, ConfirmKeyCommand, DeviceAnnce,
-    IeeeAddrReq, MatchDescReq, MatchDescRsp, MgmtLqiNeighborEntry, MgmtLqiRsp, MgmtRtgEntry,
-    MgmtRtgRsp, MoveToLevelWithOnOff, NodeDescRsp, NodeDescriptor, NwkAddrReq, OnOffCmd,
-    PowerDescRsp, ReadAttributeStatusRecord, ReportingConfig, RequestKeyCommand, SimpleDescRsp,
-    SimpleDescriptor, TransportKeyCommand, TransportLinkKeyCommand, UpdateDeviceCommand,
-    UpdateDeviceStatus, VerifyKeyCommand, ZclDirection, ZclFrameType, ZclHeader, ZclValue,
-    APS_CMD_CONFIRM_KEY, APS_CMD_REQUEST_KEY, APS_CMD_TUNNEL_DATA, APS_CMD_UPDATE_DEVICE,
-    APS_CMD_VERIFY_KEY, APS_DUP_TTL_US, APS_STATUS_SECURITY_FAIL, APS_STATUS_SUCCESS,
-    CLUSTER_COLOR_CONTROL, CLUSTER_GROUPS, CLUSTER_LEVEL_CONTROL, CLUSTER_ON_OFF,
-    CLUSTER_TOUCHLINK, COORDINATOR_POWER_DESC, MGMT_LQI_MAX_ENTRIES_PER_RSP,
-    MGMT_RTG_MAX_ENTRIES_PER_RSP, PROFILE_HA, PROFILE_ZDO, PROFILE_ZLL,
-    REPORTING_DISABLED_INTERVAL, REQUEST_KEY_TYPE_TC_LINK_KEY, TRANSPORT_KEY_TYPE_TC_LINK_KEY,
-    ZCL_ATTR_ON_OFF, ZCL_CMD_COLOR_MOVE_TO_COLOR, ZCL_CMD_COLOR_MOVE_TO_COLOR_TEMPERATURE,
-    ZCL_CMD_COLOR_MOVE_TO_HUE_AND_SATURATION, ZCL_CMD_LEVEL_MOVE_TO_LEVEL,
-    ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF, ZCL_CMD_READ_ATTRIBUTES,
+    aes_mmo_hash, build_aps_ack_into, build_aps_tunnel_data, build_confirm_key_aps,
+    build_mgmt_lqi_req, build_mgmt_rtg_req, build_node_desc_req, build_power_desc_req,
+    build_transport_link_key_aps, build_zcl_read_attributes, build_zcl_read_attributes_response,
+    build_zdo_mgmt_permit_joining_req, decrypt_aps_command_payload,
+    decrypt_aps_command_payload_into, derive_domain_key, derive_install_code_link_key,
+    derive_key_load_key, derive_key_verify_hash, parse_aps_tunnel_data,
+    parse_match_desc_req_header, parse_mgmt_lqi_req, parse_mgmt_rtg_req, parse_node_desc_req,
+    parse_power_desc_req, parse_transport_link_key_aps, parse_zcl_read_attributes,
+    parse_zcl_read_attributes_response, parse_zdo_mgmt_permit_joining_req,
+    scan_zcl_read_attr_rsp_on_off, scan_zcl_report_on_off, zigbee_alliance_09_key_load_key,
+    zigbee_alliance_09_key_transport_key, zigbee_install_code_crc16, ActiveEpRsp, AddrRsp,
+    ApsDeliveryMode, ApsDupTable, ApsFrameType, ApsHeader, ApsTunnelData, ApsZclError,
+    AttributeReport, ConfirmKeyCommand, DeviceAnnce, IeeeAddrReq, MatchDescReq, MatchDescRsp,
+    MgmtLqiNeighborEntry, MgmtLqiRsp, MgmtRtgEntry, MgmtRtgRsp, MoveToLevelWithOnOff, NodeDescRsp,
+    NodeDescriptor, NwkAddrReq, OnOffCmd, PowerDescRsp, ReadAttributeStatusRecord, ReportingConfig,
+    RequestKeyCommand, SimpleDescRsp, SimpleDescriptor, TransportKeyCommand,
+    TransportLinkKeyCommand, UpdateDeviceCommand, UpdateDeviceStatus, VerifyKeyCommand,
+    ZclDirection, ZclFrameType, ZclHeader, ZclValue, APS_CMD_CONFIRM_KEY, APS_CMD_REQUEST_KEY,
+    APS_CMD_TUNNEL_DATA, APS_CMD_UPDATE_DEVICE, APS_CMD_VERIFY_KEY, APS_DUP_TTL_US,
+    APS_STATUS_SECURITY_FAIL, APS_STATUS_SUCCESS, CLUSTER_COLOR_CONTROL, CLUSTER_GROUPS,
+    CLUSTER_LEVEL_CONTROL, CLUSTER_ON_OFF, CLUSTER_TOUCHLINK, COORDINATOR_POWER_DESC,
+    MGMT_LQI_MAX_ENTRIES_PER_RSP, MGMT_RTG_MAX_ENTRIES_PER_RSP, PROFILE_HA, PROFILE_ZDO,
+    PROFILE_ZLL, REPORTING_DISABLED_INTERVAL, REQUEST_KEY_TYPE_TC_LINK_KEY,
+    TRANSPORT_KEY_TYPE_TC_LINK_KEY, ZCL_ATTR_ON_OFF, ZCL_CMD_COLOR_MOVE_TO_COLOR,
+    ZCL_CMD_COLOR_MOVE_TO_COLOR_TEMPERATURE, ZCL_CMD_COLOR_MOVE_TO_HUE_AND_SATURATION,
+    ZCL_CMD_LEVEL_MOVE_TO_LEVEL, ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF, ZCL_CMD_READ_ATTRIBUTES,
     ZCL_CMD_READ_ATTRIBUTES_RESPONSE, ZCL_STATUS_SUCCESS, ZDO_ACTIVE_EP_REQ, ZDO_ACTIVE_EP_RSP,
     ZDO_CLUSTER_MGMT_PERMIT_JOINING_REQ, ZDO_IEEE_ADDR_REQ, ZDO_IEEE_ADDR_RSP, ZDO_MATCH_DESC_REQ,
     ZDO_MATCH_DESC_RSP, ZDO_MGMT_LQI_REQ, ZDO_MGMT_LQI_RSP, ZDO_MGMT_RTG_REQ, ZDO_MGMT_RTG_RSP,
@@ -2625,8 +2625,16 @@ mod tests {
         let ok_mac =
             parse_frame(decode_spinel_frame(&ok_confirm_frames[0]).unwrap().payload).unwrap();
         let ok_nwk = decrypt_nwk_frame(ok_mac.payload, &TEST_NWK_KEY, None).unwrap();
-        let (_, ok_aps_len) = ApsHeader::parse(&ok_nwk.payload).unwrap();
-        let ok_confirm = ConfirmKeyCommand::parse(&ok_nwk.payload[ok_aps_len..]).unwrap();
+        let (ok_aps, ok_aps_len) = ApsHeader::parse(&ok_nwk.payload).unwrap();
+        assert!(ok_aps.security);
+        let (_, ok_dec) = decrypt_aps_command_payload(
+            &ok_nwk.payload,
+            ok_aps_len,
+            &provisioned_tclk,
+            Some(COORD_IEEE),
+        )
+        .unwrap();
+        let ok_confirm = ConfirmKeyCommand::parse(&ok_dec).unwrap();
         assert_eq!(ok_confirm.status, APS_STATUS_SUCCESS);
         assert_eq!(ok_confirm.key_type, REQUEST_KEY_TYPE_TC_LINK_KEY);
         assert_eq!(ok_confirm.dst_ieee, DEVICE_IEEE);
@@ -3679,8 +3687,12 @@ mod tests {
         assert_eq!(confirm_frames.len(), 1);
         let c_mac = parse_frame(decode_spinel_frame(&confirm_frames[0]).unwrap().payload).unwrap();
         let c_nwk = decrypt_nwk_frame(c_mac.payload, &TEST_NWK_KEY, None).unwrap();
-        let (_, c_aps_len) = ApsHeader::parse(&c_nwk.payload).unwrap();
-        let confirm = ConfirmKeyCommand::parse(&c_nwk.payload[c_aps_len..]).unwrap();
+        let (c_aps, c_aps_len) = ApsHeader::parse(&c_nwk.payload).unwrap();
+        assert!(c_aps.security);
+        let (_, c_dec) =
+            decrypt_aps_command_payload(&c_nwk.payload, c_aps_len, &new_tclk, Some(COORD_IEEE))
+                .unwrap();
+        let confirm = ConfirmKeyCommand::parse(&c_dec).unwrap();
         assert_eq!(confirm.status, APS_STATUS_SUCCESS);
         assert_eq!(confirm.dst_ieee, orig_ieee);
     }
@@ -8070,8 +8082,12 @@ mod tests {
         assert_eq!(good_frames.len(), 1);
         let good_mac = parse_frame(decode_spinel_frame(&good_frames[0]).unwrap().payload).unwrap();
         let good_nwk = decrypt_nwk_frame(good_mac.payload, &TEST_NWK_KEY, None).unwrap();
-        let (_, good_aps_len) = ApsHeader::parse(&good_nwk.payload).unwrap();
-        let good_confirm = ConfirmKeyCommand::parse(&good_nwk.payload[good_aps_len..]).unwrap();
+        let (good_aps, good_aps_len) = ApsHeader::parse(&good_nwk.payload).unwrap();
+        assert!(good_aps.security);
+        let (_, good_dec) =
+            decrypt_aps_command_payload(&good_nwk.payload, good_aps_len, &tclk_a, Some(COORD_IEEE))
+                .unwrap();
+        let good_confirm = ConfirmKeyCommand::parse(&good_dec).unwrap();
         assert_eq!(good_confirm.status, APS_STATUS_SUCCESS);
         assert_eq!(host.device_link_key(dev_a_ieee), tclk_a);
         assert!(host.export_incoming_aps_frame_counters().is_empty());
@@ -8355,8 +8371,19 @@ mod tests {
             let ck_nwk = decrypt_nwk_frame(ck_mac.payload, &TEST_NWK_KEY, None).unwrap();
             let (ck_aps, ck_aps_len) = ApsHeader::parse(&ck_nwk.payload).unwrap();
             assert_eq!(ck_aps.frame_type, ApsFrameType::Command);
-            assert!(!ck_aps.security);
-            let confirm = ConfirmKeyCommand::parse(&ck_nwk.payload[ck_aps_len..]).unwrap();
+            assert!(ck_aps.security);
+            let (ck_aux, _) = NwkAuxSecHeader::parse(&ck_nwk.payload[ck_aps_len..]).unwrap();
+            assert_eq!(ck_aux.key_type, ZigbeeKeyType::DataKey);
+            assert!(ck_aux.extended_nonce);
+            assert_eq!(ck_aux.source_ieee, Some(COORD_IEEE));
+            let (_, ck_dec) = decrypt_aps_command_payload(
+                &ck_nwk.payload,
+                ck_aps_len,
+                &new_tclk,
+                Some(COORD_IEEE),
+            )
+            .unwrap();
+            let confirm = ConfirmKeyCommand::parse(&ck_dec).unwrap();
             assert_eq!(confirm.status, APS_STATUS_SUCCESS);
             assert_eq!(confirm.key_type, REQUEST_KEY_TYPE_TC_LINK_KEY);
             assert_eq!(confirm.dst_ieee, dev_ieee);

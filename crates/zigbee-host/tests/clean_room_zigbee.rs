@@ -533,8 +533,16 @@ fn cr41_tclk_verify_key_bad_hash_rejects_promotion() {
         .expect("valid Verify-Key succeeds");
     assert!(verified_ok);
     let (_nwk_hdr2, _aux2, aps_bytes2) = decode_outgoing_nwk(&confirm_ok_spinel);
-    let (_aps_hdr2, hdr_len2) = ApsHeader::parse(&aps_bytes2).expect("valid APS header");
-    let confirm_ok = ConfirmKeyCommand::parse(&aps_bytes2[hdr_len2..]).expect("valid Confirm-Key");
+    let (aps_hdr2, hdr_len2) = ApsHeader::parse(&aps_bytes2).expect("valid APS header");
+    assert!(aps_hdr2.security);
+    let (_, confirm_dec2) = zigbee_host::decrypt_aps_command_payload(
+        &aps_bytes2,
+        hdr_len2,
+        &new_tclk,
+        Some(COORD_IEEE),
+    )
+    .expect("valid encrypted Confirm-Key");
+    let confirm_ok = ConfirmKeyCommand::parse(&confirm_dec2).expect("valid Confirm-Key");
     assert_eq!(confirm_ok.status, APS_STATUS_SUCCESS);
     assert_eq!(host.device_link_key(DEVICE_IEEE), new_tclk);
 }

@@ -1785,6 +1785,64 @@ impl ConfirmKeyCommand {
     }
 }
 
+/// Build an APS-encrypted `Confirm-Key` (`0x10`) command frame using CCM* with the newly
+/// verified Trust Center Link Key (`ZigbeeKeyType::DataKey = 0x00`, `extended_nonce = true`,
+/// `source_ieee = Some(src_ieee)`, `micLen = 4`) per Zigbee PRO r23 (05-3474-23) §4.4.11.8.
+pub fn build_confirm_key_aps(
+    cmd: &ConfirmKeyCommand,
+    aps_counter: u8,
+    aps_frame_counter: u32,
+    src_ieee: u64,
+    tc_link_key: &[u8; 16],
+) -> Result<Vec<u8>, ApsZclError> {
+    let aps_hdr = ApsHeader::command(aps_counter, true, true);
+    let mut aps_hdr_buf = [0u8; 9];
+    let aps_hdr_len = aps_hdr.try_encode_into(&mut aps_hdr_buf)?;
+
+    let aux = NwkAuxSecHeader {
+        key_type: ZigbeeKeyType::DataKey,
+        extended_nonce: true,
+        sec_ctrl_upper: 0,
+        frame_counter: aps_frame_counter,
+        source_ieee: Some(src_ieee),
+        key_seq_num: None,
+    };
+    let mut aux_crypto_buf = [0u8; 14];
+    let aux_len = aux.try_encode_into(aux.sec_ctrl_crypto(), &mut aux_crypto_buf)?;
+
+    let aad_len = aps_hdr_len + aux_len;
+    let mut aad = [0u8; 23];
+    aad[..aps_hdr_len].copy_from_slice(&aps_hdr_buf[..aps_hdr_len]);
+    aad[aps_hdr_len..aad_len].copy_from_slice(&aux_crypto_buf[..aux_len]);
+
+    let nonce = build_zigbee_nonce(src_ieee, aps_frame_counter, aux.sec_ctrl_crypto());
+
+    let mut payload = cmd.encode();
+    let mut mic = [0u8; 4];
+    let cipher = Aes128::new(tc_link_key);
+    let enc_res = ccm_star_encrypt_with_cipher(
+        &cipher,
+        &nonce,
+        &aad[..aad_len],
+        &mut payload,
+        SecurityLevel::EncMic32,
+        &mut mic,
+    );
+    if let Err(err) = enc_res {
+        payload.zeroize();
+        return Err(err.into());
+    }
+
+    let mut out = Vec::with_capacity(aad_len + payload.len() + 4);
+    out.extend_from_slice(&aps_hdr_buf[..aps_hdr_len]);
+    out.push(aux.sec_ctrl_wire());
+    out.extend_from_slice(&aux_crypto_buf[1..aux_len]);
+    out.extend_from_slice(&payload);
+    out.extend_from_slice(&mic);
+    payload.zeroize();
+    Ok(out)
+}
+
 /// Payload of a Zigbee APS `Tunnel-Data` (`0x0E`) command (Zigbee PRO r22 §4.4.9.6),
 /// used by the Trust Center to tunnel APS-encrypted `Transport-Key` frames through a
 /// parent router to a joining/rejoining device.
