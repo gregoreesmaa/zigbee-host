@@ -701,6 +701,9 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<CoordinatorSnapshot, NvError> {
                     }
                     _ => return Err(NvError::BackendError),
                 };
+                if len == base_len + 1 {
+                    return Err(NvError::BackendError);
+                }
                 let (
                     has_nwk_fc,
                     has_aps_fc,

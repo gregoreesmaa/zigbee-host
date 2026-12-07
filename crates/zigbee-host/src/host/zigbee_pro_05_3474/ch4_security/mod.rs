@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 
 use ieee802154_core::aes_ccm::{Aes128, CcmError};
 use ieee802154_core::frame::{FrameError, FrameType, MAX_PSDU_LEN};
+use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::aps_zcl::{
@@ -482,6 +483,8 @@ impl ZigbeeHost {
         if upd.device_ieee == self.config.ext_addr
             || upd.device_ieee == 0
             || upd.device_ieee == u64::MAX
+            || upd.device_short == COORDINATOR_SHORT_ADDR
+            || upd.device_short >= 0xFFF8
         {
             return Ok(HostEvent::UpdateDevice {
                 parent_short,
@@ -792,15 +795,25 @@ impl ZigbeeHost {
         new_key: [u8; 16],
         new_key_seq_num: u8,
     ) -> Result<Vec<u8>, HostError> {
+        let new_key = Zeroizing::new(new_key);
         if new_key_seq_num == self.config.network_key_seq_num {
             return Err(HostError::Nwk(NwkError::InvalidKeySeqNum(new_key_seq_num)));
+        }
+        let is_zero = bool::from(new_key.ct_eq(&[0u8; 16]));
+        let matches_active = bool::from(new_key.ct_eq(&self.config.network_key));
+        let matches_prev = self
+            .prev_network_key
+            .as_ref()
+            .is_some_and(|(_, prev_key, _)| bool::from(new_key.ct_eq(&**prev_key)));
+        if is_zero || matches_active || matches_prev {
+            return Err(HostError::Nwk(NwkError::Crypto(CcmError::AuthFailed)));
         }
         let switch_frame = self.build_switch_key_broadcast_spinel(new_key_seq_num)?;
         let old_seq = self.config.network_key_seq_num;
         let old_key = Zeroizing::new(self.config.network_key);
         let old_cipher = core::mem::replace(&mut self.nwk_cipher, Aes128::new(&new_key));
         self.prev_network_key = Some((old_seq, old_key, old_cipher));
-        self.config.network_key = new_key;
+        self.config.network_key = *new_key;
         self.config.network_key_seq_num = new_key_seq_num;
         self.pending_passive_acks.clear();
         self.nwk_frame_counter = 1;

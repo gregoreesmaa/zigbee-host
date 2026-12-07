@@ -495,7 +495,7 @@ fn spec_p2_pan_id_conflict_network_report_and_network_update() {
     );
     let dec_upd = decrypt_nwk_frame(mac.payload, &TEST_NWK_KEY, Some(COORD_IEEE)).unwrap();
     assert_eq!(dec_upd.header.frame_ctrl.frame_type, NwkFrameType::Command);
-    assert_eq!(dec_upd.header.dst_addr, 0xFFFD);
+    assert_eq!(dec_upd.header.dst_addr, 0xFFFF);
     let parsed_upd = parse_network_update_cmd(&dec_upd.payload).unwrap();
     assert_eq!(parsed_upd.epid, COORD_IEEE);
     assert_eq!(parsed_upd.update_id, 1);

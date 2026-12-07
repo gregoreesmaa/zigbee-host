@@ -684,6 +684,7 @@ pub struct ZigbeeHost {
     tclk_diag_head: u8,
     tclk_diag_count: u8,
     tclk_diag_total: u16,
+    last_confirm_key: Option<(u16, u8)>,
 }
 
 impl Drop for ZigbeeHost {
@@ -779,6 +780,7 @@ impl ZigbeeHost {
             tclk_diag_head: 0,
             tclk_diag_count: 0,
             tclk_diag_total: 0,
+            last_confirm_key: None,
         }
     }
 

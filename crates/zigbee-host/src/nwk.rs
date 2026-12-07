@@ -13,7 +13,7 @@ use ieee802154_core::aes_ccm::{
     ccm_star_decrypt_with_cipher, ccm_star_encrypt_with_cipher, Aes128, CcmError, SecurityLevel,
 };
 use ieee802154_core::frame::MAX_PSDU_LEN;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Zigbee PRO NWK protocol version (`2`).
 pub const NWK_PROTOCOL_VERSION_PRO: u8 = 2;
@@ -969,66 +969,13 @@ pub fn decrypt_nwk_frame_with_cipher(
     aes: &Aes128,
     fallback_src_ieee: Option<u64>,
 ) -> Result<DecryptedNwkFrame, NwkError> {
-    if frame_bytes.len() <= MAX_PSDU_LEN {
-        let mut out = [0u8; MAX_PSDU_LEN];
-        let (header, aux_sec, len) =
-            decrypt_nwk_frame_into(frame_bytes, aes, fallback_src_ieee, &mut out)?;
-        return Ok(DecryptedNwkFrame {
-            header,
-            aux_sec,
-            payload: out[..len].to_vec(),
-        });
-    }
-
-    let (header, hdr_len) = NwkHeader::parse(frame_bytes)?;
-    if !header.frame_ctrl.security {
-        return Ok(DecryptedNwkFrame {
-            header,
-            aux_sec: None,
-            payload: frame_bytes[hdr_len..].to_vec(),
-        });
-    }
-
-    let (aux, aux_len) = NwkAuxSecHeader::parse(&frame_bytes[hdr_len..])?;
-    if aux.key_type != ZigbeeKeyType::NetworkKey {
-        return Err(NwkError::InvalidKeyType(aux.key_type as u8));
-    }
-    let body_start = hdr_len + aux_len;
-    let mic_len = SecurityLevel::EncMic32.mic_len();
-    if frame_bytes.len() < body_start + mic_len {
-        return Err(NwkError::TooShort);
-    }
-
-    let mic_start = frame_bytes.len() - mic_len;
-    let mut payload = frame_bytes[body_start..mic_start].to_vec();
-    let mic = &frame_bytes[mic_start..];
-
-    let src_ieee = aux
-        .source_ieee
-        .or(fallback_src_ieee)
-        .or(header.src_ieee)
-        .ok_or(NwkError::MissingSourceIeee)?;
-
-    let mut aux_buf = [0u8; 14];
-    let aux_crypto_len = aux.try_encode_into(aux.sec_ctrl_crypto(), &mut aux_buf)?;
-    let mut aad = Vec::with_capacity(hdr_len + aux_crypto_len);
-    aad.extend_from_slice(&frame_bytes[..hdr_len]);
-    aad.extend_from_slice(&aux_buf[..aux_crypto_len]);
-
-    let nonce = build_zigbee_nonce(src_ieee, aux.frame_counter, aux.sec_ctrl_crypto());
-    ccm_star_decrypt_with_cipher(
-        aes,
-        &nonce,
-        &aad,
-        &mut payload,
-        mic,
-        SecurityLevel::EncMic32,
-    )?;
-
+    let mut out = Zeroizing::new([0u8; MAX_PSDU_LEN]);
+    let (header, aux_sec, len) =
+        decrypt_nwk_frame_into(frame_bytes, aes, fallback_src_ieee, &mut out)?;
     Ok(DecryptedNwkFrame {
         header,
-        aux_sec: Some(aux),
-        payload,
+        aux_sec,
+        payload: out[..len].to_vec(),
     })
 }
 

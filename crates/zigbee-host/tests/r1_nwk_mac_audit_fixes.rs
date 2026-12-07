@@ -384,8 +384,9 @@ fn tc_rejoin_reanchors_nwk_frame_counter_within_30s_window() {
         Err(HostError::Nwk(NwkError::ReplayDetected))
     );
 
-    // Battery-swapped SED performs unsecured TC Rejoin -> coordinator sends Transport-Key(NWK)
-    // and opens the 30 s pending_tc_rejoin_fc_reset window.
+    // Battery-swapped SED performs unsecured TC Rejoin while Permit-Join is open -> coordinator
+    // sends Transport-Key(NWK) and opens the 30 s pending_tc_rejoin_fc_reset window.
+    host.permit_join(60, 3_000_000);
     let rejoin_rx = build_unsecured_rejoin_rx(sed_short, sed_short, COORD_SHORT, sed_ieee, 0x80, 3);
     host.handle_spinel_rx(&rejoin_rx, 3_000_000).unwrap();
     let _ = host.tick(3_000_000);
@@ -633,13 +634,66 @@ fn passive_ack_skips_link_status_mtorr_and_verifies_mic_on_cancel() {
         "spoofed echo with invalid MIC must not cancel passive-ACK retry"
     );
 
-    // Authentic rebroadcast with valid MIC DOES cancel remaining retry.
+    // Coordinator's own echoed broadcast (mac_src = 0x0000 / aux.source_ieee = COORD_IEEE)
+    // MUST NOT cancel remaining passive-ACK retries (S11 #3 + B5 #5).
     host.handle_spinel_rx(&encode_stream_raw_rx(&bcast_raw[0]), 5_600_000)
         .unwrap();
-    let after_cancel = host.tick(5_000_000 + 2 * NWK_PASSIVE_ACK_TIMEOUT_US + 100_000);
+    let retry_after_self_echo = host.tick(5_000_000 + 2 * NWK_PASSIVE_ACK_TIMEOUT_US);
+    assert_eq!(
+        extract_stream_raw_payloads(&retry_after_self_echo).len(),
+        1,
+        "coordinator's own echoed broadcast must not cancel passive-ACK retry"
+    );
+
+    // Authentic neighbor router rebroadcast with valid MIC DOES cancel remaining retry.
+    let orig_mac = parse_frame(&bcast_raw[0]).unwrap();
+    let orig_dec = decrypt_nwk_frame(orig_mac.payload, &NWK_KEY, Some(COORD_IEEE)).unwrap();
+    let router_short = 0x2222u16;
+    let router_ieee = 0x0015_8D00_AAAA_2222u64;
+    let router_rebroadcast = build_secured_nwk_rx(
+        router_short,
+        COORD_SHORT,
+        NWK_BROADCAST_RX_ON_IDLE,
+        router_ieee,
+        None,
+        NwkFrameType::Data,
+        false,
+        false,
+        10,
+        orig_dec.header.seq_num,
+        &orig_dec.payload,
+    );
+    // Enqueue a fresh broadcast to verify authentic router rebroadcast cancels its retry.
+    assert!(host.enqueue_aps_broadcast(NWK_BROADCAST_RX_ON_IDLE, 10, vec![0x00, 0x01, 0x03]));
+    let bcast2_tx = host.tick(10_000_000);
+    let bcast2_raw = extract_stream_raw_payloads(&bcast2_tx);
+    assert_eq!(bcast2_raw.len(), 1);
+    let orig2_dec = decrypt_nwk_frame(
+        parse_frame(&bcast2_raw[0]).unwrap().payload,
+        &NWK_KEY,
+        Some(COORD_IEEE),
+    )
+    .unwrap();
+    let _ = router_rebroadcast;
+    let router_rebroadcast2 = build_secured_nwk_rx(
+        router_short,
+        COORD_SHORT,
+        NWK_BROADCAST_RX_ON_IDLE,
+        router_ieee,
+        None,
+        NwkFrameType::Data,
+        false,
+        false,
+        11,
+        orig2_dec.header.seq_num,
+        &orig2_dec.payload,
+    );
+    host.handle_spinel_rx(&router_rebroadcast2, 10_100_000)
+        .unwrap();
+    let after_cancel = host.tick(10_000_000 + NWK_PASSIVE_ACK_TIMEOUT_US + 100_000);
     assert!(
         extract_stream_raw_payloads(&after_cancel).is_empty(),
-        "valid CCM*-authenticated rebroadcast must cancel remaining passive-ACK retries"
+        "valid CCM*-authenticated router rebroadcast must cancel remaining passive-ACK retries"
     );
 }
 

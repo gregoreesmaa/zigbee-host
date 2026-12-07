@@ -28,7 +28,7 @@ impl ZigbeeHost {
             Addr::Short(short) => short == MAC_BROADCAST_ADDR || short == COORDINATOR_SHORT_ADDR,
             Addr::None => false,
         };
-        if !dst_is_for_us {
+        if !dst_is_for_us || mac.prefix.fcf.security_enabled {
             return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
         }
         let (aps, aps_len) = ApsHeader::parse(&mac.payload[2..])?;
@@ -36,6 +36,9 @@ impl ZigbeeHost {
             return Err(HostError::ApsZcl(ApsZclError::InvalidFrameType(
                 aps.frame_type as u8,
             )));
+        }
+        if aps.security || aps.extended_header {
+            return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
         }
         let src_pan_id = mac
             .prefix
@@ -98,7 +101,11 @@ impl ZigbeeHost {
                 let is_unicast = short < 0xFFF8;
                 (
                     AddrMode::Short,
-                    Addr::Short(short),
+                    Addr::Short(if is_unicast {
+                        short
+                    } else {
+                        MAC_BROADCAST_ADDR
+                    }),
                     is_unicast,
                     if is_unicast {
                         ApsDeliveryMode::Unicast

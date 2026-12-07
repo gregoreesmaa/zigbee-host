@@ -158,6 +158,8 @@ impl ZigbeeHost {
                             if !is_ffd {
                                 child_state_changed |= self.add_end_device_child(device_ieee);
                                 child_state_changed |=
+                                    self.end_device_timeouts.remove(&short_addr).is_some();
+                                child_state_changed |=
                                     self.set_neighbor_rx_on_when_idle(short_addr, rx_on_when_idle);
                                 self.upsert_neighbor(NeighborEntry {
                                     short_addr,
@@ -170,10 +172,19 @@ impl ZigbeeHost {
                                     last_seen_us: now_us,
                                 });
                             } else {
+                                self.clear_aged_out_child(device_ieee);
                                 child_state_changed |= self.remove_end_device_child(device_ieee);
                                 child_state_changed |= self.sleepy_neighbors.remove(&short_addr);
                                 child_state_changed |=
                                     self.end_device_timeouts.remove(&short_addr).is_some();
+                                if self
+                                    .neighbors
+                                    .get(short_addr)
+                                    .is_some_and(|n| n.device_type == DeviceType::EndDevice)
+                                {
+                                    self.neighbors.remove(short_addr);
+                                    self.neighbor_link_costs.remove(&short_addr);
+                                }
                             }
                             if child_state_changed {
                                 self.addr_table_dirty = true;

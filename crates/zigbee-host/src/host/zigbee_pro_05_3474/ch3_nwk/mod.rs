@@ -11,6 +11,7 @@ pub(in crate::host) mod routing;
 use alloc::vec::Vec;
 
 use ieee802154_core::frame::{Addr, FrameError, FrameType, ParsedFrame, MAX_PSDU_LEN};
+use zeroize::Zeroizing;
 
 use self::routing::lqi_to_link_cost;
 use crate::aps_zcl::{
@@ -32,7 +33,7 @@ use crate::nwk::{
     encrypt_nwk_frame_with_relays_parts_into, parse_leave_cmd, parse_network_report_cmd,
     parse_rejoin_request_cmd, DeviceType, LeaveCmd, NeighborEntry, NetworkStatusCmd,
     NetworkUpdateCmd, NwkAuxSecHeader, NwkDiscoverRoute, NwkError, NwkFrameControl, NwkFrameType,
-    NwkHeader, RejoinResponseCmd, ZigbeeKeyType, MAX_SOURCE_ROUTE_HOPS, NWK_BROADCAST_RX_ON_IDLE,
+    NwkHeader, RejoinResponseCmd, ZigbeeKeyType, MAX_SOURCE_ROUTE_HOPS, NWK_BROADCAST_ALL,
     NWK_CMD_END_DEVICE_TIMEOUT_REQ, NWK_CMD_LEAVE, NWK_CMD_LINK_STATUS, NWK_CMD_NETWORK_REPORT,
     NWK_CMD_NETWORK_STATUS, NWK_CMD_REJOIN_REQUEST, NWK_CMD_ROUTE_RECORD, NWK_CMD_ROUTE_REPLY,
     NWK_CMD_ROUTE_REQUEST, NWK_STATUS_LINK_FAILURE, NWK_STATUS_SOURCE_ROUTE_FAILURE,
@@ -78,23 +79,32 @@ impl ZigbeeHost {
             let nwk_src = u16::from_le_bytes([mac.payload[4], mac.payload[5]]);
             let nwk_seq = mac.payload[7];
             if (nwk_fcf & (1 << 9)) != 0 && nwk_src == COORDINATOR_SHORT_ADDR {
-                if nwk_dst >= 0xFFF8 && !self.pending_passive_acks.is_empty() {
-                    let mut verify_buf = [0u8; MAX_PSDU_LEN];
-                    if decrypt_nwk_frame_into(
+                if nwk_dst >= 0xFFF8
+                    && !self.pending_passive_acks.is_empty()
+                    && mac.prefix.src_addr != Addr::Short(COORDINATOR_SHORT_ADDR)
+                    && mac.prefix.src_addr != Addr::Extended(self.config.ext_addr)
+                {
+                    let mut verify_buf = Zeroizing::new([0u8; MAX_PSDU_LEN]);
+                    if let Ok((_, Some(aux), _)) = decrypt_nwk_frame_into(
                         mac.payload,
                         &self.nwk_cipher,
                         fallback_ieee,
                         &mut verify_buf,
-                    )
-                    .is_ok()
-                    {
-                        self.cancel_broadcast_passive_ack(nwk_seq);
+                    ) {
+                        if aux
+                            .source_ieee
+                            .or(fallback_ieee)
+                            .is_some_and(|ieee| ieee != self.config.ext_addr)
+                            && aux.key_seq_num == Some(self.config.network_key_seq_num)
+                        {
+                            self.cancel_broadcast_passive_ack(nwk_seq);
+                        }
                     }
                 }
                 return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
             }
         }
-        let mut plaintext = [0u8; MAX_PSDU_LEN];
+        let mut plaintext = Zeroizing::new([0u8; MAX_PSDU_LEN]);
         let mut used_prev_nwk_key = false;
         let (nwk_header, aux_sec, payload_len) = match decrypt_nwk_frame_into(
             mac.payload,
@@ -265,6 +275,11 @@ impl ZigbeeHost {
             && nwk_header.dst_addr != COORDINATOR_SHORT_ADDR
             && nwk_header.dst_addr < 0xFFF8
         {
+            if nwk_header.frame_ctrl.frame_type == NwkFrameType::Command
+                && nwk_payload.first() == Some(&NWK_CMD_ROUTE_REPLY)
+            {
+                return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
+            }
             return self.forward_unicast_nwk_frame(
                 &nwk_header,
                 mac.prefix.src_addr,
@@ -326,6 +341,31 @@ impl ZigbeeHost {
                     now_us,
                     rx_lqi.map(|l| (lqi_to_link_cost(l), l)),
                 );
+            } else if let Addr::Short(mac_src) = mac.prefix.src_addr {
+                // Zigbee PRO `05-3474-23` §3.6.2.3: if a valid NWK frame arrives from a former
+                // direct `EndDevice` child via a different MAC router (`mac_src != src_addr`),
+                // evict the stale direct child so fallback source routing seeds `&[mac_src]`.
+                if mac_src != src_addr
+                    && mac_src != COORDINATOR_SHORT_ADDR
+                    && mac_src < 0xFFF8
+                    && self
+                        .neighbors
+                        .get(src_addr)
+                        .is_some_and(|n| n.device_type == DeviceType::EndDevice)
+                {
+                    let child_ieee = nwk_header
+                        .src_ieee
+                        .or_else(|| self.short_to_ieee.get(&src_addr).copied())
+                        .or_else(|| self.neighbors.get(src_addr).and_then(|n| n.ext_addr));
+                    if let Some(child_ieee) = child_ieee {
+                        self.handle_direct_child_roamed(mac_src, src_addr, child_ieee);
+                    } else {
+                        self.neighbors.remove(src_addr);
+                        self.neighbor_link_costs.remove(&src_addr);
+                        self.sleepy_neighbors.remove(&src_addr);
+                        self.end_device_timeouts.remove(&src_addr);
+                    }
+                }
             }
             // EDGE-CASE: Fallback source-route seeding from mac.src_short on routed
             // incoming frames when no explicit Route Record has been received yet.
@@ -639,54 +679,51 @@ impl ZigbeeHost {
                 && !self.join_uses_install_code_key
                 && self.devices.contains_key(&device_ieee));
         let permit_open = self.is_permit_join_open(now_us);
-        let (assigned_short, status) = if !is_known
-            && (!permit_open || self.join_uses_install_code_key)
-        {
-            // Unknown device (or device without a unique link key) with
-            // Permit-Join closed or install-code-only mode active: deny
-            // without poisoning tables or leaking the Network Key under
-            // public ZigBeeAlliance09.
-            (MAC_BROADCAST_ADDR, MAC_ASSOC_STATUS_PAN_ACCESS_DENIED)
-        } else {
-            let is_ffd = req.is_ffd();
-            let already_end_device_child = self.end_device_children.contains(&device_ieee);
-            if !is_ffd
-                && !already_end_device_child
-                && self.end_device_children.len()
-                    >= usize::from(self.config.max_end_device_children)
-            {
-                (MAC_BROADCAST_ADDR, MAC_ASSOC_STATUS_PAN_AT_CAPACITY)
+        let (assigned_short, status) =
+            if !is_known && (!permit_open || self.join_uses_install_code_key) {
+                // Unknown device (or device without a unique link key) with
+                // Permit-Join closed or install-code-only mode active: deny
+                // without poisoning tables or leaking the Network Key under
+                // public ZigBeeAlliance09.
+                (MAC_BROADCAST_ADDR, MAC_ASSOC_STATUS_PAN_ACCESS_DENIED)
             } else {
-                let candidate = self
-                    .ieee_to_short(device_ieee)
-                    .filter(|&s| s != COORDINATOR_SHORT_ADDR && s < 0xFFF8)
-                    .or_else(|| {
-                        (src_addr != COORDINATOR_SHORT_ADDR
-                            && src_addr < 0xFFF8
-                            && self
-                                .short_to_ieee
-                                .get(&src_addr)
-                                .is_none_or(|&i| i == device_ieee))
-                        .then_some(src_addr)
-                    })
-                    .or_else(|| self.alloc_router_short_addr());
-                if let Some(short_addr) = candidate {
-                    // Unauthenticated Rejoin Request: do NOT wipe incoming_frame_counters,
-                    // source_routes, aps_dup_table, or overwrite neighbors! For already-known /
-                    // install-code devices, also do NOT rebind short_to_ieee or clear
-                    // DEV_FLAG_SENT_EXT_NONCE.
-                    if is_known {
-                        (short_addr, MAC_ASSOC_STATUS_SUCCESS)
-                    } else if !self.bind_short_to_ieee(short_addr, device_ieee) {
-                        (MAC_BROADCAST_ADDR, MAC_ASSOC_STATUS_PAN_AT_CAPACITY)
-                    } else {
-                        if let Some(rec) = self.devices.get_mut(&device_ieee) {
-                            rec.flags &= !DEV_FLAG_SENT_EXT_NONCE;
-                        }
-                        // Do NOT mutate end_device_children or sleepy_neighbors for
-                        // already-known devices; only record child/sleepy state for
-                        // brand-new joins when Permit-Join is open.
-                        if !is_known && permit_open {
+                let is_ffd = req.is_ffd();
+                let already_end_device_child = self.end_device_children.contains(&device_ieee);
+                if !is_ffd
+                    && !already_end_device_child
+                    && self.end_device_children.len()
+                        >= usize::from(self.config.max_end_device_children)
+                {
+                    (MAC_BROADCAST_ADDR, MAC_ASSOC_STATUS_PAN_AT_CAPACITY)
+                } else {
+                    let candidate = self
+                        .ieee_to_short(device_ieee)
+                        .filter(|&s| s != COORDINATOR_SHORT_ADDR && s < 0xFFF8)
+                        .or_else(|| {
+                            (src_addr != COORDINATOR_SHORT_ADDR
+                                && src_addr < 0xFFF8
+                                && self
+                                    .short_to_ieee
+                                    .get(&src_addr)
+                                    .is_none_or(|&i| i == device_ieee))
+                            .then_some(src_addr)
+                        })
+                        .or_else(|| self.alloc_router_short_addr());
+                    if let Some(short_addr) = candidate {
+                        // Unauthenticated Rejoin Request: do NOT wipe incoming_frame_counters,
+                        // source_routes, aps_dup_table, or overwrite neighbors! For already-known /
+                        // install-code devices, also do NOT rebind short_to_ieee or clear
+                        // DEV_FLAG_SENT_EXT_NONCE.
+                        if is_known {
+                            (short_addr, MAC_ASSOC_STATUS_SUCCESS)
+                        } else if !self.bind_short_to_ieee(short_addr, device_ieee) {
+                            (MAC_BROADCAST_ADDR, MAC_ASSOC_STATUS_PAN_AT_CAPACITY)
+                        } else {
+                            if let Some(rec) = self.devices.get_mut(&device_ieee) {
+                                rec.flags &= !DEV_FLAG_SENT_EXT_NONCE;
+                            }
+                            // Brand-new join while Permit-Join is open (`!is_known && permit_open`
+                            // guaranteed by the early denial check above): record child/sleepy state.
                             let rx_on_when_idle = (req.capability & (1 << 3)) != 0;
                             let mut child_state_changed = false;
                             if is_ffd {
@@ -712,14 +749,13 @@ impl ZigbeeHost {
                             if child_state_changed {
                                 self.addr_table_dirty = true;
                             }
+                            (short_addr, MAC_ASSOC_STATUS_SUCCESS)
                         }
-                        (short_addr, MAC_ASSOC_STATUS_SUCCESS)
+                    } else {
+                        (MAC_BROADCAST_ADDR, MAC_ASSOC_STATUS_PAN_AT_CAPACITY)
                     }
-                } else {
-                    (MAC_BROADCAST_ADDR, MAC_ASSOC_STATUS_PAN_AT_CAPACITY)
                 }
-            }
-        };
+            };
         let rsp_bytes = build_rejoin_response_cmd(&RejoinResponseCmd {
             network_addr: assigned_short,
             status,
@@ -790,7 +826,9 @@ impl ZigbeeHost {
                     if should_enqueue {
                         self.enqueue_indirect_spinel_for_ieee(device_ieee, frame, now_us);
                         if self.indirect_tx_len(device_ieee) > 0
-                            && (status != MAC_ASSOC_STATUS_SUCCESS || mac_dst != assigned_short)
+                            && (status != MAC_ASSOC_STATUS_SUCCESS
+                                || mac_dst != assigned_short
+                                || self.short_to_ieee.get(&mac_dst).is_none())
                         {
                             self.register_rejoin_poll_alias(mac_dst, device_ieee);
                         }
@@ -802,12 +840,6 @@ impl ZigbeeHost {
                         mac_dst
                     };
                     self.enqueue_reply_spinel(reply_dst, frame, now_us);
-                    if status == MAC_ASSOC_STATUS_SUCCESS
-                        && mac_dst != assigned_short
-                        && self.indirect_tx_len(device_ieee) > 0
-                    {
-                        self.register_rejoin_poll_alias(mac_dst, device_ieee);
-                    }
                 }
             }
         }
@@ -834,7 +866,7 @@ impl ZigbeeHost {
                 if let Ok(tk_frame) =
                     self.wrap_transport_key_spinel(assigned_short, device_ieee, &aps_bytes)
                 {
-                    if is_known {
+                    if is_known && permit_open {
                         self.record_pending_tc_rejoin_fc_reset(device_ieee, now_us);
                     }
                     if sleepy_rejoin {
@@ -999,12 +1031,6 @@ impl ZigbeeHost {
                         mac_dst
                     };
                     self.enqueue_reply_spinel(reply_dst, frame, now_us);
-                    if status == MAC_ASSOC_STATUS_SUCCESS
-                        && mac_dst != assigned_short
-                        && self.indirect_tx_len(device_ieee) > 0
-                    {
-                        self.register_rejoin_poll_alias(mac_dst, device_ieee);
-                    }
                 }
             }
         }
@@ -1048,6 +1074,27 @@ impl ZigbeeHost {
             self.purge_device_state(src_addr, device_ieee);
         } else {
             self.source_routes.remove(src_addr);
+            let mut child_state_changed = self.remove_end_device_child(device_ieee);
+            self.clear_aged_out_child(device_ieee);
+            self.pending_rejoin_sleepy.remove(&device_ieee);
+            if self.indirect_tx_queue.remove(&device_ieee).is_some() {
+                if self.indirect_tx_queue.is_empty() {
+                    self.next_indirect_tx_expiry_us = u64::MAX;
+                }
+                for frame in self.build_src_match_remove_frames(device_ieee) {
+                    self.push_immediate_tx(frame);
+                }
+            }
+            for frame in self.remove_rejoin_poll_aliases_for_ieee(device_ieee) {
+                self.push_immediate_tx(frame);
+            }
+            self.neighbors.remove(src_addr);
+            self.neighbor_link_costs.remove(&src_addr);
+            child_state_changed |= self.sleepy_neighbors.remove(&src_addr);
+            child_state_changed |= self.end_device_timeouts.remove(&src_addr).is_some();
+            if child_state_changed {
+                self.addr_table_dirty = true;
+            }
         }
         self.record_tclk_diag(
             DIAG_DEV_LEAVE,
@@ -1417,7 +1464,7 @@ impl ZigbeeHost {
         self.wrap_mac_data_spinel(mac_dst, true, &nwk_buf[..nwk_len])
     }
 
-    /// Increment `nwkUpdateId` and build an NWK-encrypted broadcast (`0xFFFD`) `Network Update`
+    /// Increment `nwkUpdateId` and build an NWK-encrypted broadcast (`0xFFFF`) `Network Update`
     /// (`0x0A`, PAN ID update) Spinel frame sent under the **old** PAN ID (`05-3474-23` §3.4.10, pp. 311–312).
     pub fn build_network_update_pan_id_spinel(
         &mut self,
@@ -1432,7 +1479,7 @@ impl ZigbeeHost {
             new_pan_id,
         });
         let bcast = crate::storm_shaper::BroadcastTx {
-            dst_addr: NWK_BROADCAST_RX_ON_IDLE,
+            dst_addr: NWK_BROADCAST_ALL,
             is_nwk_command: true,
             radius: 30,
             payload,
@@ -1442,7 +1489,7 @@ impl ZigbeeHost {
         Ok(out[..len].to_vec())
     }
 
-    /// Increment `nwkUpdateId` and enqueue a rate-limited broadcast (`0xFFFD`) `Network Update`
+    /// Increment `nwkUpdateId` and enqueue a rate-limited broadcast (`0xFFFF`) `Network Update`
     /// (`0x0A`, PAN ID update) command via the StormShaper broadcast queue.
     pub fn enqueue_network_update_pan_id(&mut self, new_pan_id: u16) -> bool {
         self.config.nwk_update_id = self.config.nwk_update_id.wrapping_add(1);
@@ -1454,7 +1501,7 @@ impl ZigbeeHost {
         });
         self.shaper
             .enqueue_broadcast(crate::storm_shaper::BroadcastTx {
-                dst_addr: NWK_BROADCAST_RX_ON_IDLE,
+                dst_addr: NWK_BROADCAST_ALL,
                 is_nwk_command: true,
                 radius: 30,
                 payload,
