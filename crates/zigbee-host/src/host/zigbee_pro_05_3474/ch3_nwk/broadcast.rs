@@ -196,7 +196,23 @@ impl ZigbeeHost {
             if let Ok(frame) =
                 self.wrap_mac_data_spinel(MAC_BROADCAST_ADDR, false, &nwk_buf[..nwk_len])
             {
-                self.push_immediate_tx(frame);
+                // Zigbee PRO `05-3474-23` §3.6.6: delay relayed broadcast by pseudo-random
+                // jitter in `0..=64_000` us (`nwkcMaxBroadcastJitter`).
+                let jitter_us = ((u64::from(nwk_header.src_addr)
+                    ^ (u64::from(nwk_header.seq_num) << 8)
+                    ^ (now_us & 0xFFFF))
+                    .wrapping_mul(2_654_435_761))
+                    % 64_001;
+                if self.delayed_broadcast_relays.len() >= crate::storm_shaper::BTT_MAX_ACTIVE {
+                    self.delayed_broadcast_relays.remove(0);
+                }
+                self.delayed_broadcast_relays
+                    .push(crate::host::DelayedBroadcastRelay {
+                        src_addr: nwk_header.src_addr,
+                        nwk_seq: nwk_header.seq_num,
+                        frame,
+                        due_us: now_us.saturating_add(jitter_us),
+                    });
             }
             if nwk_header.dst_addr == NWK_BROADCAST_ALL {
                 self.buffer_broadcast_for_sleepy_children(
@@ -276,6 +292,7 @@ impl ZigbeeHost {
             }
             self.pending_passive_acks
                 .push(crate::host::PendingBroadcastPassiveAck {
+                    src_addr: COORDINATOR_SHORT_ADDR,
                     nwk_seq: nwk_hdr.seq_num,
                     frame: out[..spinel_len].to_vec(),
                     retries_left: self.config.passive_ack_retries,
@@ -285,9 +302,10 @@ impl ZigbeeHost {
         Ok(spinel_len)
     }
 
-    /// Cancel any pending §3.6.6 passive-ACK retries for a locally originated coordinator broadcast
-    /// when a neighbor router's rebroadcast of `(0x0000, nwk_seq)` is overheard.
-    pub(in crate::host) fn cancel_broadcast_passive_ack(&mut self, nwk_seq: u8) {
-        self.pending_passive_acks.retain(|p| p.nwk_seq != nwk_seq);
+    /// Cancel any pending §3.6.6 passive-ACK retries for `(src_addr, nwk_seq)`
+    /// when a neighbor router's rebroadcast is overheard.
+    pub(in crate::host) fn cancel_broadcast_passive_ack(&mut self, src_addr: u16, nwk_seq: u8) {
+        self.pending_passive_acks
+            .retain(|p| !(p.src_addr == src_addr && p.nwk_seq == nwk_seq));
     }
 }

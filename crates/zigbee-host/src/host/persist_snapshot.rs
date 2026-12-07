@@ -8,7 +8,7 @@ use zeroize::Zeroize;
 
 use super::{
     ZigbeeHost, COORDINATOR_SHORT_ADDR, DEV_FLAG_HAS_APS_FC, DEV_FLAG_HAS_NWK_FC,
-    DEV_FLAG_SENT_EXT_NONCE, SNAPSHOT_FC_SAFETY_JUMP,
+    DEV_FLAG_SENT_EXT_NONCE, MAX_DEVICES, SNAPSHOT_FC_SAFETY_JUMP,
 };
 use crate::aps_zcl::ZIGBEE_ALLIANCE_09_KEY;
 use crate::nwk::{DeviceType, NeighborEntry};
@@ -45,6 +45,7 @@ impl ZigbeeHost {
             return false;
         };
         let mut child_state_changed = self.add_end_device_child(ieee);
+        self.child_keepalive_received.remove(&ieee);
         self.source_routes.remove(short_addr);
         child_state_changed |= self.set_neighbor_rx_on_when_idle(short_addr, rx_on_when_idle);
         if child_state_changed {
@@ -71,14 +72,19 @@ impl ZigbeeHost {
     }
 
     /// Iterate over all known `(short_addr, ieee, verified_tclk)` device entries for backup
-    /// export (e.g., Z-Stack `EX_ADDRMGR` / `EX_TCLK_TABLE` overlay).
+    /// export (e.g., Z-Stack `EX_ADDRMGR` / `EX_TCLK_TABLE` overlay), sorted by `ieee_addr`
+    /// so cross-table indices remain stable across `FxHashMap` resizes.
     pub fn export_device_entries(
         &self,
     ) -> impl Iterator<Item = (u16, u64, Option<&[u8; 16]>)> + '_ {
-        self.devices
+        let mut entries: Vec<(u16, u64, Option<&[u8; 16]>)> = self
+            .devices
             .iter()
             .filter(|(_, rec)| rec.short_opt().is_some() || rec.link_key.is_some())
             .map(|(&ieee, rec)| (rec.short_addr, ieee, rec.link_key.as_ref()))
+            .collect();
+        entries.sort_unstable_by_key(|&(_, ieee, _)| ieee);
+        entries.into_iter()
     }
 
     /// Export the `index`-th live direct end-device child `(short_addr, addr_mgr_idx, rx_on_when_idle)`
@@ -219,6 +225,8 @@ impl ZigbeeHost {
         self.nwk_cipher = Aes128::new(&self.config.network_key);
         self.clear_previous_network_key();
         self.pending_tclk_keys.clear();
+        self.pending_join_timeouts.clear();
+        self.child_keepalive_received.clear();
         for slot in self.tclk_cipher_cache.iter_mut() {
             *slot = None;
         }
@@ -228,7 +236,10 @@ impl ZigbeeHost {
         let safe_aps_fc = snap.outgoing_aps_fc.saturating_add(SNAPSHOT_FC_SAFETY_JUMP);
         self.nwk_frame_counter = self.nwk_frame_counter.max(safe_nwk_fc);
         self.aps_frame_counter = self.aps_frame_counter.max(safe_aps_fc);
-        for dev in &snap.devices {
+        for dev in snap.devices.iter().take(MAX_DEVICES) {
+            if !self.devices.contains_key(&dev.ieee_addr) && self.devices.len() >= MAX_DEVICES {
+                break;
+            }
             let has_valid_short =
                 dev.short_addr != COORDINATOR_SHORT_ADDR && dev.short_addr < 0xFFF8;
             if has_valid_short {
@@ -266,30 +277,30 @@ impl ZigbeeHost {
                     self.invalidate_tclk_cipher_cache(dev.ieee_addr);
                 }
             }
-            if dev.is_end_device {
+            if dev.is_end_device && has_valid_short {
                 self.add_end_device_child(dev.ieee_addr);
-                if has_valid_short {
-                    self.set_neighbor_rx_on_when_idle(dev.short_addr, dev.rx_on_when_idle);
-                    if self
-                        .neighbors
-                        .get(dev.short_addr)
-                        .is_none_or(|n| n.device_type != DeviceType::EndDevice)
-                    {
-                        self.upsert_neighbor(NeighborEntry {
-                            short_addr: dev.short_addr,
-                            ext_addr: Some(dev.ieee_addr),
-                            device_type: DeviceType::EndDevice,
-                            incoming_cost: 1,
-                            outgoing_cost: 1,
-                            age: 0,
-                            lqi: 255,
-                            last_seen_us: self.last_tick_us,
-                        });
-                    }
-                    self.restored_children_need_rebase = true;
-                    if let Some(idx) = dev.end_device_timeout_idx {
-                        self.end_device_timeouts.insert(dev.short_addr, idx);
-                    }
+                self.child_keepalive_received.remove(&dev.ieee_addr);
+                self.source_routes.remove(dev.short_addr);
+                self.set_neighbor_rx_on_when_idle(dev.short_addr, dev.rx_on_when_idle);
+                if self
+                    .neighbors
+                    .get(dev.short_addr)
+                    .is_none_or(|n| n.device_type != DeviceType::EndDevice)
+                {
+                    self.upsert_neighbor(NeighborEntry {
+                        short_addr: dev.short_addr,
+                        ext_addr: Some(dev.ieee_addr),
+                        device_type: DeviceType::EndDevice,
+                        incoming_cost: 1,
+                        outgoing_cost: 1,
+                        age: 0,
+                        lqi: 255,
+                        last_seen_us: self.last_tick_us,
+                    });
+                }
+                self.restored_children_need_rebase = true;
+                if let Some(idx) = dev.end_device_timeout_idx {
+                    self.end_device_timeouts.insert(dev.short_addr, idx);
                 }
             }
         }

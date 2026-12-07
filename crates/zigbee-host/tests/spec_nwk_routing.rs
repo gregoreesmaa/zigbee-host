@@ -1364,7 +1364,7 @@ fn incoming_nwk_frame_counter_wrap_to_zero_accepted_once_duplicate_rejected() {
     let dev_short = 0x4444;
     let dev_ieee = 0x0015_8D00_8888_0001;
 
-    // 1. Accept frame at u32::MAX.
+    // 1. Frame at u32::MAX MUST be rejected with FrameCounterExhausted (05-3474-23 §4.3.1.2).
     let rx_max = build_secured_nwk_spinel(
         dev_short,
         dev_short,
@@ -1374,22 +1374,34 @@ fn incoming_nwk_frame_counter_wrap_to_zero_accepted_once_duplicate_rejected() {
         u32::MAX,
         &sample_aps_report_payload(1),
     );
-    let ev_max = host
-        .handle_spinel_rx(&rx_max, 100_000)
-        .expect("frame at u32::MAX must be accepted");
-    assert!(matches!(ev_max, HostEvent::AttributeReports { .. }));
+    assert_eq!(
+        host.handle_spinel_rx(&rx_max, 100_000),
+        Err(HostError::Nwk(NwkError::FrameCounterExhausted))
+    );
+    // 2. Accept frame at u32::MAX - 1, then duplicate -> ReplayDetected.
+    let rx_near_max = build_secured_nwk_spinel(
+        dev_short,
+        dev_short,
+        dev_ieee,
+        None,
+        NwkFrameType::Data,
+        u32::MAX - 1,
+        &sample_aps_report_payload(1),
+    );
+    let ev_near_max = host
+        .handle_spinel_rx(&rx_near_max, 105_000)
+        .expect("frame at u32::MAX - 1 must be accepted");
+    assert!(matches!(ev_near_max, HostEvent::AttributeReports { .. }));
     assert_eq!(
         host.export_incoming_frame_counters(),
-        vec![(dev_ieee, u32::MAX)]
+        vec![(dev_ieee, u32::MAX - 1)]
     );
-
-    // 2. Duplicate u32::MAX -> ReplayDetected.
     assert_eq!(
-        host.handle_spinel_rx(&rx_max, 110_000),
+        host.handle_spinel_rx(&rx_near_max, 110_000),
         Err(HostError::Nwk(NwkError::ReplayDetected))
     );
 
-    // 3. Non-zero fc = 1 while previous == u32::MAX -> ReplayDetected (strictly only 0 wraps).
+    // 3. Non-zero fc = 1 while previous == u32::MAX - 1 -> ReplayDetected.
     let rx_one_before_wrap = build_secured_nwk_spinel(
         dev_short,
         dev_short,
@@ -1404,8 +1416,8 @@ fn incoming_nwk_frame_counter_wrap_to_zero_accepted_once_duplicate_rejected() {
         Err(HostError::Nwk(NwkError::ReplayDetected))
     );
 
-    // 4. Wrap-to-zero (u32::MAX -> 0) -> REJECTED as ReplayDetected per PRO §4.3.1.2!
-    let rx_zero = build_secured_nwk_spinel(
+    // 4. Re-test wrap-to-zero behavior is blocked at u32::MAX - 1 (cannot jump to 0).
+    let rx_wrap = build_secured_nwk_spinel(
         dev_short,
         dev_short,
         dev_ieee,
@@ -1415,11 +1427,7 @@ fn incoming_nwk_frame_counter_wrap_to_zero_accepted_once_duplicate_rejected() {
         &sample_aps_report_payload(3),
     );
     assert_eq!(
-        host.handle_spinel_rx(&rx_zero, 130_000),
+        host.handle_spinel_rx(&rx_wrap, 130_000),
         Err(HostError::Nwk(NwkError::ReplayDetected))
-    );
-    assert_eq!(
-        host.export_incoming_frame_counters(),
-        vec![(dev_ieee, u32::MAX)]
     );
 }

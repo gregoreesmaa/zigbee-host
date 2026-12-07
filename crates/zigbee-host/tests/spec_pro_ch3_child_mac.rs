@@ -36,10 +36,10 @@ use zigbee_host::{
     parse_rejoin_response_cmd, ApsDeliveryMode, ApsHeader, DeviceAnnce, EndDeviceTimeoutReqCmd,
     HostEvent, NwkAuxSecHeader, NwkDiscoverRoute, NwkFrameControl, NwkFrameType, NwkHeader,
     RejoinRequestCmd, ZigbeeHost, ZigbeeHostConfig, ED_TIMEOUT_STATUS_INCORRECT_VALUE,
-    ED_TIMEOUT_STATUS_SUCCESS, ED_TIMEOUT_STATUS_UNSUPPORTED_FEATURE, LINK_STATUS_PERIOD_US,
-    MAC_ASSOC_STATUS_PAN_ACCESS_DENIED, MAC_ASSOC_STATUS_PAN_AT_CAPACITY, MAC_ASSOC_STATUS_SUCCESS,
-    MAC_CMD_ASSOCIATION_REQUEST, MAC_CMD_COORDINATOR_REALIGNMENT, MAC_CMD_DATA_REQUEST,
-    MAC_CMD_DISASSOCIATION_NOTIFICATION, MAC_CMD_ORPHAN_NOTIFICATION,
+    ED_TIMEOUT_STATUS_SUCCESS, LINK_STATUS_PERIOD_US, MAC_ASSOC_STATUS_PAN_ACCESS_DENIED,
+    MAC_ASSOC_STATUS_PAN_AT_CAPACITY, MAC_ASSOC_STATUS_SUCCESS, MAC_CMD_ASSOCIATION_REQUEST,
+    MAC_CMD_COORDINATOR_REALIGNMENT, MAC_CMD_DATA_REQUEST, MAC_CMD_DISASSOCIATION_NOTIFICATION,
+    MAC_CMD_ORPHAN_NOTIFICATION,
 };
 
 const TEST_PAN_ID: u16 = 0x1A62;
@@ -322,6 +322,7 @@ fn join_direct_sed(host: &mut ZigbeeHost, sed_ieee: u64, now_us: u64) -> u16 {
 #[test]
 fn aged_out_direct_sed_poll_enqueues_nwk_leave_rejoin() {
     let mut host = new_host(8);
+    host.set_tc_require_key_exchange(false);
     let sed_ieee = 0x0015_8D00_CC01_0001u64;
     let t0 = 1_000_000u64;
     let sed_short = join_direct_sed(&mut host, sed_ieee, t0);
@@ -696,7 +697,7 @@ fn end_device_timeout_req_readmits_untracked_sed_as_sleepy_and_rejects_with_0x02
     );
     assert_eq!(host.indirect_tx_len(sed1_ieee), 1);
 
-    // B. Capacity full (max_end_device_children == 1): SED2 rejected with 0x02 (UNSUPPORTED_FEATURE).
+    // B. Capacity full (max_end_device_children == 1): SED2 silently dropped per §3.6.10.2 step 2.
     let rx_full = build_secured_nwk_rx(
         sed2_short,
         sed2_short,
@@ -710,15 +711,10 @@ fn end_device_timeout_req_readmits_untracked_sed_as_sleepy_and_rejects_with_0x02
     host.handle_spinel_rx(&rx_full, 70_000).unwrap();
     let tx_full = host.tick(70_000);
     let raw_full = extract_stream_raw_payloads(&tx_full);
-    assert_eq!(raw_full.len(), 1);
-    let mac_full = parse_frame(&raw_full[0]).unwrap();
-    let dec_full = decrypt_nwk_frame(mac_full.payload, &TEST_NWK_KEY, Some(COORD_IEEE)).unwrap();
-    let rsp_full = parse_end_device_timeout_rsp_cmd(&dec_full.payload).unwrap();
-    assert_eq!(
-        rsp_full.status, ED_TIMEOUT_STATUS_UNSUPPORTED_FEATURE,
-        "05-3474-23 Table 3-61 (p. 316): capacity-full 0x0B rejection must return 0x02"
+    assert!(
+        raw_full.is_empty(),
+        "05-3474-23 §3.6.10.2 step 2: capacity-full non-child 0x0B must be silently dropped"
     );
-    assert_eq!(rsp_full.parent_info, 0);
 
     // C. Known Router (non-child) sending 0x0B -> dropped silently (no response emitted).
     host.import_backup_device(router_short, router_ieee, None);

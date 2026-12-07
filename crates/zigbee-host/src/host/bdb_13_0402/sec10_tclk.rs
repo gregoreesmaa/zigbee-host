@@ -6,7 +6,7 @@
 
 use alloc::vec::Vec;
 
-use ieee802154_core::aes_ccm::Aes128;
+use ieee802154_core::aes_ccm::{Aes128, CcmError};
 use ieee802154_core::frame::FrameType;
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
@@ -21,10 +21,10 @@ use crate::aps_zcl::{
     ZIGBEE_ALLIANCE_09_KEY,
 };
 use crate::host::{
-    HostError, HostEvent, RxApsMeta, ZigbeeHost, COORDINATOR_SHORT_ADDR, DEV_FLAG_HAS_APS_FC,
-    MAX_PENDING_TCLK,
+    HostError, HostEvent, PendingJoinTimeout, RxApsMeta, ZigbeeHost, BDB_TC_NODE_JOIN_TIMEOUT_US,
+    COORDINATOR_SHORT_ADDR, DEV_FLAG_HAS_APS_FC, MAX_PENDING_TCLK,
 };
-use crate::nwk::{NwkHeader, ZigbeeKeyType};
+use crate::nwk::{build_leave_cmd, LeaveCmd, NwkHeader, ZigbeeKeyType};
 
 pub(in crate::host) const TCLK_CIPHER_CACHE_CAP: usize = 4;
 /// Capacity of the compact TCLK / join / APS-command diagnostic ring buffer.
@@ -148,26 +148,122 @@ impl ZigbeeHost {
         self.join_uses_install_code_key
     }
 
-    pub(in crate::host) fn stage_pending_tclk(&mut self, device_ieee: u64, new_tclk: [u8; 16]) {
-        let new_tclk = Zeroizing::new(new_tclk);
+    pub(in crate::host) fn record_pending_join_timeout(
+        &mut self,
+        device_ieee: u64,
+        parent_short: u16,
+        device_short: u16,
+        now_us: u64,
+    ) {
+        let deadline_us = now_us.saturating_add(BDB_TC_NODE_JOIN_TIMEOUT_US);
+        if let Some(entry) = self.pending_join_timeouts.get_mut(&device_ieee) {
+            entry.parent_short = parent_short;
+            entry.device_short = device_short;
+            entry.deadline_us = deadline_us;
+            return;
+        }
+        if self.pending_join_timeouts.len() >= MAX_PENDING_TCLK {
+            if let Some(oldest_ieee) = self
+                .pending_join_timeouts
+                .iter()
+                .min_by_key(|(_, e)| e.deadline_us)
+                .map(|(&k, _)| k)
+            {
+                self.pending_join_timeouts.remove(&oldest_ieee);
+            }
+        }
+        self.pending_join_timeouts.insert(
+            device_ieee,
+            PendingJoinTimeout {
+                parent_short,
+                device_short,
+                deadline_us,
+            },
+        );
+    }
+
+    pub(in crate::host) fn tick_tclk_timeouts(&mut self, now_us: u64) {
+        self.pending_tclk_keys
+            .retain(|_, (_, expires_at_us, _)| *expires_at_us > now_us);
+        if self.pending_join_timeouts.is_empty() {
+            return;
+        }
+        let expired: Vec<(u64, PendingJoinTimeout)> = self
+            .pending_join_timeouts
+            .iter()
+            .filter(|(_, e)| e.deadline_us <= now_us)
+            .map(|(&ieee, &e)| (ieee, e))
+            .collect();
+        for (device_ieee, entry) in expired {
+            self.pending_join_timeouts.remove(&device_ieee);
+            if !self.config.tc_require_key_exchange {
+                continue;
+            }
+            let has_verified_link_key = self
+                .devices
+                .get(&device_ieee)
+                .and_then(|d| d.link_key.as_ref())
+                .is_some();
+            if has_verified_link_key {
+                continue;
+            }
+            if entry.parent_short != COORDINATOR_SHORT_ADDR {
+                if let Some(parent_ieee) = self.short_to_ieee.get(&entry.parent_short).copied() {
+                    if let Ok(frame) = self.build_remove_device_spinel(
+                        entry.parent_short,
+                        parent_ieee,
+                        device_ieee,
+                    ) {
+                        self.push_immediate_tx(frame);
+                    }
+                }
+            } else if entry.device_short != COORDINATOR_SHORT_ADDR && entry.device_short < 0xFFF8 {
+                let leave_bytes = build_leave_cmd(&LeaveCmd {
+                    remove_children: false,
+                    request: true,
+                    rejoin: false,
+                });
+                if let Ok(frame) = self.build_encrypted_nwk_command_spinel_with_options(
+                    entry.device_short,
+                    entry.device_short,
+                    Some(device_ieee),
+                    Some(self.config.ext_addr),
+                    1,
+                    &leave_bytes,
+                ) {
+                    self.push_immediate_tx(frame);
+                }
+            }
+            self.purge_device_state(entry.device_short, device_ieee);
+        }
+    }
+
+    pub(in crate::host) fn stage_pending_tclk(&mut self, device_ieee: u64, mut new_tclk: [u8; 16]) {
+        let new_tclk_z = Zeroizing::new(new_tclk);
+        new_tclk.zeroize();
         self.pending_tclk_seq = self.pending_tclk_seq.wrapping_add(1);
         let seq = self.pending_tclk_seq;
-        if let Some((slot_seq, old_key)) = self.pending_tclk_keys.get_mut(&device_ieee) {
+        let expires_at_us = self
+            .last_tick_us
+            .saturating_add(BDB_TC_NODE_JOIN_TIMEOUT_US);
+        if let Some((slot_seq, slot_exp, old_key)) = self.pending_tclk_keys.get_mut(&device_ieee) {
             *slot_seq = seq;
-            *old_key = new_tclk;
+            *slot_exp = expires_at_us;
+            *old_key = new_tclk_z;
             return;
         }
         if self.pending_tclk_keys.len() >= MAX_PENDING_TCLK {
             if let Some(oldest_ieee) = self
                 .pending_tclk_keys
                 .iter()
-                .min_by_key(|(_, (s, _))| *s)
+                .min_by_key(|(_, (s, _, _))| *s)
                 .map(|(&k, _)| k)
             {
                 self.pending_tclk_keys.remove(&oldest_ieee);
             }
         }
-        self.pending_tclk_keys.insert(device_ieee, (seq, new_tclk));
+        self.pending_tclk_keys
+            .insert(device_ieee, (seq, expires_at_us, new_tclk_z));
     }
 
     /// Stage a caller-supplied unique CSPRNG Trust Center Link Key for `device_ieee`.
@@ -191,17 +287,26 @@ impl ZigbeeHost {
 
     pub(in crate::host) fn generate_tclk(&mut self, device_ieee: u64) -> Option<[u8; 16]> {
         const DOMAIN: &[u8; 14] = b"ZIGBEE_TCLK_V1";
-        let seed = self.tclk_rng_seed.as_ref()?;
-        self.tclk_rng_counter = self.tclk_rng_counter.wrapping_add(1);
-        let mut material = [0u8; 14 + 52];
-        material[0..14].copy_from_slice(DOMAIN);
-        material[14..46].copy_from_slice(seed);
-        material[46..54].copy_from_slice(&device_ieee.to_le_bytes());
-        material[54..62].copy_from_slice(&self.tclk_rng_counter.to_le_bytes());
-        material[62..66].copy_from_slice(&self.aps_frame_counter.to_le_bytes());
-        let key = aes_mmo_hash(&material);
-        material.zeroize();
-        Some(key)
+        let seed = *self.tclk_rng_seed.as_ref()?;
+        let current_key = *self.device_link_key_ref(device_ieee);
+        for _ in 0..16 {
+            self.tclk_rng_counter = self.tclk_rng_counter.wrapping_add(1);
+            let mut material = [0u8; 14 + 52];
+            material[0..14].copy_from_slice(DOMAIN);
+            material[14..46].copy_from_slice(&seed);
+            material[46..54].copy_from_slice(&device_ieee.to_le_bytes());
+            material[54..62].copy_from_slice(&self.tclk_rng_counter.to_le_bytes());
+            material[62..66].copy_from_slice(&self.aps_frame_counter.to_le_bytes());
+            let key = aes_mmo_hash(&material);
+            material.zeroize();
+            let is_zero = bool::from(key.ct_eq(&[0u8; 16]));
+            let is_wk = bool::from(key.ct_eq(&ZIGBEE_ALLIANCE_09_KEY));
+            let is_same = bool::from(key.ct_eq(&current_key));
+            if !is_zero && !is_wk && !is_same {
+                return Some(key);
+            }
+        }
+        None
     }
 
     #[inline]
@@ -314,6 +419,13 @@ impl ZigbeeHost {
         mut new_tclk: [u8; 16],
     ) -> Result<Vec<u8>, HostError> {
         let res = (|| {
+            let current_key = self.device_link_key_ref(device_ieee);
+            let is_zero = bool::from(new_tclk.ct_eq(&[0u8; 16]));
+            let is_wk = bool::from(new_tclk.ct_eq(&ZIGBEE_ALLIANCE_09_KEY));
+            let is_same = bool::from(new_tclk.ct_eq(current_key));
+            if is_zero || is_wk || is_same {
+                return Err(HostError::ApsZcl(ApsZclError::Crypto(CcmError::AuthFailed)));
+            }
             let cmd = TransportLinkKeyCommand {
                 link_key: new_tclk,
                 dst_ieee: device_ieee,
@@ -357,7 +469,7 @@ impl ZigbeeHost {
         let (mut verified, promote_pending, mut confirm_status) = match cmd.key_type {
             REQUEST_KEY_TYPE_TC_LINK_KEY => {
                 let (candidate, is_pending) =
-                    if let Some((_, pending)) = self.pending_tclk_keys.get(&cmd.src_ieee) {
+                    if let Some((_, _, pending)) = self.pending_tclk_keys.get(&cmd.src_ieee) {
                         (Some(&**pending), true)
                     } else {
                         (self.device_custom_link_key_ref(cmd.src_ieee), false)
@@ -383,7 +495,7 @@ impl ZigbeeHost {
         };
 
         if promote_pending {
-            if let Some((_, promoted)) = self.pending_tclk_keys.remove(&cmd.src_ieee) {
+            if let Some((_, _, promoted)) = self.pending_tclk_keys.remove(&cmd.src_ieee) {
                 if let Some(rec) = self.ensure_device_entry_mut(cmd.src_ieee) {
                     if let Some(ref mut old_slot) = rec.link_key {
                         old_slot.zeroize();
@@ -399,6 +511,9 @@ impl ZigbeeHost {
                 }
             }
         }
+        if verified {
+            self.pending_join_timeouts.remove(&cmd.src_ieee);
+        }
 
         let confirm = ConfirmKeyCommand {
             status: confirm_status,
@@ -406,12 +521,15 @@ impl ZigbeeHost {
             dst_ieee: cmd.src_ieee,
         };
         let aps_cnt = self.shaper.alloc_aps_counter();
-        let frame = if let Some(tclk) = verified
-            .then(|| self.device_custom_link_key_ref(cmd.src_ieee).copied())
-            .flatten()
-        {
-            self.last_confirm_key = Some((src_short, aps_cnt));
-            let tclk = Zeroizing::new(tclk);
+        let has_entry = verified
+            || self.devices.contains_key(&cmd.src_ieee)
+            || self.install_code_keys.contains_key(&cmd.src_ieee)
+            || self.pending_tclk_keys.contains_key(&cmd.src_ieee);
+        let frame = if has_entry {
+            if verified {
+                self.last_confirm_key = Some((src_short, aps_cnt));
+            }
+            let tclk = Zeroizing::new(*self.device_link_key_ref(cmd.src_ieee));
             let aps_fc = self.alloc_aps_frame_counter()?;
             let aps_bytes =
                 build_confirm_key_aps(&confirm, aps_cnt, aps_fc, self.config.ext_addr, &tclk)?;
@@ -468,14 +586,7 @@ impl ZigbeeHost {
             now_us,
         );
         if !aps.security {
-            let allow_nwk_only_tclk = req.key_type == REQUEST_KEY_TYPE_TC_LINK_KEY
-                && self
-                    .device_custom_link_key_ref(aps_originator_ieee)
-                    .is_none()
-                && !self.join_uses_install_code_key;
-            if !allow_nwk_only_tclk {
-                return Err(HostError::ApsZcl(ApsZclError::SecurityNotEnabled));
-            }
+            return Err(HostError::ApsZcl(ApsZclError::SecurityNotEnabled));
         }
         if req.key_type == REQUEST_KEY_TYPE_TC_LINK_KEY {
             if self
@@ -485,8 +596,10 @@ impl ZigbeeHost {
                 if self.join_uses_install_code_key {
                     return Err(HostError::ApsZcl(ApsZclError::SecurityNotEnabled));
                 }
-                if self.short_to_ieee.get(&src_addr) != Some(&aps_originator_ieee)
-                    && !self.is_permit_join_open(now_us)
+                if !self.is_permit_join_open(now_us)
+                    && !self
+                        .pending_join_timeouts
+                        .contains_key(&aps_originator_ieee)
                 {
                     return Err(HostError::ApsZcl(ApsZclError::SecurityNotEnabled));
                 }
@@ -496,7 +609,7 @@ impl ZigbeeHost {
                 .device_custom_link_key_ref(aps_originator_ieee)
                 .is_some();
             let new_tclk = Zeroizing::new(
-                if let Some((_, staged)) = self.pending_tclk_keys.get(&aps_originator_ieee) {
+                if let Some((_, _, staged)) = self.pending_tclk_keys.get(&aps_originator_ieee) {
                     **staged
                 } else if let Some(generated) = self.generate_tclk(aps_originator_ieee) {
                     generated

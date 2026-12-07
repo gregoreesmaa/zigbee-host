@@ -40,11 +40,27 @@ const TAG_OUTGOING_APS_FC: u8 = 0x0A;
 const TAG_DEVICE_ENTRY: u8 = 0x10;
 const TAG_GP_KEY: u8 = 0x11;
 const TAG_GP_REPLAY: u8 = 0x12;
+const TAG_CRC32: u8 = 0xFE;
 
+/// Maximum number of device entries decoded from a [`CoordinatorSnapshot`].
+pub const MAX_SNAPSHOT_DEVICES: usize = crate::host::MAX_DEVICES;
 /// Maximum number of Green Power key entries decoded from a [`CoordinatorSnapshot`].
 pub const MAX_SNAPSHOT_GP_KEYS: usize = 32;
 /// Maximum number of Green Power replay counter entries decoded from a [`CoordinatorSnapshot`].
 pub const MAX_SNAPSHOT_GP_REPLAY: usize = 32;
+
+/// Compute IEEE 802.3 CRC-32 (`0xEDB88320` reflected polynomial).
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
 
 /// Errors returned by [`NvStore`] operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -416,6 +432,8 @@ pub fn snapshot_encoded_len(snap: &CoordinatorSnapshot) -> usize {
         let val_len = 13 + usize::from(entry.endpoint != 0);
         total += TLV_HEADER_LEN + val_len;
     }
+    // Trailing CRC-32 integrity TLV: tag(1) + len(2) + crc32(4).
+    total += TLV_HEADER_LEN + 4;
     total
 }
 
@@ -553,6 +571,8 @@ pub fn encode_snapshot_into(snap: &CoordinatorSnapshot, out: &mut [u8]) -> Resul
             pos += 13;
         }
     }
+    let crc = crc32_ieee(&out[..pos]);
+    write_tlv(out, &mut pos, TAG_CRC32, &crc.to_le_bytes());
     debug_assert_eq!(pos, needed);
     Ok(pos)
 }
@@ -587,7 +607,7 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<CoordinatorSnapshot, NvError> {
     let end = SNAPSHOT_HEADER_LEN
         .checked_add(payload_len)
         .ok_or(NvError::BackendError)?;
-    if bytes.len() < end {
+    if bytes.len() != end {
         return Err(NvError::BackendError);
     }
 
@@ -614,7 +634,7 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<CoordinatorSnapshot, NvError> {
         if end - scan < len {
             break;
         }
-        if tag == TAG_DEVICE_ENTRY && len >= 19 {
+        if tag == TAG_DEVICE_ENTRY && len >= 19 && est_devs < MAX_SNAPSHOT_DEVICES {
             est_devs += 1;
         } else if tag == TAG_GP_KEY && est_gp_keys < MAX_SNAPSHOT_GP_KEYS {
             est_gp_keys += 1;
@@ -629,6 +649,7 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<CoordinatorSnapshot, NvError> {
 
     let mut pos = SNAPSHOT_HEADER_LEN;
     while pos < end {
+        let tlv_start = pos;
         if end - pos < TLV_HEADER_LEN {
             return Err(NvError::BackendError);
         }
@@ -723,18 +744,20 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<CoordinatorSnapshot, NvError> {
                 } else {
                     (incoming_nwk_fc > 0, incoming_aps_fc > 0, false, true, None)
                 };
-                devices.push(DeviceSnapshotEntry {
-                    ieee_addr: u64::from_le_bytes(ieee),
-                    short_addr,
-                    incoming_nwk_fc,
-                    incoming_aps_fc,
-                    link_key,
-                    has_nwk_fc,
-                    has_aps_fc,
-                    is_end_device,
-                    rx_on_when_idle,
-                    end_device_timeout_idx,
-                });
+                if devices.len() < MAX_SNAPSHOT_DEVICES {
+                    devices.push(DeviceSnapshotEntry {
+                        ieee_addr: u64::from_le_bytes(ieee),
+                        short_addr,
+                        incoming_nwk_fc,
+                        incoming_aps_fc,
+                        link_key,
+                        has_nwk_fc,
+                        has_aps_fc,
+                        is_end_device,
+                        rx_on_when_idle,
+                        end_device_timeout_idx,
+                    });
+                }
             }
             TAG_GP_KEY if matches!(len, 25 | 26 | 29 | 30) => {
                 if gp_keys.len() < MAX_SNAPSHOT_GP_KEYS {
@@ -780,21 +803,34 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<CoordinatorSnapshot, NvError> {
                     });
                 }
             }
+            TAG_CRC32 if len == 4 => {
+                let stored_crc = u32::from_le_bytes([val[0], val[1], val[2], val[3]]);
+                let computed_crc = crc32_ieee(&bytes[..tlv_start]);
+                if stored_crc != computed_crc {
+                    return Err(NvError::BackendError);
+                }
+            }
             // Reject known scalar/fixed-size tags with wrong lengths; skip unknown future tags.
             TAG_PAN_ID | TAG_EXTENDED_PAN_ID | TAG_EXT_ADDR | TAG_CHANNEL | TAG_NWK_UPDATE_ID
             | TAG_NWK_KEY | TAG_NWK_KEY_SEQ | TAG_OUTGOING_NWK_FC | TAG_TC_LINK_KEY
-            | TAG_OUTGOING_APS_FC | TAG_GP_KEY | TAG_GP_REPLAY => {
+            | TAG_OUTGOING_APS_FC | TAG_GP_KEY | TAG_GP_REPLAY | TAG_CRC32 => {
                 return Err(NvError::BackendError)
             }
             _ => {}
         }
     }
 
+    let pan_id = pan_id.ok_or(NvError::BackendError)?;
+    let channel = channel.ok_or(NvError::BackendError)?;
+    if pan_id == 0xFFFF || !matches!(channel, 11..=26) {
+        return Err(NvError::BackendError);
+    }
+
     Ok(CoordinatorSnapshot {
-        pan_id: pan_id.ok_or(NvError::BackendError)?,
+        pan_id,
         extended_pan_id: extended_pan_id.ok_or(NvError::BackendError)?,
         ext_addr: ext_addr.ok_or(NvError::BackendError)?,
-        channel: channel.ok_or(NvError::BackendError)?,
+        channel,
         nwk_update_id,
         network_key: *network_key.ok_or(NvError::BackendError)?,
         network_key_seq_num,

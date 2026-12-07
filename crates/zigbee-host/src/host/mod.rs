@@ -362,7 +362,7 @@ impl ZigbeeHostConfig {
             compact_unicast_nonce: false,
             tclk_rng_seed: None,
             mtorr_period_us: None,
-            allow_rejoins_with_well_known_key: true,
+            allow_rejoins_with_well_known_key: false,
             passive_ack_retries: 0,
             tc_require_key_exchange: true,
             allow_unauthenticated_mac_disassoc: false,
@@ -522,12 +522,35 @@ pub(in crate::host) const APS_FRAG_MAX_PAYLOAD: usize = 256;
 /// APS fragmentation reassembly TTL (8 s, matching `apscAckWaitDuration * (1 + apscMaxFrameRetries)`).
 pub(in crate::host) const APS_FRAG_TTL_US: u64 = 8_000_000;
 
+/// BDB `bdbTrustCenterNodeJoinTimeout` (`13-0402-13` §10.2.5 / Table 5: 15 seconds).
+pub(in crate::host) const BDB_TC_NODE_JOIN_TIMEOUT_US: u64 = 15_000_000;
+
+/// Active unsecured join awaiting BDB TCLK exchange (`Request-Key` -> `Verify-Key`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::host) struct PendingJoinTimeout {
+    pub(in crate::host) parent_short: u16,
+    pub(in crate::host) device_short: u16,
+    pub(in crate::host) deadline_us: u64,
+}
+
+/// Relayed NWK broadcast queued for pseudo-random `0..=64_000` us jitter (`05-3474-23` §3.6.6).
+pub(in crate::host) struct DelayedBroadcastRelay {
+    pub(in crate::host) src_addr: u16,
+    pub(in crate::host) nwk_seq: u8,
+    pub(in crate::host) frame: Vec<u8>,
+    pub(in crate::host) due_us: u64,
+}
+
 pub(in crate::host) struct ApsFragSlot {
     pub(in crate::host) in_use: bool,
     pub(in crate::host) src_addr: u16,
     pub(in crate::host) aps_counter: u8,
     pub(in crate::host) security: bool,
     pub(in crate::host) originator_ieee: u64,
+    pub(in crate::host) dst_endpoint: Option<u8>,
+    pub(in crate::host) src_endpoint: Option<u8>,
+    pub(in crate::host) cluster_id: Option<u16>,
+    pub(in crate::host) profile_id: Option<u16>,
     pub(in crate::host) total_blocks: u8,
     pub(in crate::host) next_expected_block: u8,
     pub(in crate::host) buf: [u8; APS_FRAG_MAX_PAYLOAD],
@@ -543,6 +566,10 @@ impl ApsFragSlot {
             aps_counter: 0,
             security: false,
             originator_ieee: 0,
+            dst_endpoint: None,
+            src_endpoint: None,
+            cluster_id: None,
+            profile_id: None,
             total_blocks: 0,
             next_expected_block: 0,
             buf: [0u8; APS_FRAG_MAX_PAYLOAD],
@@ -559,6 +586,10 @@ impl ApsFragSlot {
         self.aps_counter = 0;
         self.security = false;
         self.originator_ieee = 0;
+        self.dst_endpoint = None;
+        self.src_endpoint = None;
+        self.cluster_id = None;
+        self.profile_id = None;
         self.total_blocks = 0;
         self.next_expected_block = 0;
         self.len = 0;
@@ -573,6 +604,7 @@ impl Drop for ApsFragSlot {
 }
 
 pub(in crate::host) struct PendingBroadcastPassiveAck {
+    pub(in crate::host) src_addr: u16,
     pub(in crate::host) nwk_seq: u8,
     pub(in crate::host) frame: Vec<u8>,
     pub(in crate::host) retries_left: u8,
@@ -659,6 +691,8 @@ pub struct ZigbeeHost {
     unsecured_rejoin_last_us: FxHashMap<u64, u64>,
     unsecured_rejoin_window_start_us: u64,
     unsecured_rejoin_window_count: u8,
+    denied_assoc_window_start_us: u64,
+    denied_assoc_window_count: u8,
     addr_table_dirty: bool,
     rx_fc_dirty: bool,
     indirect_tx_queue: FxHashMap<u64, VecDeque<IndirectTxEntry>>,
@@ -672,8 +706,9 @@ pub struct ZigbeeHost {
     end_device_timeouts: FxHashMap<u16, u8>,
     sleepy_neighbors: BTreeSet<u16>,
     install_code_keys: FxHashMap<u64, Zeroizing<[u8; 16]>>,
-    pending_tclk_keys: FxHashMap<u64, (u32, Zeroizing<[u8; 16]>)>,
+    pending_tclk_keys: FxHashMap<u64, (u32, u64, Zeroizing<[u8; 16]>)>,
     pending_tclk_seq: u32,
+    pending_join_timeouts: FxHashMap<u64, PendingJoinTimeout>,
     tclk_cipher_cache: Box<[Option<(u64, Aes128)>; TCLK_CIPHER_CACHE_CAP]>,
     tclk_cipher_cache_next: u8,
     tclk_rng_seed: Option<[u8; 32]>,
@@ -682,6 +717,7 @@ pub struct ZigbeeHost {
     join_uses_install_code_key: bool,
     restored_children_need_rebase: bool,
     end_device_children: Vec<u64>,
+    child_keepalive_received: BTreeSet<u64>,
     current_end_device_children: u8,
     aged_out_children: Vec<u64>,
     next_router_short: u16,
@@ -704,11 +740,13 @@ pub struct ZigbeeHost {
     aps_tx_failures: Vec<(u16, u8)>,
     aps_frag_slots: Box<[ApsFragSlot; APS_FRAG_MAX_SLOTS]>,
     pending_passive_acks: Vec<PendingBroadcastPassiveAck>,
+    delayed_broadcast_relays: Vec<DelayedBroadcastRelay>,
     tclk_diag_ring: [TclkDiagEvent; TCLK_DIAG_RING_CAP],
     tclk_diag_head: u8,
     tclk_diag_count: u8,
     tclk_diag_total: u16,
     last_confirm_key: Option<(u16, u8)>,
+    last_device_left_flags: (bool, bool),
 }
 
 impl Drop for ZigbeeHost {
@@ -750,6 +788,8 @@ impl ZigbeeHost {
             unsecured_rejoin_last_us: FxHashMap::default(),
             unsecured_rejoin_window_start_us: 0,
             unsecured_rejoin_window_count: 0,
+            denied_assoc_window_start_us: 0,
+            denied_assoc_window_count: 0,
             addr_table_dirty: false,
             rx_fc_dirty: false,
             indirect_tx_queue: FxHashMap::default(),
@@ -765,6 +805,7 @@ impl ZigbeeHost {
             install_code_keys: FxHashMap::default(),
             pending_tclk_keys: FxHashMap::default(),
             pending_tclk_seq: 0,
+            pending_join_timeouts: FxHashMap::default(),
             tclk_cipher_cache: Box::new(core::array::from_fn(|_| None)),
             tclk_cipher_cache_next: 0,
             tclk_rng_seed,
@@ -773,6 +814,7 @@ impl ZigbeeHost {
             join_uses_install_code_key: false,
             restored_children_need_rebase: false,
             end_device_children: Vec::new(),
+            child_keepalive_received: BTreeSet::new(),
             current_end_device_children: 0,
             aged_out_children: Vec::new(),
             next_router_short: 0x1000,
@@ -800,11 +842,13 @@ impl ZigbeeHost {
                 ApsFragSlot::empty(),
             ]),
             pending_passive_acks: Vec::new(),
+            delayed_broadcast_relays: Vec::new(),
             tclk_diag_ring: [TclkDiagEvent::default(); TCLK_DIAG_RING_CAP],
             tclk_diag_head: 0,
             tclk_diag_count: 0,
             tclk_diag_total: 0,
             last_confirm_key: None,
+            last_device_left_flags: (false, false),
         }
     }
 
@@ -868,10 +912,11 @@ impl ZigbeeHost {
                 .devices
                 .iter()
                 .filter(|(_, rec)| rec.short_addr == SHORT_ADDR_UNKNOWN && rec.link_key.is_none())
-                .min_by_key(|(_, rec)| rec.last_seen_seq)
+                .max_by_key(|(_, rec)| seq.wrapping_sub(rec.last_seen_seq))
                 .map(|(&k, _)| k);
             let evict_ieee = evict_ieee?;
             self.devices.remove(&evict_ieee);
+            self.prev_nwk_incoming_fc.remove(&evict_ieee);
             self.pending_tclk_keys.remove(&evict_ieee);
         }
         let rec = self.devices.entry(ieee).or_default();
@@ -1100,7 +1145,7 @@ impl ZigbeeHost {
             self.short_to_ieee.remove(&old_short);
         }
         if self.rejoin_poll_aliases.remove(&short_addr).is_some()
-            && !self.indirect_tx_queue.contains_key(&device_ieee)
+            && (evicted_short.is_some() || !self.indirect_tx_queue.contains_key(&device_ieee))
         {
             let frame = self.encode_spinel_remove(
                 SpinelProp::MacSrcMatchShortEntries,
@@ -1122,7 +1167,7 @@ impl ZigbeeHost {
                     self.devices.remove(&old_ieee);
                 }
                 self.neighbors.remove(short_addr);
-                self.source_routes.remove(short_addr);
+                self.source_routes.invalidate_addr(short_addr);
                 self.neighbor_link_costs.remove(&short_addr);
                 self.end_device_timeouts.remove(&short_addr);
                 self.sleepy_neighbors.remove(&short_addr);
@@ -1140,7 +1185,7 @@ impl ZigbeeHost {
         }
         if let Some(old_short) = evicted_short {
             self.neighbors.remove(old_short);
-            self.source_routes.remove(old_short);
+            self.source_routes.invalidate_addr(old_short);
             self.neighbor_link_costs.remove(&old_short);
             self.end_device_timeouts.remove(&old_short);
             self.sleepy_neighbors.remove(&old_short);
@@ -1196,6 +1241,7 @@ impl ZigbeeHost {
     pub fn tick_with(&mut self, now_us: u64, mut emit: impl FnMut(&[u8])) {
         self.last_tick_us = self.last_tick_us.max(now_us);
         self.rebase_restored_children(now_us);
+        self.tick_tclk_timeouts(now_us);
         if !self.end_device_children.is_empty() && now_us >= self.next_child_aging_due_us {
             self.tick_child_aging(now_us);
         }
@@ -1348,6 +1394,29 @@ impl ZigbeeHost {
         while let Some(imm) = self.immediate_tx.pop_front() {
             emit(&imm);
         }
+        // Drain jittered NWK broadcast relays (`05-3474-23` §3.6.6 `nwkcMaxBroadcastJitter` = 64 ms).
+        let mut r_idx = 0usize;
+        while r_idx < self.delayed_broadcast_relays.len() {
+            if now_us >= self.delayed_broadcast_relays[r_idx].due_us {
+                let relay = self.delayed_broadcast_relays.remove(r_idx);
+                emit(&relay.frame);
+                if self.config.passive_ack_retries > 0 {
+                    if self.pending_passive_acks.len() >= crate::storm_shaper::BTT_MAX_ACTIVE {
+                        self.pending_passive_acks.remove(0);
+                    }
+                    self.pending_passive_acks.push(PendingBroadcastPassiveAck {
+                        src_addr: relay.src_addr,
+                        nwk_seq: relay.nwk_seq,
+                        frame: relay.frame,
+                        retries_left: self.config.passive_ack_retries,
+                        next_retry_us: now_us
+                            .saturating_add(crate::nwk::NWK_PASSIVE_ACK_TIMEOUT_US),
+                    });
+                }
+                continue;
+            }
+            r_idx += 1;
+        }
         // Drain NWK broadcast passive-ACK retries (`05-3474-23` §3.6.6, `nwkPassiveAckTimeout` = 500 ms).
         let mut idx = 0usize;
         while idx < self.pending_passive_acks.len() {
@@ -1376,6 +1445,11 @@ impl ZigbeeHost {
     /// Return current `bdbTrustCenterRequireKeyExchange` policy flag.
     pub const fn tc_require_key_exchange(&self) -> bool {
         self.config.tc_require_key_exchange
+    }
+
+    /// Return `(request, remove_children)` flags from the most recent [`HostEvent::DeviceLeft`].
+    pub const fn last_device_left_flags(&self) -> (bool, bool) {
+        self.last_device_left_flags
     }
 
     /// Advance the host state machine to `now_us` and return all Spinel `IID 1` frames
@@ -1470,15 +1544,17 @@ impl ZigbeeHost {
         }
         self.pending_rejoin_sleepy.remove(&device_ieee);
         self.pending_tc_rejoin_fc_reset.remove(&device_ieee);
+        self.pending_join_timeouts.remove(&device_ieee);
         self.clear_aged_out_child(device_ieee);
-        let mapped_short = self
-            .devices
-            .remove(&device_ieee)
-            .and_then(|rec| rec.short_opt());
+        let removed_rec = self.devices.remove(&device_ieee);
+        if removed_rec.is_some() {
+            self.addr_table_dirty = true;
+        }
+        let mapped_short = removed_rec.and_then(|rec| rec.short_opt());
         if let Some(s) = mapped_short {
             self.addr_table_dirty = true;
             self.short_to_ieee.remove(&s);
-            self.source_routes.remove(s);
+            self.source_routes.invalidate_addr(s);
             self.neighbors.remove(s);
             self.neighbor_link_costs.remove(&s);
             self.end_device_timeouts.remove(&s);
@@ -1495,7 +1571,7 @@ impl ZigbeeHost {
             if self.short_to_ieee.remove(&short_addr).is_some() {
                 self.addr_table_dirty = true;
             }
-            self.source_routes.remove(short_addr);
+            self.source_routes.invalidate_addr(short_addr);
             self.neighbors.remove(short_addr);
             self.neighbor_link_costs.remove(&short_addr);
             self.end_device_timeouts.remove(&short_addr);
@@ -1506,7 +1582,9 @@ impl ZigbeeHost {
         self.prev_nwk_incoming_fc.remove(&device_ieee);
         self.pending_tclk_keys.remove(&device_ieee);
         self.invalidate_tclk_cipher_cache(device_ieee);
-        self.remove_end_device_child(device_ieee);
+        if self.remove_end_device_child(device_ieee) {
+            self.addr_table_dirty = true;
+        }
     }
 
     fn alloc_router_short_addr(&mut self) -> Option<u16> {

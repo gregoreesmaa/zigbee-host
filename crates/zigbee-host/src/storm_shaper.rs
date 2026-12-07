@@ -1684,7 +1684,7 @@ impl StormShaper {
                         true,
                     );
                     if ack_request {
-                        self.unicast_queue[idx].aps_counter = self.alloc_aps_counter();
+                        self.unicast_queue[idx].aps_counter = self.alloc_aps_counter_for(dst_addr);
                     }
                 }
                 self.unicast_queue[idx].payload = payload;
@@ -1730,7 +1730,7 @@ impl StormShaper {
         if self.unicast_queue.len() >= self.config.max_unicast_queue {
             return None;
         }
-        let aps_counter = self.alloc_aps_counter();
+        let aps_counter = self.alloc_aps_counter_for(dst_addr);
         self.unicast_queue.push_back(UnicastTx {
             dst_addr,
             dst_ep,
@@ -2879,7 +2879,7 @@ impl StormShaper {
                 if let Some(idx) = best_idx {
                     let dst_addr = self.pending_verifications[idx].dst_addr;
                     let tsn = self.alloc_zcl_tsn();
-                    let aps_counter = self.alloc_aps_counter();
+                    let aps_counter = self.alloc_aps_counter_for(dst_addr);
                     self.pending_verifications[idx].probe_sent = true;
                     self.pending_verifications[idx].probe_sent_at_us = now_us;
                     self.pending_verifications[idx].probe_aps_counter = Some(aps_counter);
@@ -3340,6 +3340,24 @@ impl StormShaper {
         let c = self.next_aps_counter;
         self.next_aps_counter = self.next_aps_counter.wrapping_add(1);
         c
+    }
+
+    /// Allocate an APS counter for `dst_addr` that does not collide with any currently
+    /// in-flight or queued unicast to `dst_addr` (probing up to 256 values).
+    fn alloc_aps_counter_for(&mut self, dst_addr: u16) -> u8 {
+        for _ in 0..256 {
+            let c = self.next_aps_counter;
+            self.next_aps_counter = self.next_aps_counter.wrapping_add(1);
+            let busy = self.in_flight.contains_key(&(dst_addr, c))
+                || self
+                    .unicast_queue
+                    .iter()
+                    .any(|u| u.dst_addr == dst_addr && u.aps_counter == c);
+            if !busy {
+                return c;
+            }
+        }
+        self.alloc_aps_counter()
     }
 
     /// Allocate the next monotonic ZCL transaction sequence number.

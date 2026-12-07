@@ -193,8 +193,15 @@ fn verify_key_app_link_key_returns_illegal_request_0xa3() {
     let (_nwk, aps_bytes) = decode_outgoing_nwk_aps(&confirm_spinel);
     let (aps_hdr, hdr_len) = ApsHeader::parse(&aps_bytes).expect("APS header");
     assert_eq!(aps_hdr.frame_type, ApsFrameType::Command);
-    assert!(!aps_hdr.security);
-    let confirm = ConfirmKeyCommand::parse(&aps_bytes[hdr_len..]).expect("Confirm-Key");
+    assert!(aps_hdr.security);
+    let (_, confirm_plain) = zigbee_host::decrypt_aps_command_payload(
+        &aps_bytes,
+        hdr_len,
+        &zigbee_host::ZIGBEE_ALLIANCE_09_KEY,
+        Some(COORD_IEEE),
+    )
+    .expect("Confirm-Key decrypts");
+    let confirm = ConfirmKeyCommand::parse(&confirm_plain).expect("Confirm-Key");
     assert_eq!(
         confirm.status, APS_STATUS_ILLEGAL_REQUEST,
         "05-3474-23 §4.4.7.2.3 step 2 (p. 448): App Link Key (0x03) on TC MUST return 0xA3 ILLEGAL_REQUEST"
@@ -223,8 +230,16 @@ fn verify_key_app_link_key_returns_illegal_request_0xa3() {
     let tx_frames = host.tick(1_000_000);
     assert_eq!(tx_frames.len(), 1);
     let (_nwk2, aps_bytes2) = decode_outgoing_nwk_aps(&tx_frames[0]);
-    let (_aps_hdr2, hdr_len2) = ApsHeader::parse(&aps_bytes2).expect("APS header");
-    let confirm2 = ConfirmKeyCommand::parse(&aps_bytes2[hdr_len2..]).expect("Confirm-Key");
+    let (aps_hdr2, hdr_len2) = ApsHeader::parse(&aps_bytes2).expect("APS header");
+    assert!(aps_hdr2.security);
+    let (_, confirm2_plain) = zigbee_host::decrypt_aps_command_payload(
+        &aps_bytes2,
+        hdr_len2,
+        &zigbee_host::ZIGBEE_ALLIANCE_09_KEY,
+        Some(COORD_IEEE),
+    )
+    .expect("Confirm-Key 2 decrypts");
+    let confirm2 = ConfirmKeyCommand::parse(&confirm2_plain).expect("Confirm-Key");
     assert_eq!(confirm2.status, APS_STATUS_ILLEGAL_REQUEST);
     assert_eq!(confirm2.key_type, STANDARD_KEY_TYPE_APP_LINK_KEY);
     assert_eq!(confirm2.dst_ieee, DEVICE_IEEE);
@@ -253,8 +268,15 @@ fn verify_key_unknown_or_reserved_key_type_returns_not_supported_0xaa() {
         let (_nwk, aps_bytes) = decode_outgoing_nwk_aps(&confirm_spinel);
         let (aps_hdr, hdr_len) = ApsHeader::parse(&aps_bytes).expect("APS header");
         assert_eq!(aps_hdr.frame_type, ApsFrameType::Command);
-        assert!(!aps_hdr.security);
-        let confirm = ConfirmKeyCommand::parse(&aps_bytes[hdr_len..]).expect("Confirm-Key");
+        assert!(aps_hdr.security);
+        let (_, confirm_plain) = zigbee_host::decrypt_aps_command_payload(
+            &aps_bytes,
+            hdr_len,
+            &zigbee_host::ZIGBEE_ALLIANCE_09_KEY,
+            Some(COORD_IEEE),
+        )
+        .expect("Confirm-Key decrypts");
+        let confirm = ConfirmKeyCommand::parse(&confirm_plain).expect("Confirm-Key");
         assert_eq!(
             confirm.status, APS_STATUS_NOT_SUPPORTED,
             "05-3474-23 §4.4.7.2.3 step 3 (p. 448): key_type=0x{bad_key_type:02X} MUST return 0xAA NOT_SUPPORTED"

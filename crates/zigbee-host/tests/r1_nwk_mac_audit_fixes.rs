@@ -17,9 +17,9 @@ use zigbee_host::{
     decrypt_nwk_frame, encrypt_nwk_frame, parse_leave_cmd, parse_route_reply_cmd, ApsDeliveryMode,
     ApsFrameType, ApsHeader, DeviceAnnce, EndDeviceTimeoutReqCmd, HostError, HostEvent,
     NwkAuxSecHeader, NwkDiscoverRoute, NwkError, NwkFrameControl, NwkFrameType, NwkHeader,
-    RejoinRequestCmd, RouteRequestCmd, ZigbeeHost, ZigbeeHostConfig,
-    ED_TIMEOUT_STATUS_UNSUPPORTED_FEATURE, MAC_ASSOC_STATUS_SUCCESS, MAC_CMD_ASSOCIATION_REQUEST,
-    MAC_CMD_DATA_REQUEST, MAC_CMD_DISASSOCIATION_NOTIFICATION, NWK_CMD_END_DEVICE_TIMEOUT_REQ,
+    RejoinRequestCmd, RouteRequestCmd, ZigbeeHost, ZigbeeHostConfig, MAC_ASSOC_STATUS_SUCCESS,
+    MAC_CMD_ASSOCIATION_REQUEST, MAC_CMD_DATA_REQUEST, MAC_CMD_DISASSOCIATION_NOTIFICATION,
+    NWK_CMD_END_DEVICE_TIMEOUT_REQ,
 };
 
 const PAN_ID: u16 = 0x1A62;
@@ -777,7 +777,7 @@ fn child_aging_ticks_without_link_status_and_aged_out_leave_is_radius_1_once() {
         "aging out a child with empty indirect_tx_queue must not emit spurious MacSrcMatch remove frames"
     );
 
-    // Aged-out child sending 0x0B MUST NOT be re-admitted (receives UNSUPPORTED_FEATURE = 0x02).
+    // Aged-out child sending 0x0B MUST NOT be re-admitted and is silently dropped per §3.6.10.2 step 2.
     let ed_rx2 = build_secured_nwk_rx(
         sed_short,
         sed_short,
@@ -793,14 +793,7 @@ fn child_aging_ticks_without_link_status_and_aged_out_leave_is_radius_1_once() {
     );
     host.handle_spinel_rx(&ed_rx2, 13_500_000).unwrap();
     let rsp_raw = extract_stream_raw_payloads(&host.tick(13_500_000));
-    assert_eq!(rsp_raw.len(), 1);
-    let dec_rsp = decrypt_nwk_frame(
-        parse_frame(&rsp_raw[0]).unwrap().payload,
-        &NWK_KEY,
-        Some(COORD_IEEE),
-    )
-    .unwrap();
-    assert_eq!(dec_rsp.payload[1], ED_TIMEOUT_STATUS_UNSUPPORTED_FEATURE);
+    assert!(rsp_raw.is_empty());
     assert!(host.neighbors().get(sed_short).is_none());
 
     // Poll 1 enqueues NWK Leave with radius = 1; Poll 2 dequeues it and clears aged_out_children.
@@ -824,9 +817,9 @@ fn child_aging_ticks_without_link_status_and_aged_out_leave_is_radius_1_once() {
     let leave = parse_leave_cmd(&dec_leave.payload).unwrap();
     assert!(leave.request && leave.rejoin && !leave.remove_children);
 
-    // Poll 3 does NOT re-enqueue another Leave because aged_out_children was cleared on Poll 2.
+    // Poll 3 for unknown/absent-neighbor SED continues to enqueue Leave(request=1, rejoin=1) per §3.6.10.4.
     host.handle_spinel_rx(&poll_short, 14_400_000).unwrap();
-    assert_eq!(host.indirect_tx_len(sed_ieee), 0);
+    assert_eq!(host.indirect_tx_len(sed_ieee), 1);
 }
 
 /// S10 #3 (part 1): Multi-hop `nwk_header.src_ieee` must NEVER overwrite an existing
