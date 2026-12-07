@@ -32,7 +32,8 @@ use crate::nwk::{
     NwkDiscoverRoute, NwkError, NwkFrameControl, NwkFrameType, NwkHeader, RejoinResponseCmd,
     SourceRouteSubframe, ZigbeeKeyType, NWK_CMD_END_DEVICE_TIMEOUT_REQ, NWK_CMD_LEAVE,
     NWK_CMD_LINK_STATUS, NWK_CMD_NETWORK_STATUS, NWK_CMD_REJOIN_REQUEST, NWK_CMD_ROUTE_RECORD,
-    NWK_CMD_ROUTE_REQUEST, NWK_STATUS_NO_ROUTE_AVAILABLE,
+    NWK_CMD_ROUTE_REPLY, NWK_CMD_ROUTE_REQUEST, NWK_STATUS_LINK_FAILURE,
+    NWK_STATUS_SOURCE_ROUTE_FAILURE,
 };
 
 impl ZigbeeHost {
@@ -203,9 +204,14 @@ impl ZigbeeHost {
                 && src_addr != COORDINATOR_SHORT_ADDR
                 && src_addr < 0xFFF8
             {
+                let status_code = if nwk_header.frame_ctrl.source_route {
+                    NWK_STATUS_SOURCE_ROUTE_FAILURE
+                } else {
+                    NWK_STATUS_LINK_FAILURE
+                };
                 let status_bytes = build_network_status_cmd(&NetworkStatusCmd {
-                    status_code: NWK_STATUS_NO_ROUTE_AVAILABLE,
-                    target_addr: nwk_header.dst_addr,
+                    status_code,
+                    target_addr: Some(nwk_header.dst_addr),
                 });
                 let mac_dst = match mac.prefix.src_addr {
                     Addr::Short(s) => s,
@@ -239,7 +245,9 @@ impl ZigbeeHost {
             if mac.prefix.src_addr == Addr::Short(src_addr)
                 && self.neighbors.get(src_addr).is_some()
             {
-                self.neighbors.touch_with_lqi(
+                // Per 05-3474-23 §3.6.4.4.2, neighbor `age` resets ONLY on Link Status (0x08),
+                // not arbitrary data/command frames.
+                self.neighbors.touch_activity_with_lqi(
                     src_addr,
                     now_us,
                     rx_lqi.map(|l| (lqi_to_link_cost(l), l)),
@@ -278,6 +286,14 @@ impl ZigbeeHost {
                         mac.prefix.src_addr,
                         nwk_payload,
                         incoming_cost,
+                        now_us,
+                    )?;
+                }
+                NWK_CMD_ROUTE_REPLY => {
+                    self.handle_nwk_route_reply_rx(
+                        &nwk_header,
+                        mac.prefix.src_addr,
+                        nwk_payload,
                         now_us,
                     )?;
                 }

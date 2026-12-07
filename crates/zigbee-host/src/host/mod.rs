@@ -244,6 +244,11 @@ pub struct ZigbeeHostConfig {
     /// APS `Request-Key(TCLK = 0x04)` arrives without a pre-staged entry in `pending_tclk_keys`.
     /// Default: `None` (caller must stage keys via [`ZigbeeHost::register_pending_tclk`]).
     pub tclk_rng_seed: Option<[u8; 32]>,
+    /// Optional periodic concentrator Many-to-One Route Request (`MTORR`) discovery interval in
+    /// microseconds (`05-3474-23` §3.6.4.5.1 / `nwkConcentratorDiscoveryTime`, e.g.,
+    /// `Some(DEFAULT_MTORR_PERIOD_US)` for 60 s). `None` (default) disables automatic periodic
+    /// `MTORR` in [`ZigbeeHost::tick`]; `Some(0)` is also treated as disabled.
+    pub mtorr_period_us: Option<u64>,
     pub shaper: StormShaperConfig,
 }
 
@@ -269,6 +274,7 @@ impl core::fmt::Debug for ZigbeeHostConfig {
                     "None"
                 },
             )
+            .field("mtorr_period_us", &self.mtorr_period_us)
             .field("shaper", &self.shaper)
             .finish()
     }
@@ -299,6 +305,7 @@ impl ZigbeeHostConfig {
             nwk_update_id: 0,
             compact_unicast_nonce: false,
             tclk_rng_seed: None,
+            mtorr_period_us: None,
             shaper: StormShaperConfig::default(),
         }
     }
@@ -534,6 +541,7 @@ pub struct ZigbeeHost {
     next_link_status_due_us: Option<u64>,
     last_beacon_tx_us: Option<u64>,
     last_failover_mtorr_us: Option<u64>,
+    next_mtorr_due_us: Option<u64>,
     last_tick_us: u64,
     immediate_tx: VecDeque<Vec<u8>>,
     scheduled_scratch: Vec<HostScheduledTx>,
@@ -619,6 +627,7 @@ impl ZigbeeHost {
             next_link_status_due_us: None,
             last_beacon_tx_us: None,
             last_failover_mtorr_us: None,
+            next_mtorr_due_us: None,
             last_tick_us: 0,
             immediate_tx: VecDeque::new(),
             scheduled_scratch: Vec::new(),
@@ -987,6 +996,9 @@ impl ZigbeeHost {
         self.rebase_restored_children(now_us);
         if self.periodic_link_status_enabled {
             self.tick_link_status(now_us);
+        }
+        if self.config.mtorr_period_us.is_some_and(|p| p > 0) {
+            self.tick_mtorr(now_us);
         }
         let mut scheduled = core::mem::take(&mut self.scheduled_scratch);
         scheduled.clear();
