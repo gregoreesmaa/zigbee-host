@@ -17,7 +17,7 @@ use crate::aps_zcl::{
     ZDO_NODE_DESC_RSP, ZDO_NWK_ADDR_REQ, ZDO_NWK_ADDR_RSP, ZDO_PARENT_ANNCE, ZDO_PARENT_ANNCE_RSP,
     ZDO_POWER_DESC_REQ, ZDO_POWER_DESC_RSP, ZDO_SIMPLE_DESC_REQ, ZDO_SIMPLE_DESC_RSP,
     ZDO_STATUS_DEVICE_NOT_FOUND, ZDO_STATUS_INVALID_EP, ZDO_STATUS_INV_REQUESTTYPE,
-    ZDO_STATUS_NOT_ACTIVE, ZDO_STATUS_SUCCESS,
+    ZDO_STATUS_NOT_ACTIVE, ZDO_STATUS_NOT_SUPPORTED, ZDO_STATUS_NO_DESCRIPTOR, ZDO_STATUS_SUCCESS,
 };
 use crate::fxhash::insertion_sort_by_key;
 use crate::host::bdb_13_0402::sec10_tclk::DIAG_NODE_DESC_REQ0;
@@ -101,6 +101,8 @@ impl ZigbeeHost {
         lqi: u8,
     ) -> Result<Option<(HostEvent, Option<RxApsMeta>)>, HostError> {
         let src_addr = nwk_header.src_addr;
+        let is_broadcast =
+            nwk_header.dst_addr >= 0xFFF8 || aps.delivery_mode == ApsDeliveryMode::Broadcast;
         match aps.cluster_id {
             Some(ZDO_DEVICE_ANNCE) => {
                 let annce = DeviceAnnce::parse(aps_payload)?;
@@ -111,6 +113,16 @@ impl ZigbeeHost {
                     || annce.ieee_addr == u64::MAX
                 {
                     return Ok(Some((HostEvent::IgnoredMacFrame(FrameType::Data), None)));
+                }
+                if let Some(old_short) = self
+                    .ieee_to_short(annce.ieee_addr)
+                    .filter(|&s| s != annce.nwk_addr)
+                {
+                    self.neighbors.remove(old_short);
+                    self.neighbor_link_costs.remove(&old_short);
+                    self.sleepy_neighbors.remove(&old_short);
+                    self.end_device_timeouts.remove(&old_short);
+                    self.source_routes.invalidate_addr(old_short);
                 }
                 self.bind_short_to_ieee(annce.nwk_addr, annce.ieee_addr);
                 let mut child_state_changed = false;
@@ -215,6 +227,34 @@ impl ZigbeeHost {
                         },
                         None,
                     )));
+                } else if !is_broadcast {
+                    let status = self.zdo_non_coord_desc_status(nwk_addr);
+                    let replied = self.build_zdo_reply_spinel(
+                        src_addr,
+                        ZDO_NODE_DESC_RSP,
+                        now_us,
+                        |_, buf| {
+                            if buf.len() < 4 {
+                                return Err(ApsZclError::BufferTooSmall);
+                            }
+                            buf[0] = tsn;
+                            buf[1] = status;
+                            buf[2..4].copy_from_slice(&nwk_addr.to_le_bytes());
+                            Ok(4)
+                        },
+                    );
+                    return Ok(Some((
+                        if replied {
+                            HostEvent::ZdoRequestReplied {
+                                src_addr,
+                                cluster_id: ZDO_NODE_DESC_REQ,
+                                tsn,
+                            }
+                        } else {
+                            HostEvent::IgnoredMacFrame(FrameType::Data)
+                        },
+                        None,
+                    )));
                 }
             }
             Some(ZDO_ACTIVE_EP_REQ) => {
@@ -246,6 +286,26 @@ impl ZigbeeHost {
                                 buf,
                             )
                         },
+                    );
+                    return Ok(Some((
+                        if replied {
+                            HostEvent::ZdoRequestReplied {
+                                src_addr,
+                                cluster_id: ZDO_ACTIVE_EP_REQ,
+                                tsn,
+                            }
+                        } else {
+                            HostEvent::IgnoredMacFrame(FrameType::Data)
+                        },
+                        None,
+                    )));
+                } else if !is_broadcast {
+                    let status = self.zdo_non_coord_desc_status(nwk_addr);
+                    let replied = self.build_zdo_reply_spinel(
+                        src_addr,
+                        ZDO_ACTIVE_EP_RSP,
+                        now_us,
+                        |_, buf| ActiveEpRsp::encode_slice_into(tsn, status, nwk_addr, &[], buf),
                     );
                     return Ok(Some((
                         if replied {
@@ -316,6 +376,34 @@ impl ZigbeeHost {
                                 ZDO_STATUS_SUCCESS,
                                 COORDINATOR_SHORT_ADDR,
                                 &match_buf[..match_len],
+                                buf,
+                            )
+                        },
+                    );
+                    return Ok(Some((
+                        if replied {
+                            HostEvent::ZdoRequestReplied {
+                                src_addr,
+                                cluster_id: ZDO_MATCH_DESC_REQ,
+                                tsn,
+                            }
+                        } else {
+                            HostEvent::IgnoredMacFrame(FrameType::Data)
+                        },
+                        None,
+                    )));
+                } else if !is_broadcast && nwk_addr_of_interest < 0xFFF8 {
+                    let status = self.zdo_non_coord_desc_status(nwk_addr_of_interest);
+                    let replied = self.build_zdo_reply_spinel(
+                        src_addr,
+                        ZDO_MATCH_DESC_RSP,
+                        now_us,
+                        |_, buf| {
+                            ActiveEpRsp::encode_slice_into(
+                                tsn,
+                                status,
+                                nwk_addr_of_interest,
+                                &[],
                                 buf,
                             )
                         },
@@ -597,7 +685,7 @@ impl ZigbeeHost {
                         || self.neighbors.iter().any(|n| {
                             n.device_type == DeviceType::EndDevice && n.ext_addr == Some(child_ieee)
                         });
-                    if active_in_neighbors {
+                    if active_in_neighbors && self.child_keepalive_received.contains(&child_ieee) {
                         // Active child of coordinator: keep coordinator state intact and notify
                         // announcing router via Parent_annce_rsp (chunked <= 7 IEEEs per frame).
                         chunk_buf[chunk_len] = child_ieee;
@@ -704,6 +792,34 @@ impl ZigbeeHost {
                         },
                         None,
                     )));
+                } else if !is_broadcast {
+                    let status = self.zdo_non_coord_desc_status(nwk_addr);
+                    let replied = self.build_zdo_reply_spinel(
+                        src_addr,
+                        ZDO_POWER_DESC_RSP,
+                        now_us,
+                        |_, buf| {
+                            if buf.len() < 4 {
+                                return Err(ApsZclError::BufferTooSmall);
+                            }
+                            buf[0] = tsn;
+                            buf[1] = status;
+                            buf[2..4].copy_from_slice(&nwk_addr.to_le_bytes());
+                            Ok(4)
+                        },
+                    );
+                    return Ok(Some((
+                        if replied {
+                            HostEvent::ZdoRequestReplied {
+                                src_addr,
+                                cluster_id: ZDO_POWER_DESC_REQ,
+                                tsn,
+                            }
+                        } else {
+                            HostEvent::IgnoredMacFrame(FrameType::Data)
+                        },
+                        None,
+                    )));
                 }
             }
             Some(ZDO_SIMPLE_DESC_REQ) => {
@@ -759,6 +875,26 @@ impl ZigbeeHost {
                                 )
                             }
                         },
+                    );
+                    return Ok(Some((
+                        if replied {
+                            HostEvent::ZdoRequestReplied {
+                                src_addr,
+                                cluster_id: ZDO_SIMPLE_DESC_REQ,
+                                tsn,
+                            }
+                        } else {
+                            HostEvent::IgnoredMacFrame(FrameType::Data)
+                        },
+                        None,
+                    )));
+                } else if !is_broadcast {
+                    let status = self.zdo_non_coord_desc_status(nwk_addr);
+                    let replied = self.build_zdo_reply_spinel(
+                        src_addr,
+                        ZDO_SIMPLE_DESC_RSP,
+                        now_us,
+                        |_, buf| SimpleDescRsp::encode_into(tsn, status, nwk_addr, &[], buf),
                     );
                     return Ok(Some((
                         if replied {
@@ -897,9 +1033,51 @@ impl ZigbeeHost {
                     None,
                 )));
             }
+            Some(cluster_id)
+                if !is_broadcast
+                    && cluster_id < 0x8000
+                    && cluster_id != ZDO_DEVICE_ANNCE
+                    && !aps_payload.is_empty() =>
+            {
+                let tsn = aps_payload[0];
+                let replied =
+                    self.build_zdo_reply_spinel(src_addr, cluster_id | 0x8000, now_us, |_, buf| {
+                        if buf.len() < 2 {
+                            return Err(ApsZclError::BufferTooSmall);
+                        }
+                        buf[0] = tsn;
+                        buf[1] = ZDO_STATUS_NOT_SUPPORTED;
+                        Ok(2)
+                    });
+                return Ok(Some((
+                    if replied {
+                        HostEvent::ZdoRequestReplied {
+                            src_addr,
+                            cluster_id,
+                            tsn,
+                        }
+                    } else {
+                        HostEvent::IgnoredMacFrame(FrameType::Data)
+                    },
+                    None,
+                )));
+            }
             _ => {}
         }
 
         Ok(None)
+    }
+
+    #[inline]
+    fn zdo_non_coord_desc_status(&self, nwk_addr: u16) -> u8 {
+        if self
+            .short_to_ieee
+            .get(&nwk_addr)
+            .is_some_and(|ieee| self.end_device_children.contains(ieee))
+        {
+            ZDO_STATUS_NO_DESCRIPTOR
+        } else {
+            ZDO_STATUS_DEVICE_NOT_FOUND
+        }
     }
 }

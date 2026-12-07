@@ -973,6 +973,37 @@ fn a2_zdo_server_handlers_addr_req_match_desc_lqi_rtg_and_parent_annce() {
     );
     assert_eq!(ev_none, HostEvent::IgnoredMacFrame(FrameType::Data));
 
+    // Deliver a keepalive (direct MAC Data Request) from child_ieee so Parent_annce treats it
+    // as an active child per 05-3474-23 §2.4.4.2.22.1.
+    let mut poll_psdu = [0u8; 32];
+    let poll_len = ieee802154_core::frame::build_frame(
+        &ieee802154_core::frame::FrameBuilder {
+            fcf: ieee802154_core::frame::FrameControl {
+                frame_type: FrameType::MacCommand,
+                security_enabled: false,
+                frame_pending: false,
+                ack_request: true,
+                pan_id_compression: true,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: ieee802154_core::frame::AddrMode::Short,
+                frame_version: ieee802154_core::frame::FrameVersion::Ieee2003,
+                src_addr_mode: ieee802154_core::frame::AddrMode::Extended,
+            },
+            seq_num: Some(1),
+            dst_pan_id: Some(TEST_PAN_ID),
+            dst_addr: ieee802154_core::frame::Addr::Short(COORD_SHORT),
+            src_pan_id: None,
+            src_addr: ieee802154_core::frame::Addr::Extended(child_ieee),
+            aux_security: None,
+            header_ies: &[],
+            payload: &[0x04],
+        },
+        &mut poll_psdu,
+    )
+    .unwrap();
+    let _ = host.handle_mac_psdu_rx_raw(&poll_psdu[..poll_len], Some(200), 1_000_000);
+
     let (ev_match, tx_pa) = send_zdo(
         &mut host,
         COORD_SHORT,

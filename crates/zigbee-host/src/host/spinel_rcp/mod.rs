@@ -13,7 +13,8 @@ use ieee802154_core::frame::{
     MAX_PSDU_LEN,
 };
 use ieee802154_core::spinel::{
-    decode_spinel_frame, encode_spinel_frame, Iid, SpinelCmd, SpinelFrame, SpinelHeader, SpinelProp,
+    decode_spinel_frame, decode_stream_raw_rx, encode_spinel_frame, Iid, SpinelCmd, SpinelFrame,
+    SpinelHeader, SpinelProp, SPINEL_MD_FLAG_BAD_FCS, SPINEL_MD_FLAG_TX,
 };
 
 use crate::host::{HostError, HostEvent, ZigbeeHost, COORDINATOR_SHORT_ADDR};
@@ -58,7 +59,18 @@ impl ZigbeeHost {
                 prop: sp.prop,
             });
         }
-        self.handle_mac_psdu_rx_inner(sp.payload, None, now_us, false, false)
+        let (psdu, rx_lqi) = match decode_stream_raw_rx(sp.payload) {
+            Ok((p, meta)) => {
+                if (meta.flags & (SPINEL_MD_FLAG_TX | SPINEL_MD_FLAG_BAD_FCS)) != 0
+                    || meta.rx_error != 0
+                {
+                    return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
+                }
+                (p, Some(meta.lqi))
+            }
+            Err(_) => (sp.payload, None),
+        };
+        self.handle_mac_psdu_rx_inner(psdu, rx_lqi, now_us, false, false)
             .map(|(ev, _)| ev)
     }
 

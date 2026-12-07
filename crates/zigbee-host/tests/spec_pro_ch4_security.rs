@@ -578,11 +578,12 @@ fn spec_4_4_9_2_update_device_from_well_known_key_router_accepted() {
 /// `allow_rejoins_with_well_known_key = false` enforces strict unique-TCLK-only TC Rejoin.
 #[test]
 fn spec_4_7_3_trust_center_rejoin_well_known_key_policy_and_nwk_fc_reset() {
-    let cfg = ZigbeeHostConfig::new(TEST_PAN_ID, COORD_IEEE, TEST_NWK_KEY, TEST_CHANNEL);
+    let mut cfg = ZigbeeHostConfig::new(TEST_PAN_ID, COORD_IEEE, TEST_NWK_KEY, TEST_CHANNEL);
     assert!(
-        cfg.allow_rejoins_with_well_known_key,
-        "allow_rejoins_with_well_known_key must default to true (EmberZNet/Z-Stack/zigbee-on-host parity)"
+        !cfg.allow_rejoins_with_well_known_key,
+        "allow_rejoins_with_well_known_key must default to false (05-3474-23 §4.7.3.2)"
     );
+    cfg.allow_rejoins_with_well_known_key = true;
     let mut host = ZigbeeHost::new(cfg);
 
     let router_short = 0x2010u16;
@@ -1109,6 +1110,7 @@ fn r1_a6_2_3_4_update_device_rejoin_purge_dirty_flag_and_error_propagation() {
     ));
 
     // A6 #2: TrustCenterRejoin must clear aps_dup_table and purge shaper for child_short.
+    host.set_allow_rejoins_with_well_known_key(true);
     host.handle_update_device(
         parent_short,
         UpdateDeviceCommand {

@@ -220,6 +220,9 @@ pub struct GpFrame<'a> {
 impl<'a> GpFrame<'a> {
     /// Whether encoding this frame requires the Extended NWK Frame Control byte.
     pub const fn needs_ext_fcf(&self) -> bool {
+        if matches!(self.frame_type, GpFrameType::Maintenance) {
+            return false;
+        }
         self.ext_nwk_fcf_present
             || !matches!(self.app_id, GpAppId::SrcId)
             || !matches!(self.security_level, GpSecurityLevel::NoSecurity)

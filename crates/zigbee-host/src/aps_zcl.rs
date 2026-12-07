@@ -84,6 +84,10 @@ pub const ZDO_STATUS_DEVICE_NOT_FOUND: u8 = 0x81;
 pub const ZDO_STATUS_INVALID_EP: u8 = 0x82;
 /// ZDO Status: Endpoint Not Active (`0x83`, Zigbee PRO §2.4.5).
 pub const ZDO_STATUS_NOT_ACTIVE: u8 = 0x83;
+/// ZDO Status: Not Supported (`0x84`, Zigbee PRO §2.4.5).
+pub const ZDO_STATUS_NOT_SUPPORTED: u8 = 0x84;
+/// ZDO Status: No Descriptor (`0x89`, Zigbee PRO §2.4.5).
+pub const ZDO_STATUS_NO_DESCRIPTOR: u8 = 0x89;
 /// ZDO Cluster ID: NWK_addr_req (`0x0000`).
 pub const ZDO_NWK_ADDR_REQ: u16 = 0x0000;
 /// ZDO Cluster ID: IEEE_addr_req (`0x0001`).
@@ -691,6 +695,9 @@ impl ApsHeader {
                 cur = rest;
             }
             ApsFrameType::Command => {
+                if extended_header {
+                    return Err(ApsZclError::UnsupportedExtendedHeader);
+                }
                 let (&cnt, rest) = cur.split_first().ok_or(ApsZclError::TooShort)?;
                 aps_counter = cnt;
                 cur = rest;
@@ -712,6 +719,9 @@ impl ApsHeader {
         let ext_hdr = if extended_header {
             let (&ext_fc, rest) = cur.split_first().ok_or(ApsZclError::TooShort)?;
             cur = rest;
+            if (ext_fc & 0xFC) != 0 {
+                return Err(ApsZclError::UnsupportedExtendedHeader);
+            }
             let fragmentation = ext_fc & 0x03;
             if fragmentation == 0x03 {
                 return Err(ApsZclError::UnsupportedExtendedHeader);
@@ -765,25 +775,40 @@ impl ApsHeader {
     }
 }
 
-/// Build an APS Acknowledgment frame into `buf` (max 8 bytes) without heap allocation,
+/// Build an APS Acknowledgment frame into `buf` (max 9 bytes) without heap allocation,
 /// returning the number of bytes written.
 pub fn build_aps_ack_into(received: &ApsHeader, buf: &mut [u8]) -> usize {
     let ack = match received.frame_type {
-        ApsFrameType::Data => ApsHeader {
-            frame_type: ApsFrameType::Ack,
-            delivery_mode: ApsDeliveryMode::Unicast,
-            ack_format: false,
-            security: false,
-            ack_request: false,
-            extended_header: false,
-            dst_endpoint: received.src_endpoint,
-            group_id: None,
-            cluster_id: received.cluster_id,
-            profile_id: received.profile_id,
-            src_endpoint: received.dst_endpoint,
-            aps_counter: received.aps_counter,
-            ext_hdr: None,
-        },
+        ApsFrameType::Data => {
+            let echo_unfrag_ext = received.extended_header
+                && received
+                    .ext_hdr
+                    .as_ref()
+                    .is_some_and(|e| e.fragmentation == 0);
+            ApsHeader {
+                frame_type: ApsFrameType::Ack,
+                delivery_mode: ApsDeliveryMode::Unicast,
+                ack_format: false,
+                security: false,
+                ack_request: false,
+                extended_header: echo_unfrag_ext,
+                dst_endpoint: received.src_endpoint,
+                group_id: None,
+                cluster_id: received.cluster_id,
+                profile_id: received.profile_id,
+                src_endpoint: received.dst_endpoint,
+                aps_counter: received.aps_counter,
+                ext_hdr: if echo_unfrag_ext {
+                    Some(ApsExtendedHeader {
+                        fragmentation: 0,
+                        block_number: None,
+                        ack_bitfield: None,
+                    })
+                } else {
+                    None
+                },
+            }
+        }
         _ => ApsHeader {
             frame_type: ApsFrameType::Ack,
             delivery_mode: ApsDeliveryMode::Unicast,
@@ -835,7 +860,7 @@ pub fn build_aps_frag_ack_into(
 
 /// Build an APS Acknowledgment frame in response to a received APS Data or Command header.
 pub fn build_aps_ack(received: &ApsHeader) -> Vec<u8> {
-    let mut buf = [0u8; 8];
+    let mut buf = [0u8; 9];
     let len = build_aps_ack_into(received, &mut buf);
     buf[..len].to_vec()
 }
@@ -1514,6 +1539,9 @@ pub fn decrypt_aps_command_payload_with_cipher_into(
         return Err(ApsZclError::TooShort);
     }
     let (aux, aux_len) = NwkAuxSecHeader::parse(&full_aps_frame[aps_hdr_len..])?;
+    if aux.frame_counter == u32::MAX {
+        return Err(ApsZclError::Nwk(NwkError::FrameCounterExhausted));
+    }
     if aux.key_type == ZigbeeKeyType::NetworkKey || aux.key_type != expected_key_type {
         return Err(ApsZclError::Nwk(NwkError::InvalidKeyType(
             aux.key_type as u8,
@@ -1542,7 +1570,7 @@ pub fn decrypt_aps_command_payload_with_cipher_into(
         .or(fallback_src_ieee)
         .ok_or(ApsZclError::MissingSourceIeee)?;
 
-    let mut aad = [0u8; 23];
+    let mut aad = [0u8; 26];
     if body_start > aad.len() {
         return Err(ApsZclError::BufferTooSmall);
     }
@@ -3673,11 +3701,16 @@ pub fn parse_zcl_add_group(bytes: &[u8]) -> Result<(ZclHeader, AddGroupCmd), Aps
         return Err(ApsZclError::TooShort);
     }
     let group_id = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
-    let name_len = bytes[pos + 2] as usize;
-    if bytes.len() < pos + 3 + name_len {
-        return Err(ApsZclError::TooShort);
-    }
-    let group_name = String::from_utf8_lossy(&bytes[pos + 3..pos + 3 + name_len]).into_owned();
+    let raw_len = bytes[pos + 2];
+    let group_name = if raw_len == 0xFF {
+        String::new()
+    } else {
+        let name_len = raw_len as usize;
+        if bytes.len() < pos + 3 + name_len {
+            return Err(ApsZclError::TooShort);
+        }
+        String::from_utf8_lossy(&bytes[pos + 3..pos + 3 + name_len]).into_owned()
+    };
     Ok((
         hdr,
         AddGroupCmd {
@@ -3813,6 +3846,22 @@ pub fn parse_zcl_configure_reporting(
     let mut configs = Vec::new();
     while pos < bytes.len() {
         let dir = bytes[pos];
+        if dir == 0x01 {
+            if bytes.len() < pos + 5 {
+                return Err(ApsZclError::TooShort);
+            }
+            let attr_id = u16::from_le_bytes([bytes[pos + 1], bytes[pos + 2]]);
+            let timeout_period = u16::from_le_bytes([bytes[pos + 3], bytes[pos + 4]]);
+            pos += 5;
+            configs.push(ReportingConfig {
+                attr_id,
+                data_type: 0,
+                min_interval: 0,
+                max_interval: timeout_period,
+                reportable_change: Vec::new(),
+            });
+            continue;
+        }
         if dir != 0x00 {
             return Err(ApsZclError::InvalidFrameControl);
         }

@@ -866,13 +866,7 @@ fn b7_update_device_guard_interpan_bcast_sec_reject_and_tclk_dirty() {
             status: UpdateDeviceStatus::StandardUnsecuredJoin,
         };
         let ev = host.handle_update_device(0x2001, upd, 1_100_000).unwrap();
-        assert_eq!(
-            ev,
-            HostEvent::UpdateDevice {
-                parent_short: 0x2001,
-                cmd: upd,
-            }
-        );
+        assert_eq!(ev, HostEvent::IgnoredMacFrame(FrameType::Data));
         assert!(extract_stream_raw_payloads(&host.tick(1_100_000)).is_empty());
     }
 

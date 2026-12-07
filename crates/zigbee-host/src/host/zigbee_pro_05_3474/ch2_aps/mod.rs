@@ -199,7 +199,9 @@ impl ZigbeeHost {
             .aps_dup_table
             .check_and_insert(src_addr, aps.aps_counter, now_us)
         {
-            self.maybe_enqueue_aps_ack(src_addr, &aps, now_us);
+            if nwk_header.dst_addr < 0xFFF8 {
+                self.maybe_enqueue_aps_ack(src_addr, &aps, now_us);
+            }
             return Ok((
                 HostEvent::DuplicateApsFrame {
                     src_addr,
@@ -208,7 +210,9 @@ impl ZigbeeHost {
                 None,
             ));
         }
-        self.maybe_enqueue_aps_ack(src_addr, &aps, now_us);
+        if nwk_header.dst_addr < 0xFFF8 {
+            self.maybe_enqueue_aps_ack(src_addr, &aps, now_us);
+        }
 
         self.dispatch_aps_data_payload(
             nwk_header,
@@ -308,6 +312,13 @@ impl ZigbeeHost {
                 if aps.extended_header {
                     if let Some(eh) = aps.ext_hdr {
                         if eh.fragmentation == 0x01 || eh.fragmentation == 0x02 {
+                            if nwk_header.dst_addr >= 0xFFF8
+                                || (eh.fragmentation == 0x02 && eh.block_number == Some(0))
+                            {
+                                return Err(HostError::ApsZcl(
+                                    ApsZclError::UnsupportedExtendedHeader,
+                                ));
+                            }
                             let ack_blk = if eh.fragmentation == 0x01 {
                                 0
                             } else {
@@ -327,16 +338,19 @@ impl ZigbeeHost {
                                 ));
                             }
                             let mut active_frag_dup = false;
-                            for slot in self.aps_frag_slots.iter_mut() {
+                            for slot in self.aps_frag_slots.iter() {
                                 if slot.in_use
                                     && now_us.saturating_sub(slot.last_rx_us) < APS_FRAG_TTL_US
                                     && slot.src_addr == src_addr
                                     && slot.aps_counter == aps.aps_counter
                                     && slot.security
                                     && slot.originator_ieee == aps_originator_ieee
+                                    && slot.dst_endpoint == aps.dst_endpoint
+                                    && slot.src_endpoint == aps.src_endpoint
+                                    && slot.cluster_id == aps.cluster_id
+                                    && slot.profile_id == aps.profile_id
                                     && ack_blk < slot.next_expected_block
                                 {
-                                    slot.last_rx_us = now_us;
                                     active_frag_dup = true;
                                     break;
                                 }
@@ -359,7 +373,9 @@ impl ZigbeeHost {
                     .aps_dup_table
                     .contains(src_addr, aps.aps_counter, now_us)
                 {
-                    self.maybe_enqueue_aps_ack(src_addr, aps, now_us);
+                    if nwk_header.dst_addr < 0xFFF8 {
+                        self.maybe_enqueue_aps_ack(src_addr, aps, now_us);
+                    }
                     return Ok((
                         HostEvent::DuplicateApsFrame {
                             src_addr,
@@ -394,7 +410,9 @@ impl ZigbeeHost {
             .aps_dup_table
             .check_and_insert(src_addr, aps.aps_counter, now_us)
         {
-            self.maybe_enqueue_aps_ack(src_addr, aps, now_us);
+            if nwk_header.dst_addr < 0xFFF8 {
+                self.maybe_enqueue_aps_ack(src_addr, aps, now_us);
+            }
             return Ok((
                 HostEvent::DuplicateApsFrame {
                     src_addr,
@@ -403,7 +421,9 @@ impl ZigbeeHost {
                 None,
             ));
         }
-        self.maybe_enqueue_aps_ack(src_addr, aps, now_us);
+        if nwk_header.dst_addr < 0xFFF8 {
+            self.maybe_enqueue_aps_ack(src_addr, aps, now_us);
+        }
         self.dispatch_aps_data_payload(
             nwk_header,
             mac_src,
@@ -613,7 +633,7 @@ impl ZigbeeHost {
             && src_addr != COORDINATOR_SHORT_ADDR
             && src_addr < 0xFFF8
         {
-            let mut ack_buf = [0u8; 8];
+            let mut ack_buf = [0u8; 9];
             let ack_len = build_aps_ack_into(aps, &mut ack_buf);
             self.enqueue_aps_ack_raw(src_addr, &ack_buf[..ack_len], now_us);
         }
@@ -661,7 +681,10 @@ impl ZigbeeHost {
         capture_meta: bool,
         raw_zcl_only: bool,
     ) -> Result<(HostEvent, Option<RxApsMeta>), HostError> {
-        if aps.delivery_mode != ApsDeliveryMode::Unicast || !aps.ack_request {
+        if nwk_header.dst_addr >= 0xFFF8
+            || aps.delivery_mode != ApsDeliveryMode::Unicast
+            || !aps.ack_request
+        {
             return Err(HostError::ApsZcl(ApsZclError::UnsupportedExtendedHeader));
         }
         let src_addr = nwk_header.src_addr;
@@ -718,9 +741,12 @@ impl ZigbeeHost {
                     && s.aps_counter == aps.aps_counter
                     && s.security == aps.security
                     && s.originator_ieee == aps_originator_ieee
+                    && s.dst_endpoint == aps.dst_endpoint
+                    && s.src_endpoint == aps.src_endpoint
+                    && s.cluster_id == aps.cluster_id
+                    && s.profile_id == aps.profile_id
             }) {
                 if self.aps_frag_slots[existing_idx].next_expected_block == 1 {
-                    self.aps_frag_slots[existing_idx].last_rx_us = now_us;
                     self.enqueue_aps_frag_ack(src_addr, aps, 0, 0xFF, now_us);
                 }
                 return Ok((
@@ -752,6 +778,10 @@ impl ZigbeeHost {
             slot.aps_counter = aps.aps_counter;
             slot.security = aps.security;
             slot.originator_ieee = aps_originator_ieee;
+            slot.dst_endpoint = aps.dst_endpoint;
+            slot.src_endpoint = aps.src_endpoint;
+            slot.cluster_id = aps.cluster_id;
+            slot.profile_id = aps.profile_id;
             slot.total_blocks = total_blocks;
             slot.next_expected_block = 1;
             slot.buf[..frag_payload.len()].copy_from_slice(frag_payload);
@@ -803,6 +833,10 @@ impl ZigbeeHost {
                 && s.aps_counter == aps.aps_counter
                 && s.security == aps.security
                 && s.originator_ieee == aps_originator_ieee
+                && s.dst_endpoint == aps.dst_endpoint
+                && s.src_endpoint == aps.src_endpoint
+                && s.cluster_id == aps.cluster_id
+                && s.profile_id == aps.profile_id
         }) else {
             // No active reassembly slot -> drop without ACK (§2.2.8.4.5.4 p. 105).
             return Ok((
@@ -815,7 +849,6 @@ impl ZigbeeHost {
         let expected = self.aps_frag_slots[slot_idx].next_expected_block;
         if block_idx < expected {
             // Duplicate retransmit of already-received block: re-ACK so sender advances.
-            self.aps_frag_slots[slot_idx].last_rx_us = now_us;
             self.enqueue_aps_frag_ack(src_addr, aps, block_idx, 0xFF, now_us);
             return Ok((
                 HostEvent::ApsFragmentReceived {

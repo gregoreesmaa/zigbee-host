@@ -332,6 +332,7 @@ fn bdb_tclk_handshake_auto_derives_unique_per_device_keys_and_confirms_success()
     let mut cfg = ZigbeeHostConfig::new(TEST_PAN_ID, COORD_IEEE, TEST_NWK_KEY, TEST_CHANNEL);
     cfg.tclk_rng_seed = Some([0x3Cu8; 32]);
     let mut host = ZigbeeHost::new(cfg);
+    host.permit_join(60, 0);
 
     let dev_a_short = 0x4101u16;
     let dev_a_ieee = 0x0015_8D00_4101_0001u64;
@@ -488,6 +489,7 @@ fn bdb_tclk_broadcast_verify_key_is_dropped() {
     let mut cfg = ZigbeeHostConfig::new(TEST_PAN_ID, COORD_IEEE, TEST_NWK_KEY, TEST_CHANNEL);
     cfg.tclk_rng_seed = Some([0x7Au8; 32]);
     let mut host = ZigbeeHost::new(cfg);
+    host.permit_join(60, 0);
 
     let dev_short = 0x4201u16;
     let dev_ieee = 0x0015_8D00_4201_0001u64;
@@ -555,11 +557,11 @@ fn bdb_tclk_nwk_only_request_key_allowed_on_initial_join_and_rejected_after_tclk
     let dev_short = 0x4301u16;
     let dev_ieee = 0x54EF_4410_014F_615Eu64;
 
-    // 1. Newly joined device sends NWK-only (aps.security = false) Request-Key(0x04).
+    // 1. NWK-only (aps.security = false) Request-Key(0x04) is rejected per 05-3474-23 Table 4-6/4-7.
     let req_bytes = RequestKeyCommand::trust_center_link_key().encode();
     let mut nwk_only_req_aps = ApsHeader::command(1, false, false).encode();
     nwk_only_req_aps.extend_from_slice(&req_bytes);
-    let req_rx = build_device_nwk_data_spinel(
+    let req_rx_unsec = build_device_nwk_data_spinel(
         dev_short,
         dev_ieee,
         COORD_SHORT,
@@ -568,8 +570,23 @@ fn bdb_tclk_nwk_only_request_key_allowed_on_initial_join_and_rejected_after_tclk
         &nwk_only_req_aps,
     );
     assert_eq!(
+        host.handle_spinel_rx(&req_rx_unsec, 500),
+        Err(HostError::ApsZcl(ApsZclError::SecurityNotEnabled))
+    );
+
+    // APS-encrypted Request-Key(0x04) succeeds for newly joined device while permit_join is open.
+    let req_aps_sec = encrypt_aps_command(1, 1, dev_ieee, &ZIGBEE_ALLIANCE_09_KEY, &req_bytes);
+    let req_rx = build_device_nwk_data_spinel(
+        dev_short,
+        dev_ieee,
+        COORD_SHORT,
+        COORD_SHORT,
+        2,
+        &req_aps_sec,
+    );
+    assert_eq!(
         host.handle_spinel_rx(&req_rx, 1_000)
-            .expect("NWK-only Request-Key(TCLK) must succeed for newly joined device"),
+            .expect("APS-encrypted Request-Key(TCLK) must succeed for newly joined device"),
         HostEvent::TclkRequested {
             src_addr: dev_short,
             device_ieee: dev_ieee,
@@ -596,7 +613,7 @@ fn bdb_tclk_nwk_only_request_key_allowed_on_initial_join_and_rejected_after_tclk
         dev_ieee,
         COORD_SHORT,
         COORD_SHORT,
-        2,
+        3,
         &verify_aps,
     );
     assert_eq!(
@@ -634,7 +651,7 @@ fn bdb_tclk_nwk_only_request_key_allowed_on_initial_join_and_rejected_after_tclk
         dev_ieee,
         COORD_SHORT,
         COORD_SHORT,
-        3,
+        4,
         &nwk_only_req2_aps,
     );
     assert_eq!(
@@ -1319,13 +1336,43 @@ fn bdb_tclk_retries_not_suppressed_by_aps_dup_table_and_recorded_in_diag() {
     let mut host = ZigbeeHost::new(cfg);
     host.permit_join(60, 0);
 
-    // Case 1: NWK-only Request-Key & Verify-Key retries with ack_request=true and same aps_counter.
+    // Case 1: APS-encrypted Request-Key & Verify-Key retries with ack_request=true and same aps_counter.
     let dev_short = 0x4302u16;
     let dev_ieee = 0x54EF_4410_014F_615Eu64;
 
     let req_bytes = RequestKeyCommand::trust_center_link_key().encode();
-    let mut req_aps = ApsHeader::command(7, false, true).encode();
-    req_aps.extend_from_slice(&req_bytes);
+    let req_aps = encrypt_aps_command(7, 1, dev_ieee, &ZIGBEE_ALLIANCE_09_KEY, &req_bytes);
+    let mut req_aps_ack = req_aps;
+    req_aps_ack[0] |= 1 << 6; // ack_request = true
+                              // Re-encrypt with ack_request = true in APS FCF so AAD matches!
+    let req_aps_hdr = ApsHeader::command(7, true, true);
+    let mut req_aps = req_aps_hdr.encode();
+    let req_aux = NwkAuxSecHeader {
+        key_type: ZigbeeKeyType::DataKey,
+        extended_nonce: true,
+        sec_ctrl_upper: 0,
+        frame_counter: 1,
+        source_ieee: Some(dev_ieee),
+        key_seq_num: None,
+    };
+    let mut aad = req_aps.clone();
+    aad.extend_from_slice(&req_aux.encode_crypto());
+    let nonce = zigbee_host::build_zigbee_nonce(dev_ieee, 1, req_aux.sec_ctrl_crypto());
+    let mut ct = req_bytes.clone();
+    let mut mic = [0u8; 4];
+    ieee802154_core::aes_ccm::ccm_star_encrypt(
+        &ZIGBEE_ALLIANCE_09_KEY,
+        &nonce,
+        &aad,
+        &mut ct,
+        ieee802154_core::aes_ccm::SecurityLevel::EncMic32,
+        &mut mic,
+    )
+    .unwrap();
+    req_aps.extend_from_slice(&req_aux.encode_wire());
+    req_aps.extend_from_slice(&ct);
+    req_aps.extend_from_slice(&mic);
+    let _ = req_aps_ack;
 
     let req_rx1 =
         build_device_nwk_data_spinel(dev_short, dev_ieee, COORD_SHORT, COORD_SHORT, 1, &req_aps);

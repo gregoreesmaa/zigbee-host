@@ -82,7 +82,7 @@ impl ZigbeeHost {
             short_addr,
             short_addr,
             None,
-            None,
+            Some(self.config.ext_addr),
             1,
             &leave_bytes,
         ) {
@@ -113,6 +113,7 @@ impl ZigbeeHost {
     }
 
     pub(in crate::host) fn remove_end_device_child(&mut self, device_ieee: u64) -> bool {
+        self.child_keepalive_received.remove(&device_ieee);
         if let Some(pos) = self
             .end_device_children
             .iter()
@@ -327,6 +328,7 @@ impl ZigbeeHost {
                 }
             }
             if self.end_device_children.contains(&ieee) {
+                self.child_keepalive_received.insert(ieee);
                 let mut child_state_changed = false;
                 let had_pending_sleepy = self.pending_rejoin_sleepy.remove(&ieee).is_some();
                 if !already && (!had_neighbor || had_pending_sleepy) {
@@ -350,14 +352,18 @@ impl ZigbeeHost {
                 );
             }
         }
+        if req.requested_timeout <= 14 && !self.end_device_children.contains(&ieee) {
+            // 05-3474-23 R23.1 §3.6.10.2 step 2: silently drop if device is not a child.
+            return Ok(());
+        }
         let rsp = if req.requested_timeout > 14 {
             EndDeviceTimeoutRspCmd {
                 status: ED_TIMEOUT_STATUS_INCORRECT_VALUE,
                 parent_info: 0,
             }
-        } else if req.end_device_config != 0 || !self.end_device_children.contains(&ieee) {
+        } else if req.end_device_config != 0 {
             // 05-3474-23 R23.1 Table 3-61 (p. 316) & §3.6.10.2 (pp. 400-401):
-            // unsupported config bits, non-children, or capacity-full return 0x02.
+            // unsupported config bits return 0x02.
             EndDeviceTimeoutRspCmd {
                 status: ED_TIMEOUT_STATUS_UNSUPPORTED_FEATURE,
                 parent_info: 0,
@@ -375,9 +381,14 @@ impl ZigbeeHost {
             _ => src_addr,
         };
         if mac_dst != COORDINATOR_SHORT_ADDR && mac_dst < 0xFFF8 {
-            if let Ok(frame) =
-                self.build_encrypted_nwk_command_spinel(src_addr, mac_dst, &rsp_bytes)
-            {
+            if let Ok(frame) = self.build_encrypted_nwk_command_spinel_with_options(
+                src_addr,
+                mac_dst,
+                Some(ieee),
+                Some(self.config.ext_addr),
+                1,
+                &rsp_bytes,
+            ) {
                 self.enqueue_reply_spinel(src_addr, frame, now_us);
             }
         }

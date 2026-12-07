@@ -907,6 +907,9 @@ pub fn decrypt_nwk_frame_into(
     }
 
     let (aux, aux_len) = NwkAuxSecHeader::parse(&frame_bytes[hdr_len..])?;
+    if aux.frame_counter == u32::MAX {
+        return Err(NwkError::FrameCounterExhausted);
+    }
     if aux.key_type != ZigbeeKeyType::NetworkKey {
         return Err(NwkError::InvalidKeyType(aux.key_type as u8));
     }

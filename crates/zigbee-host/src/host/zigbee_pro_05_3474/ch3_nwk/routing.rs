@@ -360,10 +360,31 @@ impl ZigbeeHost {
         now_us: u64,
     ) -> Result<(), HostError> {
         let src_addr = nwk_header.src_addr;
+        if src_addr >= 0xFFF8 {
+            return Ok(());
+        }
         let req = parse_route_request_cmd(nwk_payload)?;
         let is_many_to_one = (req.options & 0x18) != 0;
         if is_many_to_one {
             return Ok(());
+        }
+        let mac_src_short = match mac_src {
+            Addr::Short(s) => Some(s),
+            _ => None,
+        };
+        let mut link_cost = incoming_cost.max(1);
+        if let Some(nb_short) = mac_src_short {
+            if let Some(&(_, outgoing_cost)) = self.neighbor_link_costs.get(&nb_short) {
+                if outgoing_cost == 0 {
+                    return Ok(());
+                }
+                link_cost = incoming_cost.max(outgoing_cost).max(1);
+            } else if let Some(nb) = self.neighbors.get(nb_short) {
+                if nb.outgoing_cost == 0 {
+                    return Ok(());
+                }
+                link_cost = incoming_cost.max(nb.outgoing_cost).max(1);
+            }
         }
         let responder = if req.dst_addr == COORDINATOR_SHORT_ADDR {
             Some((COORDINATOR_SHORT_ADDR, self.config.ext_addr))
@@ -377,7 +398,7 @@ impl ZigbeeHost {
             None
         };
         if let Some((responder_addr, responder_ieee_val)) = responder {
-            let total_cost = u16::from(req.path_cost) + u16::from(incoming_cost);
+            let total_cost = u16::from(req.path_cost) + u16::from(link_cost);
             if self
                 .route_discovery
                 .should_reply(src_addr, req.route_req_id, total_cost, now_us)
@@ -390,7 +411,7 @@ impl ZigbeeHost {
                     route_req_id: req.route_req_id,
                     originator_addr: src_addr,
                     responder_addr,
-                    path_cost: incoming_cost.max(1),
+                    path_cost: link_cost,
                     originator_ieee,
                     responder_ieee: Some(responder_ieee_val),
                 };

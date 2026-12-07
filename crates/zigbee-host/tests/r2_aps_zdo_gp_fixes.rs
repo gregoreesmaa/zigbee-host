@@ -707,6 +707,37 @@ fn b3_parent_annce_active_chunking_stale_eviction_and_invalid_device_annce() {
     }
     host.restore_snapshot(&snap);
     let _ = host.tick(40_000);
+    // Deliver a keepalive (MAC Data Request) for each restored active child per §2.4.4.2.22.1.
+    for (idx, &child_ieee) in active_children.iter().enumerate() {
+        let mut poll_psdu = [0u8; 32];
+        let poll_len = build_frame(
+            &FrameBuilder {
+                fcf: FrameControl {
+                    frame_type: FrameType::MacCommand,
+                    security_enabled: false,
+                    frame_pending: false,
+                    ack_request: true,
+                    pan_id_compression: true,
+                    seq_num_suppression: false,
+                    ie_present: false,
+                    dst_addr_mode: AddrMode::Short,
+                    frame_version: FrameVersion::Ieee2003,
+                    src_addr_mode: AddrMode::Extended,
+                },
+                seq_num: Some(idx as u8 + 1),
+                dst_pan_id: Some(TEST_PAN_ID),
+                dst_addr: Addr::Short(COORD_SHORT),
+                src_pan_id: None,
+                src_addr: Addr::Extended(child_ieee),
+                aux_security: None,
+                header_ies: &[],
+                payload: &[0x04],
+            },
+            &mut poll_psdu,
+        )
+        .unwrap();
+        let _ = host.handle_mac_psdu_rx_raw(&poll_psdu[..poll_len], Some(200), 45_000);
+    }
     // Remove stale_short from neighbors so it is stale while remaining in end_device_children.
     // (import_snapshot populates neighbors for end_device children; evict stale_short via age/remove.)
     // Actually let's check via neighbor table: let's send Parent_annce with all 9 active + stale_ieee,

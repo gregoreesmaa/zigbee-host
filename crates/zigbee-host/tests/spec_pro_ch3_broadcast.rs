@@ -297,7 +297,7 @@ fn incoming_multihop_broadcast_relayed_once_and_btt_deduped_for_9s() {
             "expected local ZCL delivery for dst {bcast_dst:#06X}, got {ev1:?}"
         );
 
-        let tx1 = extract_stream_raw_psdus(&host.tick(t0));
+        let tx1 = extract_stream_raw_psdus(&host.tick(t0 + 64_000));
         assert_eq!(
             tx1.len(),
             1,
@@ -365,7 +365,7 @@ fn incoming_multihop_broadcast_relayed_once_and_btt_deduped_for_9s() {
             .handle_spinel_rx(&rx_after, t_after)
             .expect("post-expiry broadcast succeeds");
         assert!(matches!(ev_after, HostEvent::AttributeReports { .. }));
-        let tx_after = extract_stream_raw_psdus(&host.tick(t_after));
+        let tx_after = extract_stream_raw_psdus(&host.tick(t_after + 64_000));
         assert_eq!(tx_after.len(), 1, "post-9s broadcast must be relayed again");
         let mac_after = parse_frame(&tx_after[0]).unwrap();
         let nwk_after = decrypt_nwk_frame(mac_after.payload, &TEST_NWK_KEY, None).unwrap();
@@ -531,7 +531,7 @@ fn incoming_broadcast_all_buffered_for_sleepy_children_excluding_originator() {
     let ev_b = host.handle_spinel_rx(&rx_b, 2_000_000).unwrap();
     assert!(matches!(ev_b, HostEvent::AttributeReports { src_addr, .. } if src_addr == sed1_short));
 
-    let tx_b = extract_stream_raw_psdus(&host.tick(2_000_000));
+    let tx_b = extract_stream_raw_psdus(&host.tick(2_000_000 + 64_000));
     assert_eq!(tx_b.len(), 1);
     let mac_b = parse_frame(&tx_b[0]).unwrap();
     let nwk_b = decrypt_nwk_frame(mac_b.payload, &TEST_NWK_KEY, None).unwrap();

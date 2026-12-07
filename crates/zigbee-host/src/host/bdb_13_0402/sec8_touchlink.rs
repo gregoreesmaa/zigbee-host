@@ -25,7 +25,12 @@ impl ZigbeeHost {
         // addressed to a different device's IEEE or short address rather than delivering to Z2M.
         let dst_is_for_us = match mac.prefix.dst_addr {
             Addr::Extended(ieee) => ieee == self.config.ext_addr,
-            Addr::Short(short) => short == MAC_BROADCAST_ADDR || short == COORDINATOR_SHORT_ADDR,
+            Addr::Short(short) => {
+                matches!(
+                    mac.prefix.dst_pan_id,
+                    Some(p) if p == self.config.pan_id || p == MAC_BROADCAST_ADDR
+                ) && (short == MAC_BROADCAST_ADDR || short == COORDINATOR_SHORT_ADDR)
+            }
             Addr::None => false,
         };
         if !dst_is_for_us || mac.prefix.fcf.security_enabled {
@@ -37,7 +42,7 @@ impl ZigbeeHost {
                 aps.frame_type as u8,
             )));
         }
-        if aps.security || aps.extended_header {
+        if aps.security || aps.extended_header || aps.ack_request || aps.ack_format {
             return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
         }
         let src_pan_id = mac

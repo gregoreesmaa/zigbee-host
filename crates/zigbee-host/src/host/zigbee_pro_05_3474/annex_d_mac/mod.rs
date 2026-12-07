@@ -33,6 +33,7 @@ use crate::nwk::{encode_zigbee_beacon_payload, DeviceType, NeighborEntry, Zigbee
 pub(in crate::host) struct IndirectTxEntry {
     pub(in crate::host) enqueued_at_us: u64,
     pub(in crate::host) aps_counter: Option<u8>,
+    pub(in crate::host) is_denied: bool,
     pub(in crate::host) psdu: Vec<u8>,
 }
 
@@ -59,6 +60,11 @@ impl ZigbeeHost {
         now_us: u64,
     ) -> Result<(HostEvent, Option<RxApsMeta>), HostError> {
         if mac.payload.first() == Some(&MAC_CMD_BEACON_REQUEST) {
+            if mac.prefix.dst_pan_id != Some(MAC_BROADCAST_ADDR)
+                || !matches!(mac.prefix.dst_addr, Addr::Short(MAC_BROADCAST_ADDR))
+            {
+                return Ok((HostEvent::IgnoredMacFrame(FrameType::MacCommand), None));
+            }
             // EDGE-CASE: Dual-rate Beacon Request cooldown (50 ms while Permit-Join is open
             // for fast commissioning vs 100 ms when closed) prevents scan-storm radio
             // starvation on MultiPAN.
@@ -98,6 +104,21 @@ impl ZigbeeHost {
                     || (self.join_uses_install_code_key
                         && !self.install_code_keys.contains_key(&device_ieee))
                 {
+                    if !self.is_permit_join_open(now_us) {
+                        const DENIED_ASSOC_WINDOW_US: u64 = 1_000_000;
+                        const DENIED_ASSOC_MAX_PER_WINDOW: u8 = 4;
+                        if now_us.saturating_sub(self.denied_assoc_window_start_us)
+                            >= DENIED_ASSOC_WINDOW_US
+                        {
+                            self.denied_assoc_window_start_us = now_us;
+                            self.denied_assoc_window_count = 0;
+                        }
+                        if self.denied_assoc_window_count >= DENIED_ASSOC_MAX_PER_WINDOW {
+                            return Ok((HostEvent::IgnoredMacFrame(FrameType::MacCommand), None));
+                        }
+                        self.denied_assoc_window_count =
+                            self.denied_assoc_window_count.saturating_add(1);
+                    }
                     (MAC_BROADCAST_ADDR, MAC_ASSOC_STATUS_PAN_ACCESS_DENIED)
                 } else {
                     let capability = mac.payload[1];
@@ -110,9 +131,9 @@ impl ZigbeeHost {
                         && self.indirect_tx_queue.len() >= MAX_INDIRECT_TX_DEVICES;
                     let evict_denied_ieee = if needs_indirect_slot {
                         self.indirect_tx_queue
-                            .keys()
-                            .copied()
-                            .find(|&ieee| self.ieee_to_short(ieee).is_none())
+                            .iter()
+                            .find(|(_, q)| !q.is_empty() && q.iter().all(|e| e.is_denied))
+                            .map(|(&ieee, _)| ieee)
                     } else {
                         None
                     };
@@ -157,6 +178,7 @@ impl ZigbeeHost {
                             let mut child_state_changed = false;
                             if !is_ffd {
                                 child_state_changed |= self.add_end_device_child(device_ieee);
+                                self.child_keepalive_received.insert(device_ieee);
                                 child_state_changed |=
                                     self.end_device_timeouts.remove(&short_addr).is_some();
                                 child_state_changed |=
@@ -189,28 +211,42 @@ impl ZigbeeHost {
                             if child_state_changed {
                                 self.addr_table_dirty = true;
                             }
+                            self.record_pending_join_timeout(
+                                device_ieee,
+                                COORDINATOR_SHORT_ADDR,
+                                short_addr,
+                                now_us,
+                            );
                             (short_addr, MAC_ASSOC_STATUS_SUCCESS)
                         }
                     } else {
                         (MAC_BROADCAST_ADDR, MAC_ASSOC_STATUS_PAN_AT_CAPACITY)
                     }
                 };
-                let should_enqueue = if status == MAC_ASSOC_STATUS_SUCCESS {
+                let is_denied = status != MAC_ASSOC_STATUS_SUCCESS;
+                let should_enqueue = if !is_denied {
                     true
+                } else if status == MAC_ASSOC_STATUS_PAN_ACCESS_DENIED
+                    && self.ieee_to_short(device_ieee).is_some()
+                {
+                    false
                 } else {
-                    self.indirect_tx_queue.contains_key(&device_ieee)
-                        || (self.indirect_tx_queue.len() < MAX_INDIRECT_TX_DEVICES
+                    self.indirect_tx_queue
+                        .get(&device_ieee)
+                        .is_some_and(|q| q.iter().all(|e| e.is_denied))
+                        || (!self.indirect_tx_queue.contains_key(&device_ieee)
+                            && self.indirect_tx_queue.len() < MAX_INDIRECT_TX_DEVICES
                             && self
                                 .indirect_tx_queue
-                                .keys()
-                                .filter(|&&ieee| self.ieee_to_short(ieee).is_none())
+                                .values()
+                                .filter(|q| q.iter().any(|e| e.is_denied))
                                 .count()
                                 < MAX_DENIED_ASSOC_INDIRECT_DEVICES)
                 };
                 if should_enqueue {
                     let rsp_psdu =
                         self.build_association_response_psdu(device_ieee, assigned_short, status)?;
-                    if status == MAC_ASSOC_STATUS_SUCCESS {
+                    if !is_denied {
                         self.mark_sent_ext_nonce_ieee(device_ieee);
                         self.pending_rejoin_sleepy.remove(&device_ieee);
                         if self.indirect_tx_queue.remove(&device_ieee).is_some()
@@ -223,8 +259,13 @@ impl ZigbeeHost {
                         }
                     }
                     let was_empty = self.indirect_tx_len(device_ieee) == 0;
-                    if self.enqueue_indirect_tx_inner(device_ieee, rsp_psdu, now_us, None)
-                        && was_empty
+                    if self.enqueue_indirect_tx_with_denied(
+                        device_ieee,
+                        rsp_psdu,
+                        now_us,
+                        None,
+                        is_denied,
+                    ) && was_empty
                     {
                         for frame in self.build_src_match_insert_frames(device_ieee) {
                             self.push_immediate_tx(frame);
@@ -252,6 +293,9 @@ impl ZigbeeHost {
                 Addr::None => None,
             };
             if let Some(device_ieee) = polling_ieee {
+                if self.end_device_children.contains(&device_ieee) {
+                    self.child_keepalive_received.insert(device_ieee);
+                }
                 if let Some(short_addr) = self.ieee_to_short(device_ieee) {
                     if self
                         .neighbors
@@ -376,9 +420,7 @@ impl ZigbeeHost {
                     // indirect frame, enqueue NWK Leave(request=1, rejoin=1, remove_children=0)
                     // in indirect_tx_queue so it triggers a fast rejoin.
                     if let Some(short_addr) = self.ieee_to_short(device_ieee) {
-                        if self.neighbors.get(short_addr).is_none()
-                            && self.is_aged_out_child(device_ieee)
-                        {
+                        if self.neighbors.get(short_addr).is_none() {
                             self.enqueue_aged_out_poll_leave(device_ieee, short_addr, now_us);
                         }
                     }
@@ -503,6 +545,17 @@ impl ZigbeeHost {
         now_us: u64,
         aps_counter: Option<u8>,
     ) -> bool {
+        self.enqueue_indirect_tx_with_denied(dst_ieee, psdu, now_us, aps_counter, false)
+    }
+
+    pub(in crate::host) fn enqueue_indirect_tx_with_denied(
+        &mut self,
+        dst_ieee: u64,
+        psdu: Vec<u8>,
+        now_us: u64,
+        aps_counter: Option<u8>,
+        is_denied: bool,
+    ) -> bool {
         if !self.indirect_tx_queue.contains_key(&dst_ieee)
             && self.indirect_tx_queue.len() >= MAX_INDIRECT_TX_DEVICES
         {
@@ -511,12 +564,17 @@ impl ZigbeeHost {
         let queue = self.indirect_tx_queue.entry(dst_ieee).or_default();
         // EDGE-CASE: Cap dead sleepy child indirect queue at MAX_INDIRECT_TX_PER_DEVICE (16)
         // with oldest-entry eviction so an offline SED cannot cause unbounded memory growth.
+        // Never allow a denied frame to evict a non-denied frame.
         while queue.len() >= MAX_INDIRECT_TX_PER_DEVICE {
+            if is_denied && queue.front().is_some_and(|e| !e.is_denied) {
+                return false;
+            }
             queue.pop_front();
         }
         queue.push_back(IndirectTxEntry {
             enqueued_at_us: now_us,
             aps_counter,
+            is_denied,
             psdu,
         });
         let expiry = now_us.saturating_add(MAC_TRANSACTION_PERSISTENCE_TIME_US);
@@ -527,13 +585,29 @@ impl ZigbeeHost {
     pub(in crate::host) fn enqueue_indirect_spinel_for_ieee(
         &mut self,
         device_ieee: u64,
+        spinel_frame: Vec<u8>,
+        now_us: u64,
+    ) {
+        self.enqueue_indirect_spinel_for_ieee_with_denied(device_ieee, spinel_frame, now_us, false);
+    }
+
+    pub(in crate::host) fn enqueue_indirect_spinel_for_ieee_with_denied(
+        &mut self,
+        device_ieee: u64,
         mut spinel_frame: Vec<u8>,
         now_us: u64,
+        is_denied: bool,
     ) {
         if spinel_frame.len() > 3 {
             spinel_frame.drain(..3);
             let was_empty = self.indirect_tx_len(device_ieee) == 0;
-            if self.enqueue_indirect_tx_inner(device_ieee, spinel_frame, now_us, None) && was_empty
+            if self.enqueue_indirect_tx_with_denied(
+                device_ieee,
+                spinel_frame,
+                now_us,
+                None,
+                is_denied,
+            ) && was_empty
             {
                 for frame in self.build_src_match_insert_frames(device_ieee) {
                     self.push_immediate_tx(frame);

@@ -1529,7 +1529,7 @@ mod tests {
             0x5555,
             DEVICE_IEEE,
             &wrong_key,
-            u32::MAX,
+            u32::MAX - 1,
             NwkFrameType::Data,
             &aps_payload,
         );
@@ -2641,8 +2641,16 @@ mod tests {
         let bad_mac =
             parse_frame(decode_spinel_frame(&bad_confirm_frames[0]).unwrap().payload).unwrap();
         let bad_nwk = decrypt_nwk_frame(bad_mac.payload, &TEST_NWK_KEY, None).unwrap();
-        let (_, bad_aps_len) = ApsHeader::parse(&bad_nwk.payload).unwrap();
-        let bad_confirm = ConfirmKeyCommand::parse(&bad_nwk.payload[bad_aps_len..]).unwrap();
+        let (bad_aps_hdr, bad_aps_len) = ApsHeader::parse(&bad_nwk.payload).unwrap();
+        assert!(bad_aps_hdr.security);
+        let (_, bad_confirm_plain) = decrypt_aps_command_payload(
+            &bad_nwk.payload,
+            bad_aps_len,
+            &preconfigured_key,
+            Some(COORD_IEEE),
+        )
+        .unwrap();
+        let bad_confirm = ConfirmKeyCommand::parse(&bad_confirm_plain).unwrap();
         assert_eq!(bad_confirm.status, APS_STATUS_SECURITY_FAIL);
         assert_eq!(bad_confirm.dst_ieee, DEVICE_IEEE);
 
@@ -2734,7 +2742,7 @@ mod tests {
         let upd_aps_open =
             encrypt_aps_cmd_for_test(2, 2, router_ieee, false, &router_tclk, &upd.encode());
 
-        // 1. While Permit-Join is CLOSED: Update-Device is reported, but NO network key is sent!
+        // 1. While Permit-Join is CLOSED: denied Update-Device returns IgnoredMacFrame and NO network key is sent!
         let upd_rx_closed = wrap_device_spinel_data(
             0x1A62,
             router_short,
@@ -2746,10 +2754,7 @@ mod tests {
         );
         assert_eq!(
             host.handle_spinel_rx(&upd_rx_closed, 1_000).unwrap(),
-            HostEvent::UpdateDevice {
-                parent_short: router_short,
-                cmd: upd,
-            }
+            HostEvent::IgnoredMacFrame(FrameType::Data)
         );
         assert!(host.tick(1_000).is_empty());
 
@@ -2809,7 +2814,8 @@ mod tests {
             restarted.handle_spinel_rx(&upd_rx_open, 4_000),
             Err(HostError::Nwk(NwkError::ReplayDetected))
         );
-        // Fresh counter 12 succeeds.
+        // Fresh counter 12 succeeds (with Permit-Join open).
+        restarted.permit_join(60, 5_000);
         let upd_rx_12 = wrap_device_spinel_data(
             0x1A62,
             router_short,
@@ -3579,10 +3585,7 @@ mod tests {
         );
         assert_eq!(
             host.handle_spinel_rx(&unk_rx, 2_500).unwrap(),
-            HostEvent::UpdateDevice {
-                parent_short: router_short,
-                cmd: unknown_tcr,
-            }
+            HostEvent::IgnoredMacFrame(FrameType::Data)
         );
         assert!(host.tick(2_500).is_empty());
 
@@ -4162,10 +4165,7 @@ mod tests {
         );
         assert_eq!(
             host.handle_spinel_rx(&rx, 1_000).unwrap(),
-            HostEvent::UpdateDevice {
-                parent_short: router_short,
-                cmd: unsec_join,
-            }
+            HostEvent::IgnoredMacFrame(FrameType::Data)
         );
         assert_eq!(host.short_to_ieee(spoof_short), None);
         assert!(host.tick(1_000).is_empty());
@@ -4215,10 +4215,7 @@ mod tests {
         );
         assert_eq!(
             host.handle_spinel_rx(&tcr_rx, 2_000).unwrap(),
-            HostEvent::UpdateDevice {
-                parent_short: router_short,
-                cmd: tcr,
-            }
+            HostEvent::IgnoredMacFrame(FrameType::Data)
         );
         assert!(
             host.tick(2_000).is_empty(),
@@ -4702,11 +4699,11 @@ mod tests {
             Err(ApsZclError::TooShort)
         );
 
-        // `aad_len > 23` (aps_hdr_len=12 + aux_crypto_len=13 = 25 > 23) must return BufferTooSmall.
-        let mut padded = vec![0u8; 10];
+        // `aad_len > 26` (aps_hdr_len=14 + aux_crypto_len=13 = 27 > 26) must return BufferTooSmall.
+        let mut padded = vec![0u8; 12];
         padded.extend_from_slice(&frame);
         assert_eq!(
-            decrypt_aps_command_payload(&padded, 12, &link_key, Some(DEVICE_IEEE)),
+            decrypt_aps_command_payload(&padded, 14, &link_key, Some(DEVICE_IEEE)),
             Err(ApsZclError::BufferTooSmall)
         );
 
@@ -5016,6 +5013,7 @@ mod tests {
         );
 
         // 3. Valid APS Command with ack_request = true -> Ok(TclkRequested) and emits APS ACK + Transport-Key.
+        host.permit_join(60, 3_000);
         let valid_aps = encrypt_aps_cmd_ack_req(0x13, 20, &req_key_payload);
         let valid_frame = wrap_device_spinel_data(
             pan_id,
@@ -5344,7 +5342,8 @@ mod tests {
         assert_eq!(sp_ext.prop, Some(SpinelProp::MacSrcMatchExtEntries));
         assert_eq!(sp_ext.payload, &child_ieee.to_be_bytes());
 
-        // Subsequent DataRequest must NOT deliver the expired ghost frame.
+        // Subsequent DataRequest must NOT deliver the expired ghost frame (only MacSrcMatch insert
+        // for unknown-neighbor Leave-rejoin, no expired ghost StreamRaw frame).
         let poll_after_expiry = build_short_data_req(child_short, 2);
         assert_eq!(
             host.handle_spinel_rx(
@@ -5357,9 +5356,10 @@ mod tests {
                 frame_sent: false,
             }
         );
-        assert!(host
-            .tick(t1 + MAC_TRANSACTION_PERSISTENCE_TIME_US + 1)
-            .is_empty());
+        let after_tx = host.tick(t1 + MAC_TRANSACTION_PERSISTENCE_TIME_US + 1);
+        assert!(after_tx
+            .iter()
+            .all(|f| decode_spinel_frame(f).unwrap().prop != Some(SpinelProp::StreamRaw)));
 
         // 3. Direct DataRequest expiry path (poll arrives past 7_680_000 us before tick()):
         //    must filter out the expired frame, return frame_sent = false, and emit PropValueRemove.
@@ -6480,9 +6480,14 @@ mod tests {
 
     #[test]
     fn loop9_configure_reporting_rejects_nonzero_dir_and_unknown_data_type() {
-        // Direction != 0x00 (e.g. 0x01 received attribute report) -> InvalidFrameControl.
+        // Direction == 0x01 (received attribute report, 5-byte record) parses cleanly; dir >= 0x02 -> InvalidFrameControl.
+        let mut dir_rx = vec![0x10, 0x01, ZCL_CMD_CONFIGURE_REPORTING];
+        dir_rx.extend_from_slice(&[0x01, 0x00, 0x00, 0x0A, 0x00]);
+        let (_, rx_cfgs) = parse_zcl_configure_reporting(&dir_rx).unwrap();
+        assert_eq!(rx_cfgs.len(), 1);
+        assert_eq!(rx_cfgs[0].max_interval, 0x000A);
         let mut dir_bad = vec![0x10, 0x01, ZCL_CMD_CONFIGURE_REPORTING];
-        dir_bad.extend_from_slice(&[0x01, 0x00, 0x00, 0x0A, 0x00]);
+        dir_bad.extend_from_slice(&[0x02, 0x00, 0x00, 0x0A, 0x00]);
         assert_eq!(
             parse_zcl_configure_reporting(&dir_bad),
             Err(ApsZclError::InvalidFrameControl)
@@ -6728,6 +6733,7 @@ mod tests {
             };
 
         // 1. Device sends Request-Key under ZIGBEE_ALLIANCE_09_KEY with high APS FC = 100.
+        host.permit_join(60, 0);
         host.register_pending_tclk(dev_ieee, new_tclk);
         let req_cmd = RequestKeyCommand {
             key_type: REQUEST_KEY_TYPE_TC_LINK_KEY,
@@ -8099,8 +8105,16 @@ mod tests {
         assert_eq!(bad_frames.len(), 1);
         let bad_mac = parse_frame(decode_spinel_frame(&bad_frames[0]).unwrap().payload).unwrap();
         let bad_nwk = decrypt_nwk_frame(bad_mac.payload, &TEST_NWK_KEY, None).unwrap();
-        let (_, bad_aps_len) = ApsHeader::parse(&bad_nwk.payload).unwrap();
-        let bad_confirm = ConfirmKeyCommand::parse(&bad_nwk.payload[bad_aps_len..]).unwrap();
+        let (bad_aps_hdr, bad_aps_len) = ApsHeader::parse(&bad_nwk.payload).unwrap();
+        assert!(bad_aps_hdr.security);
+        let (_, bad_confirm_plain) = decrypt_aps_command_payload(
+            &bad_nwk.payload,
+            bad_aps_len,
+            &ZIGBEE_ALLIANCE_09_KEY,
+            Some(COORD_IEEE),
+        )
+        .unwrap();
+        let bad_confirm = ConfirmKeyCommand::parse(&bad_confirm_plain).unwrap();
         assert_eq!(bad_confirm.status, APS_STATUS_SECURITY_FAIL);
         assert_eq!(host.device_link_key(dev_a_ieee), ZIGBEE_ALLIANCE_09_KEY);
 
@@ -8350,6 +8364,7 @@ mod tests {
             } else {
                 [0xA1u8; 16]
             };
+            host.permit_join(60, 0);
             host.register_pending_tclk(dev_ieee, new_tclk);
 
             // 1. Device sends APS-encrypted Request-Key(TCLK) via handle_spinel_rx.
@@ -10100,6 +10115,7 @@ mod tests {
         let mut cfg = ZigbeeHostConfig::new(0x1A62, COORD_IEEE, TEST_NWK_KEY, 15);
         cfg.tclk_rng_seed = Some([0x5Au8; 32]);
         let mut host = ZigbeeHost::new(cfg);
+        host.permit_join(60, 0);
 
         // Device sends APS-encrypted Request-Key(0x04) WITHOUT register_pending_tclk()!
         let req_cmd = RequestKeyCommand::trust_center_link_key();
@@ -10639,8 +10655,9 @@ mod tests {
         assert_eq!(host.short_to_ieee(remote_short), Some(remote_ieee));
         assert!(host.neighbors().get(remote_short).is_none());
         assert!(!host.is_sleepy_direct_neighbor(remote_short));
-        // Drain the relayed multi-hop Device_annce broadcast (05-3474-23 §3.6.6, radius 10 -> 9).
-        assert_eq!(host.tick(1_000).len(), 1);
+        // Drain the relayed multi-hop Device_annce broadcast (05-3474-23 §3.6.6, radius 10 -> 9,
+        // jittered up to 64 ms).
+        assert_eq!(host.tick(1_000 + 64_000).len(), 1);
 
         // 3. Incoming Link Status from an absent router repopulates it as Router & sets outgoing_cost
         let ls = build_link_status_cmd(
@@ -11893,6 +11910,7 @@ mod tests {
 
         // Incoming APS-secured Request-Key (NWK FC = 65, not multiple of 64, APS FC = 1)
         // -> APS FC advance sets rx_fc_dirty = true immediately!
+        host.permit_join(60, 4_000);
         let req_cmd = RequestKeyCommand::trust_center_link_key();
         let req_aps = encrypt_aps_cmd_for_test(
             2,
@@ -11966,6 +11984,7 @@ mod tests {
         cfg2.tclk_rng_seed = Some([0x5Au8; 32]);
         cfg2.initial_aps_frame_counter = 1 + SNAPSHOT_FC_SAFETY_JUMP;
         let mut host2 = ZigbeeHost::new(cfg2);
+        host2.permit_join(60, 4_000);
         host2.handle_spinel_rx(&rx_aps, 4_000).unwrap();
         let tx2 = host2.tick(4_000);
         assert_eq!(tx2.len(), 1);
@@ -15222,7 +15241,7 @@ mod tests {
         for i in 0..10u64 {
             let ieee = 0x0015_8D00_6100_0000 + i;
             let ev = flood_host
-                .handle_spinel_rx(&build_assoc_req(ieee, i as u8 + 1), 2_000)
+                .handle_spinel_rx(&build_assoc_req(ieee, i as u8 + 1), 2_000 + i * 1_000_000)
                 .unwrap();
             assert_eq!(
                 ev,
@@ -15422,7 +15441,7 @@ mod tests {
             multicast_ctrl: None,
             source_route: Some(SourceRouteSubframe {
                 relay_index: 1,
-                relays: vec![0x2001, 0x2002],
+                relays: vec![0x2001, COORDINATOR_SHORT_ADDR],
             }),
         };
         let aux_a = NwkAuxSecHeader::network_key(1, src_ieee, 0);
@@ -15478,7 +15497,7 @@ mod tests {
             dec_a.header.source_route,
             Some(SourceRouteSubframe {
                 relay_index: 0,
-                relays: vec![0x2001, 0x2002],
+                relays: vec![0x2001, COORDINATOR_SHORT_ADDR],
             })
         );
 
@@ -17092,6 +17111,7 @@ mod tests {
         let dev_short = 0x6101u16;
         let dev_ieee = 0x0015_8D00_8006_0001u64;
         host.import_backup_device(dev_short, dev_ieee, None);
+        host.permit_join(60, 0);
         let _ = host.take_rx_fc_dirty();
 
         // Send APS-encrypted RequestKey (APS FC = 10) with no tclk_master_secret and no pending TCLK
@@ -17563,18 +17583,12 @@ mod tests {
         );
         assert!(host.tick(2_000).is_empty());
 
-        // 3. Non-zero end_device_config -> replies UNSUPPORTED_FEATURE (0x02, parent_info = 0), not admitted.
+        // 3. Non-zero end_device_config from non-child -> silently dropped per §3.6.10.2 step 2.
         let rx_bad_cfg =
             build_ed_timeout_rx(0x3001, 0x3001, Some(child1_ieee), child1_ieee, 3, 8, 1);
         host.handle_spinel_rx(&rx_bad_cfg, 3_000).unwrap();
         let tx_bad = host.tick(3_000);
-        assert_eq!(tx_bad.len(), 1);
-        let sp_bad = decode_spinel_frame(&tx_bad[0]).unwrap();
-        let mac_bad = parse_frame(sp_bad.payload).unwrap();
-        let dec_bad = decrypt_nwk_frame(mac_bad.payload, &TEST_NWK_KEY, None).unwrap();
-        let rsp_bad = parse_end_device_timeout_rsp_cmd(&dec_bad.payload).unwrap();
-        assert_eq!(rsp_bad.status, ED_TIMEOUT_STATUS_UNSUPPORTED_FEATURE);
-        assert_eq!(rsp_bad.parent_info, 0);
+        assert!(tx_bad.is_empty());
         assert!(host.neighbors().get(0x3001).is_none());
 
         // 4. Valid direct-hop request from untracked EndDevice -> admits child1 as sleepy SED
@@ -17640,17 +17654,11 @@ mod tests {
         assert_ne!(rsp_ok.parent_info, 0);
         assert!(host.neighbors().get(0x3001).is_some());
 
-        // 5. Second child when max_end_device_children == 1 is full -> replies UNSUPPORTED_FEATURE (0x02).
+        // 5. Second child when max_end_device_children == 1 is full -> silently dropped per §3.6.10.2 step 2.
         let rx_full = build_ed_timeout_rx(0x3002, 0x3002, Some(child2_ieee), child2_ieee, 1, 8, 0);
         host.handle_spinel_rx(&rx_full, 5_000).unwrap();
         let tx_full = host.tick(5_000);
-        assert_eq!(tx_full.len(), 1);
-        let sp_full = decode_spinel_frame(&tx_full[0]).unwrap();
-        let mac_full = parse_frame(sp_full.payload).unwrap();
-        let dec_full = decrypt_nwk_frame(mac_full.payload, &TEST_NWK_KEY, None).unwrap();
-        let rsp_full = parse_end_device_timeout_rsp_cmd(&dec_full.payload).unwrap();
-        assert_eq!(rsp_full.status, ED_TIMEOUT_STATUS_UNSUPPORTED_FEATURE);
-        assert_eq!(rsp_full.parent_info, 0);
+        assert!(tx_full.is_empty());
     }
 
     #[test]
@@ -18433,7 +18441,7 @@ mod tests {
                 status: UpdateDeviceStatus::StandardUnsecuredJoin,
             };
             let ev = host.handle_update_device(0x2001, upd, 1_000).unwrap();
-            assert!(matches!(ev, HostEvent::UpdateDevice { .. }));
+            assert_eq!(ev, HostEvent::IgnoredMacFrame(FrameType::Data));
             assert!(
                 host.tick(1_000).is_empty(),
                 "invalid IEEE must not emit TransportKey"
@@ -18455,7 +18463,7 @@ mod tests {
         let ev = host
             .handle_update_device(0x2001, overflow_upd, 2_000)
             .unwrap();
-        assert!(matches!(ev, HostEvent::UpdateDevice { .. }));
+        assert_eq!(ev, HostEvent::IgnoredMacFrame(FrameType::Data));
         assert!(
             host.tick(2_000).is_empty(),
             "table-full UpdateDevice must not emit TransportKey"
@@ -19782,6 +19790,7 @@ mod tests {
         //    key rejoins disabled) while Permit-Join is open, FFD rejoin clears end_device_timeout.
         let (s3, i3) = (0x4643u16, 0x0015_8D00_8C00_0043u64);
         attach_ed(&mut host, s3, i3, 5_000);
+        host.set_allow_rejoins_with_well_known_key(true);
         let unsec_hdr = NwkHeader {
             frame_ctrl: NwkFrameControl {
                 frame_type: NwkFrameType::Command,
