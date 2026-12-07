@@ -997,12 +997,11 @@ fn a2_zdo_server_handlers_addr_req_match_desc_lqi_rtg_and_parent_annce() {
     assert_eq!(pa_rsp.status, ZDO_STATUS_SUCCESS);
     assert_eq!(pa_rsp.children, vec![child_ieee]);
     assert!(
-        !host
-            .export_snapshot()
+        host.export_snapshot()
             .devices
             .iter()
             .any(|d| d.ieee_addr == child_ieee && d.is_end_device),
-        "stale child must be removed after Parent_annce"
+        "active child in neighbor table must remain intact after Parent_annce"
     );
 
     // A2 #10: Mgmt_Rtg_req single-pass count & pagination.

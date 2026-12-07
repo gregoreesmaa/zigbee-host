@@ -6,7 +6,9 @@
 use ieee802154_core::frame::{Addr, FrameType, ParsedFrame};
 
 use super::{HostError, HostEvent, RxApsMeta, ZigbeeHost, MAC_BROADCAST_ADDR};
-use crate::green_power::{parse_gp_frame, GpDirection, GpError};
+use crate::green_power::{
+    parse_gp_frame, GpAppId, GpDirection, GpError, GpFrameType, GpSecurityLevel,
+};
 use crate::nwk::NwkError;
 
 impl ZigbeeHost {
@@ -27,8 +29,29 @@ impl ZigbeeHost {
                 mac.payload.first().copied().unwrap_or(0),
             )),
         })?;
-        // 14-0563-19 §A.1.5.1.1 (p. 44): silently drop frames with Direction = 0b1 (ToZgpd).
-        if gp.direction != GpDirection::FromZgpd {
+        // 14-0563-19 §A.1.5.1.1 (p. 44): silently drop frames with Direction = 0b1 (ToZgpd),
+        // AutoCommissioning && RxAfterTx, reserved dGP stub command IDs (>= 0xF0), or invalid
+        // Data GPDF addressing (SrcID 0 / >=0xFFFF_FFF9, IEEE 0 / u64::MAX, Endpoint 0xF1..=0xFE).
+        if gp.direction != GpDirection::FromZgpd || (gp.auto_commissioning && gp.rx_after_tx) {
+            return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
+        }
+        if gp.frame_type == GpFrameType::Data {
+            match gp.app_id {
+                GpAppId::SrcId => {
+                    if gp.src_id.is_none_or(|id| id == 0 || id >= 0xFFFF_FFF9) {
+                        return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
+                    }
+                }
+                GpAppId::Ieee => {
+                    if gp.src_ieee.is_none_or(|ieee| ieee == 0 || ieee == u64::MAX)
+                        || gp.endpoint.is_some_and(|ep| matches!(ep, 0xF1..=0xFE))
+                    {
+                        return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
+                    }
+                }
+            }
+        }
+        if gp.security_level != GpSecurityLevel::Encrypted4ByteFc4ByteMic && gp.command_id >= 0xF0 {
             return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
         }
         let seq_num = mac.prefix.seq_num.unwrap_or(0);

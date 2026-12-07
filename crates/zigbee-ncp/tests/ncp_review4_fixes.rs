@@ -449,17 +449,55 @@ fn green_power_sec_level_3_unknown_key_vs_valid_key_and_replay_protection() {
     );
     let _ = ncp.drain_znp_tx();
 
-    // 3. Tampered MIC must be DROPPED and must NOT advance replay counter.
+    // 3a. During commissioning mode, explicit-key decrypt failure falls through to
+    // GP Commissioning Notification (0x04) with SecurityProcessingFailed=1 and does NOT
+    // advance replay state.
     let mut tampered = gp_nwk[..gp_len].to_vec();
     tampered[gp_len - 1] ^= 0xFF;
-    ncp.feed_spinel_frame(&wrap_gp_mac_spinel(&tampered, 10), 7_000)
+    ncp.feed_spinel_frame(&wrap_gp_mac_spinel(&tampered, 10), 6_500)
+        .unwrap();
+    let comm_tampered_znp = decode_znp(&ncp.drain_znp_tx());
+    let comm_af = comm_tampered_znp
+        .iter()
+        .find(|f| f.subsys == MtSubsys::Af && f.cmd1 == af_cmd::INCOMING_MSG)
+        .expect("during commissioning, explicit-key decrypt failure must forward 0x04");
+    let comm_af = AfIncomingMsg::decode(&comm_af.payload).unwrap();
+    assert_eq!(comm_af.data[2], 0x04);
+    let comm_opts = u16::from_le_bytes([comm_af.data[3], comm_af.data[4]]);
+    assert_ne!(
+        comm_opts & (1 << 9),
+        0,
+        "SecurityProcessingFailed must be set"
+    );
+
+    // Exit GP Proxy Commissioning Mode (Action=Exit) before testing operational mode drop.
+    ncp.feed_znp_bytes(
+        &AfDataRequest {
+            dst_addr: 0xFFFD,
+            dst_endpoint: 242,
+            src_endpoint: 242,
+            cluster_id: 0x0021,
+            trans_id: 2,
+            options: 0,
+            radius: 30,
+            data: vec![0x19, 0x02, 0x02, 0x00],
+        }
+        .to_frame()
+        .encode(),
+        6_800,
+    );
+    let _ = ncp.drain_znp_tx();
+    let _ = ncp.drain_spinel_tx();
+
+    // 3b. In operational mode, tampered MIC must be DROPPED and must NOT advance replay counter.
+    ncp.feed_spinel_frame(&wrap_gp_mac_spinel(&tampered, 11), 7_000)
         .unwrap();
     let tampered_znp = decode_znp(&ncp.drain_znp_tx());
     assert!(
         !tampered_znp
             .iter()
             .any(|f| f.subsys == MtSubsys::Af && f.cmd1 == af_cmd::INCOMING_MSG),
-        "tampered GP frame must be dropped"
+        "tampered GP frame must be dropped in operational mode"
     );
 
     // 4. Valid SecLevel 3 frame must decrypt, verify CCM*, and emit GP Notification (0x00).

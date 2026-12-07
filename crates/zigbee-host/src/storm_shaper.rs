@@ -716,67 +716,6 @@ impl PendingOnOffMap {
     }
 }
 
-/// O(M + T) two-pointer safety check over sorted `members` and sorted `targets`:
-/// every group member must be either in `targets` or freshly known (within `state_ttl_us`)
-/// to be in `target_on` and NOT commanded to the opposite polarity in the same window.
-#[allow(clippy::too_many_arguments)]
-fn group_safe_two_pointer(
-    members: &[u16],
-    targets: &[u16],
-    opposite_targets: &[u16],
-    known_light_states: &FxHashMap<u16, (bool, u64)>,
-    unicast_queue: &VecDeque<UnicastTx>,
-    in_flight: &FxHashMap<(u16, u8), UnicastTx>,
-    pending_verifications: &[PendingVerification],
-    target_on: bool,
-    now_us: u64,
-    state_ttl_us: u64,
-) -> bool {
-    let mut mi = 0;
-    let mut ti = 0;
-    while mi < members.len() {
-        let m = members[mi];
-        while ti < targets.len() && targets[ti] < m {
-            ti += 1;
-        }
-        if ti < targets.len() && targets[ti] == m {
-            ti += 1;
-        } else {
-            if !opposite_targets.is_empty() && opposite_targets.binary_search(&m).is_ok() {
-                return false;
-            }
-            let Some(&(state, updated_at_us)) = known_light_states.get(&m) else {
-                return false;
-            };
-            if state_ttl_us == 0
-                || state != target_on
-                || now_us.saturating_sub(updated_at_us) >= state_ttl_us
-            {
-                return false;
-            }
-            if unicast_queue
-                .iter()
-                .any(|tx| tx.dst_addr == m && tx.cluster_id == CLUSTER_ON_OFF && tx.dst_ep == 1)
-            {
-                return false;
-            }
-            if in_flight.range((m, 0)..=(m, u8::MAX)).any(|(_, tx)| {
-                tx.cluster_id == CLUSTER_ON_OFF && tx.dst_ep == 1 && tx.last_tx_us >= updated_at_us
-            }) {
-                return false;
-            }
-            if pending_verifications
-                .iter()
-                .any(|v| v.dst_addr == m && v.expected_on != target_on)
-            {
-                return false;
-            }
-        }
-        mi += 1;
-    }
-    true
-}
-
 /// O(T + M) in-place sorted difference: removes all elements in sorted `to_remove`
 /// from sorted `targets`, preserving sorted order with zero allocations.
 fn remove_sorted_in_place(targets: &mut Vec<u16>, to_remove: &[u16]) {
@@ -1118,6 +1057,133 @@ impl StormShaper {
     }
 
     #[inline]
+    fn is_level_with_on_off_cmd(tx: &UnicastTx) -> bool {
+        tx.cluster_id == CLUSTER_LEVEL_CONTROL
+            && tx.dst_ep == 1
+            && tx.payload.len() >= 3
+            && (tx.payload[0] & 0x0F) == 0x01
+            && matches!(tx.payload[2], 0x04 | 0x05 | 0x06)
+    }
+
+    #[inline]
+    fn is_uncancelled_state_mutating_tx(tx: &UnicastTx) -> bool {
+        if tx.dst_ep != 1 || tx.payload.len() < 3 || (tx.payload[0] & 0x0F) != 0x01 {
+            return false;
+        }
+        let cmd_id = tx.payload[2];
+        match tx.cluster_id {
+            CLUSTER_ON_OFF => {
+                matches!(cmd_id, 0x00 | 0x01 | 0x02 | 0x40 | 0x41 | 0x42)
+                    && !Self::is_coalesceable_actuator_zcl(tx.cluster_id, &tx.payload)
+            }
+            CLUSTER_LEVEL_CONTROL => matches!(cmd_id, 0x04 | 0x05 | 0x06),
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn has_opposing_queued_groupcast(&self, short_addr: u16, target_on: bool) -> bool {
+        if self.pending_groupcasts.is_empty() && self.broadcast_queue.is_empty() {
+            return false;
+        }
+        let Some(groups) = self.member_to_groups.get(&short_addr) else {
+            return false;
+        };
+        let kind_opposes = |kind: GroupcastKind| {
+            if target_on {
+                matches!(kind, GroupcastKind::Off)
+            } else {
+                matches!(
+                    kind,
+                    GroupcastKind::On | GroupcastKind::Level { with_on_off: true }
+                )
+            }
+        };
+        for &gid in groups.as_slice() {
+            if self
+                .pending_groupcasts
+                .iter()
+                .any(|q| q.group_id == gid && kind_opposes(q.kind))
+            {
+                return true;
+            }
+            if self.broadcast_queue.iter().any(|q| {
+                matches!(
+                    q.groupcast,
+                    Some(GroupcastSemantics { group_id, kind })
+                        if group_id == gid && kind_opposes(kind)
+                )
+            }) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// O(M + T) two-pointer safety check over sorted `members` and sorted `targets`:
+    /// every group member must be either in `targets` or freshly known (within `state_ttl_us`)
+    /// to be in `target_on` and NOT commanded to the opposite polarity in the same window.
+    fn group_safe_two_pointer(
+        &self,
+        members: &[u16],
+        targets: &[u16],
+        opposite_targets: &[u16],
+        target_on: bool,
+        now_us: u64,
+    ) -> bool {
+        let mut mi = 0;
+        let mut ti = 0;
+        while mi < members.len() {
+            let m = members[mi];
+            while ti < targets.len() && targets[ti] < m {
+                ti += 1;
+            }
+            if ti < targets.len() && targets[ti] == m {
+                ti += 1;
+            } else {
+                if !opposite_targets.is_empty() && opposite_targets.binary_search(&m).is_ok() {
+                    return false;
+                }
+                let Some(&(state, updated_at_us)) = self.known_light_states.get(&m) else {
+                    return false;
+                };
+                if self.config.state_ttl_us == 0
+                    || state != target_on
+                    || now_us.saturating_sub(updated_at_us) >= self.config.state_ttl_us
+                {
+                    return false;
+                }
+                if self.has_opposing_queued_groupcast(m, target_on) {
+                    return false;
+                }
+                if self.unicast_queue.iter().any(|tx| {
+                    tx.dst_addr == m
+                        && ((tx.cluster_id == CLUSTER_ON_OFF && tx.dst_ep == 1)
+                            || Self::is_level_with_on_off_cmd(tx))
+                }) {
+                    return false;
+                }
+                if self.in_flight.range((m, 0)..=(m, u8::MAX)).any(|(_, tx)| {
+                    tx.last_tx_us >= updated_at_us
+                        && ((tx.cluster_id == CLUSTER_ON_OFF && tx.dst_ep == 1)
+                            || Self::is_level_with_on_off_cmd(tx))
+                }) {
+                    return false;
+                }
+                if self
+                    .pending_verifications
+                    .iter()
+                    .any(|v| v.dst_addr == m && v.expected_on != target_on)
+                {
+                    return false;
+                }
+            }
+            mi += 1;
+        }
+        true
+    }
+
+    #[inline]
     fn is_fresh_state_match(&self, short_addr: u16, target_on: bool, now_us: u64) -> bool {
         if self.config.state_ttl_us == 0 || self.known_light_states.is_empty() {
             return false;
@@ -1130,37 +1196,22 @@ impl StormShaper {
         ) {
             return false;
         }
-        if !self.pending_groupcasts.is_empty() || !self.broadcast_queue.is_empty() {
-            if let Some(groups) = self.member_to_groups.get(&short_addr) {
-                let kind_opposes = |kind: GroupcastKind| {
-                    if target_on {
-                        matches!(kind, GroupcastKind::Off)
-                    } else {
-                        matches!(
-                            kind,
-                            GroupcastKind::On | GroupcastKind::Level { with_on_off: true }
-                        )
-                    }
-                };
-                for &gid in groups.as_slice() {
-                    if self
-                        .pending_groupcasts
-                        .iter()
-                        .any(|q| q.group_id == gid && kind_opposes(q.kind))
-                    {
-                        return false;
-                    }
-                    if self.broadcast_queue.iter().any(|q| {
-                        matches!(
-                            q.groupcast,
-                            Some(GroupcastSemantics { group_id, kind })
-                                if group_id == gid && kind_opposes(kind)
-                        )
-                    }) {
-                        return false;
-                    }
-                }
-            }
+        if self.has_opposing_queued_groupcast(short_addr, target_on) {
+            return false;
+        }
+        if self
+            .unicast_queue
+            .iter()
+            .any(|tx| tx.dst_addr == short_addr && Self::is_uncancelled_state_mutating_tx(tx))
+        {
+            return false;
+        }
+        if self
+            .in_flight
+            .range((short_addr, 0)..=(short_addr, u8::MAX))
+            .any(|(_, tx)| Self::is_uncancelled_state_mutating_tx(tx))
+        {
+            return false;
         }
         true
     }
@@ -1372,8 +1423,9 @@ impl StormShaper {
         for read in 0..self.pending_zcl.len() {
             let entry = self.pending_zcl[read];
             if entry.0 == short_addr
-                && entry.2.cluster_id == cmd.cluster_id
-                && Self::zcl_cmd_supersedes(cmd.cluster_id, cmd.cmd_id, entry.2.cmd_id)
+                && ((entry.1 == src_ep && entry.2 == cmd)
+                    || (entry.2.cluster_id == cmd.cluster_id
+                        && Self::zcl_cmd_supersedes(cmd.cluster_id, cmd.cmd_id, entry.2.cmd_id)))
             {
                 if !replaced {
                     self.pending_zcl[write] = (short_addr, src_ep, cmd);
@@ -2683,6 +2735,7 @@ impl StormShaper {
                                 false
                             }
                         }
+                        CLUSTER_LEVEL_CONTROL if matches!(cmd_id, 0x05 | 0x06) => true,
                         _ => false,
                     };
                     if invalidate {
@@ -3052,17 +3105,12 @@ impl StormShaper {
                         insertion_sort_by_key(targets, |&x| x);
                         targets_sorted = true;
                     }
-                    group_safe_two_pointer(
+                    self.group_safe_two_pointer(
                         members,
                         targets,
                         opposite_targets,
-                        &self.known_light_states,
-                        &self.unicast_queue,
-                        &self.in_flight,
-                        &self.pending_verifications,
                         target_on,
                         now_us,
-                        self.config.state_ttl_us,
                     )
                 };
                 if safe {

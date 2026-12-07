@@ -124,7 +124,26 @@ impl<N: NvStore> ZigbeeNcp<N> {
         let Ok(gp) = parse_gp_frame(gp_mpdu, mac_src_ieee) else {
             return;
         };
-        if gp.direction != GpDirection::FromZgpd {
+        if gp.direction != GpDirection::FromZgpd || (gp.auto_commissioning && gp.rx_after_tx) {
+            return;
+        }
+        if gp.frame_type == GpFrameType::Data {
+            match gp.app_id {
+                GpAppId::SrcId => {
+                    if gp.src_id.is_none_or(|id| id == 0 || id >= 0xFFFF_FFF9) {
+                        return;
+                    }
+                }
+                GpAppId::Ieee => {
+                    if gp.src_ieee.is_none_or(|ieee| ieee == 0 || ieee == u64::MAX)
+                        || gp.endpoint.is_some_and(|ep| matches!(ep, 0xF1..=0xFE))
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+        if gp.security_level != GpSecurityLevel::Encrypted4ByteFc4ByteMic && gp.command_id >= 0xF0 {
             return;
         }
 
@@ -182,17 +201,11 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 } else {
                     None
                 };
-                if let Some(key) = explicit_key {
-                    let Ok(plain_len) =
-                        decrypt_gp_frame_into(gp_mpdu, &gp, &key, &mut plain_buf[..])
-                    else {
-                        // CCM* MIC verification failed against explicit key -> drop
-                        // frame without advancing replay state.
-                        return;
-                    };
-                    if plain_len == 0 {
-                        return;
-                    }
+                if let Some(plain_len) = explicit_key.as_ref().and_then(|key| {
+                    decrypt_gp_frame_into(gp_mpdu, &gp, key, &mut plain_buf[..])
+                        .ok()
+                        .filter(|&len| len > 0)
+                }) {
                     verified_for_replay = Some(true);
                     (plain_buf[0], &plain_buf[1..plain_len], false, None)
                 } else if let Some(plain_len) = fallback_nwk_key.and_then(|key| {
@@ -203,10 +216,10 @@ impl<N: NvStore> ZigbeeNcp<N> {
                     verified_for_replay = Some(false);
                     (plain_buf[0], &plain_buf[1..plain_len], false, None)
                 } else {
-                    // No matching provisioned or shared NWK key: NEVER strip MIC or emit
-                    // GP Notification (0x00). Forward as GP Commissioning Notification
-                    // (0x04) with SecurityProcessingFailed = 1 (bit 9) + 4-byte
-                    // SecurityMIC so Z2M's GP sink can decrypt and verify it.
+                    // Explicit key decryption failed or no matching provisioned/shared NWK key:
+                    // NEVER strip MIC or emit GP Notification (0x00). Forward as GP Commissioning
+                    // Notification (0x04) with SecurityProcessingFailed = 1 (bit 9) + 4-byte
+                    // SecurityMIC during commissioning mode, or drop in operational mode.
                     (
                         gp.command_id,
                         gp.command_payload,
@@ -216,6 +229,14 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 }
             }
         };
+
+        // Drop reserved dGP stub command IDs (>= 0xF0), including post-decrypt plaintext.
+        if (!sec_processing_failed
+            || gp.security_level != GpSecurityLevel::Encrypted4ByteFc4ByteMic)
+            && effective_cmd_id >= 0xF0
+        {
+            return;
+        }
 
         // 14-0563-19 §A.3.8.1 Figures 98–99 (p. 214–215) & §A.3.8.2 (p. 216):
         // Commissioning-only GPDFs (unverified security, Maintenance, 0xE0/0xE2/0xE3/0xE4)
@@ -262,11 +283,16 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 }
             }
         };
+        let effective_rx_after_tx = if gp.frame_type == GpFrameType::Maintenance {
+            !gp.auto_commissioning
+        } else {
+            gp.rx_after_tx
+        };
         // ZGP 14-0563 §A.3.3.4.1 (GP Notification 0x00, Table 23) &
         // §A.3.3.4.3 (GP Commissioning Notification 0x04, Table 25).
         let options: u16 = if is_commissioning {
             ((effective_app_id as u16) & 0x07)
-                | (u16::from(gp.rx_after_tx) << 3)
+                | (u16::from(effective_rx_after_tx) << 3)
                 | (sec_level << 4)
                 | (sec_key_type << 6)
                 | (u16::from(sec_processing_failed) << 9) // SecurityProcessingFailed
@@ -288,7 +314,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
         };
         let sec_fc = gp.sec_frame_counter.unwrap_or(u32::from(seq_num));
 
-        let mut zcl_buf = [0u8; 128];
+        let mut zcl_buf = [0u8; 144];
         zcl_buf[0] = 0x01; // ZCL cluster-specific, client-to-server
         zcl_buf[1] = seq_num;
         zcl_buf[2] = zcl_cmd;

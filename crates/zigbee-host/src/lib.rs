@@ -6488,18 +6488,18 @@ mod tests {
             Err(ApsZclError::InvalidFrameControl)
         );
 
-        // Unknown data type (0x38 = semi-float, not in supported table) -> UnsupportedDataType(0x38).
+        // Unknown data type (0x55, not in ZCL r8 Table 2-11) -> UnsupportedDataType(0x55).
         let mut unknown_dt = vec![0x10, 0x02, ZCL_CMD_CONFIGURE_REPORTING];
         unknown_dt.extend_from_slice(&[
             0x00, // dir = 0
             0x00, 0x00, // attr_id
-            0x38, // unknown data_type
+            0x55, // unknown data_type
             0x01, 0x00, // min_interval
             0x10, 0x00, // max_interval
         ]);
         assert_eq!(
             parse_zcl_configure_reporting(&unknown_dt),
-            Err(ApsZclError::UnsupportedDataType(0x38))
+            Err(ApsZclError::UnsupportedDataType(0x55))
         );
 
         // Known discrete (Bool, CharString) + analog (Uint16) still parse cleanly.

@@ -14,8 +14,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use ieee802154_core::aes_ccm::{
-    ccm_star_decrypt, ccm_star_decrypt_with_cipher, ccm_star_encrypt_with_cipher,
-    encrypt_block_oneshot, Aes128, Aes128BlockCipher, CcmError, SecurityLevel,
+    ccm_star_decrypt_with_cipher, ccm_star_encrypt_with_cipher, encrypt_block_oneshot, Aes128,
+    Aes128BlockCipher, CcmError, SecurityLevel,
 };
 use ieee802154_core::crc::hdlc_fcs;
 use subtle::ConstantTimeEq;
@@ -1344,53 +1344,22 @@ pub fn parse_transport_key_aps(
     if !aps_hdr.security {
         return Err(ApsZclError::SecurityNotEnabled);
     }
-    let (aux, aux_len) = NwkAuxSecHeader::parse(&bytes[hdr_len..])?;
+    let (aux, _) = NwkAuxSecHeader::parse(&bytes[hdr_len..])?;
     if aux.key_type != ZigbeeKeyType::KeyTransportKey {
         return Err(ApsZclError::Nwk(NwkError::InvalidKeyType(
             aux.key_type as u8,
         )));
     }
-    let body_start = hdr_len + aux_len;
-    if bytes.len() < body_start + 4 {
-        return Err(ApsZclError::TooShort);
-    }
-    let mic_start = bytes.len() - 4;
-    let mut plaintext = bytes[body_start..mic_start].to_vec();
-    let mic = &bytes[mic_start..];
-
-    let src_ieee = aux
-        .source_ieee
-        .or(fallback_tc_ieee)
-        .ok_or(ApsZclError::MissingSourceIeee)?;
-
-    let mut aux_crypto_buf = [0u8; 14];
-    let aux_crypto_len = aux.try_encode_into(aux.sec_ctrl_crypto(), &mut aux_crypto_buf)?;
-    let aad_len = hdr_len + aux_crypto_len;
-    let mut aad = [0u8; 23];
-    aad[..hdr_len].copy_from_slice(&bytes[..hdr_len]);
-    aad[hdr_len..aad_len].copy_from_slice(&aux_crypto_buf[..aux_crypto_len]);
-
-    let mut key_transport_key = resolve_key_transport_key(tc_link_key);
-    let nonce = build_zigbee_nonce(src_ieee, aux.frame_counter, aux.sec_ctrl_crypto());
-
-    let dec_res = ccm_star_decrypt(
-        &key_transport_key,
-        &nonce,
-        &aad[..aad_len],
-        &mut plaintext,
-        mic,
-        SecurityLevel::EncMic32,
-    );
-    key_transport_key.zeroize();
-    if let Err(err) = dec_res {
-        plaintext.as_mut_slice().zeroize();
-        return Err(err.into());
-    }
-
-    let parse_res = TransportKeyCommand::parse(&plaintext);
-    plaintext.as_mut_slice().zeroize();
-    let cmd = parse_res?;
-    Ok((aps_hdr, aux.frame_counter, cmd))
+    let mut plaintext = zeroize::Zeroizing::new([0u8; 40]);
+    let (frame_counter, pt_len) = decrypt_aps_command_payload_into(
+        bytes,
+        hdr_len,
+        tc_link_key,
+        fallback_tc_ieee,
+        plaintext.as_mut_slice(),
+    )?;
+    let cmd = TransportKeyCommand::parse(&plaintext[..pt_len])?;
+    Ok((aps_hdr, frame_counter, cmd))
 }
 
 /// Payload of a Zigbee APS `Transport-Key` (`0x05`) Trust Center Link Key (`0x04`) command
@@ -1512,53 +1481,22 @@ pub fn parse_transport_link_key_aps(
     if !aps_hdr.security {
         return Err(ApsZclError::SecurityNotEnabled);
     }
-    let (aux, aux_len) = NwkAuxSecHeader::parse(&bytes[hdr_len..])?;
+    let (aux, _) = NwkAuxSecHeader::parse(&bytes[hdr_len..])?;
     if aux.key_type != ZigbeeKeyType::KeyLoadKey {
         return Err(ApsZclError::Nwk(NwkError::InvalidKeyType(
             aux.key_type as u8,
         )));
     }
-    let body_start = hdr_len + aux_len;
-    if bytes.len() < body_start + 4 {
-        return Err(ApsZclError::TooShort);
-    }
-    let mic_start = bytes.len() - 4;
-    let mut plaintext = bytes[body_start..mic_start].to_vec();
-    let mic = &bytes[mic_start..];
-
-    let src_ieee = aux
-        .source_ieee
-        .or(fallback_tc_ieee)
-        .ok_or(ApsZclError::MissingSourceIeee)?;
-
-    let mut aux_crypto_buf = [0u8; 14];
-    let aux_crypto_len = aux.try_encode_into(aux.sec_ctrl_crypto(), &mut aux_crypto_buf)?;
-    let aad_len = hdr_len + aux_crypto_len;
-    let mut aad = [0u8; 23];
-    aad[..hdr_len].copy_from_slice(&bytes[..hdr_len]);
-    aad[hdr_len..aad_len].copy_from_slice(&aux_crypto_buf[..aux_crypto_len]);
-
-    let mut key_load_key = resolve_key_load_key(current_tc_link_key);
-    let nonce = build_zigbee_nonce(src_ieee, aux.frame_counter, aux.sec_ctrl_crypto());
-
-    let dec_res = ccm_star_decrypt(
-        &key_load_key,
-        &nonce,
-        &aad[..aad_len],
-        &mut plaintext,
-        mic,
-        SecurityLevel::EncMic32,
-    );
-    key_load_key.zeroize();
-    if let Err(err) = dec_res {
-        plaintext.as_mut_slice().zeroize();
-        return Err(err.into());
-    }
-
-    let parse_res = TransportLinkKeyCommand::parse(&plaintext);
-    plaintext.as_mut_slice().zeroize();
-    let cmd = parse_res?;
-    Ok((aps_hdr, aux.frame_counter, cmd))
+    let mut plaintext = zeroize::Zeroizing::new([0u8; 40]);
+    let (frame_counter, pt_len) = decrypt_aps_command_payload_into(
+        bytes,
+        hdr_len,
+        current_tc_link_key,
+        fallback_tc_ieee,
+        plaintext.as_mut_slice(),
+    )?;
+    let cmd = TransportLinkKeyCommand::parse(&plaintext[..pt_len])?;
+    Ok((aps_hdr, frame_counter, cmd))
 }
 
 /// Decrypt an APS-encrypted command or data payload (when `aps_hdr.security == true`) into
@@ -2991,18 +2929,35 @@ impl SimpleDescRsp {
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let desc_bytes = self
-            .descriptor
-            .as_ref()
-            .map(SimpleDescriptor::encode)
-            .unwrap_or_default();
-        let desc_len = desc_bytes.len().min(u8::MAX as usize);
+        const MAX_CLUSTERS: usize = (u8::MAX as usize - 8) / 2;
+        let Some(desc) = &self.descriptor else {
+            let mut out = Vec::with_capacity(5);
+            out.push(self.tsn);
+            out.push(self.status);
+            out.extend_from_slice(&self.nwk_addr_of_interest.to_le_bytes());
+            out.push(0);
+            return out;
+        };
+        let in_cnt = desc.in_clusters.len().min(MAX_CLUSTERS);
+        let out_cnt = desc.out_clusters.len().min(MAX_CLUSTERS - in_cnt);
+        let desc_len = 8 + (in_cnt + out_cnt) * 2;
         let mut out = Vec::with_capacity(5 + desc_len);
         out.push(self.tsn);
         out.push(self.status);
         out.extend_from_slice(&self.nwk_addr_of_interest.to_le_bytes());
         out.push(desc_len as u8);
-        out.extend_from_slice(&desc_bytes[..desc_len]);
+        out.push(desc.endpoint);
+        out.extend_from_slice(&desc.profile_id.to_le_bytes());
+        out.extend_from_slice(&desc.device_id.to_le_bytes());
+        out.push(desc.device_version & 0x0F);
+        out.push(in_cnt as u8);
+        for &c in &desc.in_clusters[..in_cnt] {
+            out.extend_from_slice(&c.to_le_bytes());
+        }
+        out.push(out_cnt as u8);
+        for &c in &desc.out_clusters[..out_cnt] {
+            out.extend_from_slice(&c.to_le_bytes());
+        }
         out
     }
 
@@ -3811,46 +3766,35 @@ pub fn build_zcl_configure_reporting(tsn: u8, configs: &[ReportingConfig]) -> Ve
     out
 }
 
-/// Returns the fixed byte width of common ZCL data types, if fixed-width.
+/// Returns the fixed byte width of ZCL r8 Table 2-11 data types, if fixed-width.
 pub const fn zcl_type_width(data_type: u8) -> Option<usize> {
     match data_type {
-        ZCL_TYPE_DATA8 | ZCL_TYPE_BOOL | ZCL_TYPE_BITMAP8 | ZCL_TYPE_UINT8 | ZCL_TYPE_INT8
-        | ZCL_TYPE_ENUM8 => Some(1),
-        ZCL_TYPE_DATA16 | ZCL_TYPE_BITMAP16 | ZCL_TYPE_UINT16 | ZCL_TYPE_INT16
-        | ZCL_TYPE_ENUM16 => Some(2),
-        ZCL_TYPE_UINT24 | ZCL_TYPE_INT24 => Some(3),
-        ZCL_TYPE_DATA32
-        | ZCL_TYPE_BITMAP32
-        | ZCL_TYPE_UINT32
-        | ZCL_TYPE_INT32
-        | ZCL_TYPE_SINGLE_FLOAT => Some(4),
-        ZCL_TYPE_UINT40 => Some(5),
-        ZCL_TYPE_UINT48 => Some(6),
-        ZCL_TYPE_UINT56 => Some(7),
-        ZCL_TYPE_UINT64 | ZCL_TYPE_INT64 | ZCL_TYPE_IEEE_ADDR => Some(8),
+        // 1-byte: data8, bool, map8, uint8, int8, enum8
+        0x08 | 0x10 | 0x18 | 0x20 | 0x28 | 0x30 => Some(1),
+        // 2-byte: data16, map16, uint16, int16, enum16, semi-float, clusterId, attribId
+        0x09 | 0x19 | 0x21 | 0x29 | 0x31 | 0x38 | 0xE8 | 0xE9 => Some(2),
+        // 3-byte: data24, map24, uint24, int24
+        0x0A | 0x1A | 0x22 | 0x2A => Some(3),
+        // 4-byte: data32, map32, uint32, int32, single-float, ToD, date, UTCTime, bacOID
+        0x0B | 0x1B | 0x23 | 0x2B | 0x39 | 0xE0 | 0xE1 | 0xE2 | 0xEA => Some(4),
+        // 5-byte: data40, map40, uint40, int40
+        0x0C | 0x1C | 0x24 | 0x2C => Some(5),
+        // 6-byte: data48, map48, uint48, int48
+        0x0D | 0x1D | 0x25 | 0x2D => Some(6),
+        // 7-byte: data56, map56, uint56, int56
+        0x0E | 0x1E | 0x26 | 0x2E => Some(7),
+        // 8-byte: data64, map64, uint64, int64, double-float, EUI64
+        0x0F | 0x1F | 0x27 | 0x2F | 0x3A | 0xF0 => Some(8),
+        // 16-byte: key128
+        0xF1 => Some(16),
         _ => None,
     }
 }
 
-/// Returns `true` if a ZCL data type is analog (carries a reportable change field in `ConfigureReporting`).
+/// Returns `true` if a ZCL r8 Table 2-11 data type is analog (carries a reportable change field in
+/// `ConfigureReporting`).
 pub const fn zcl_type_is_analog(data_type: u8) -> bool {
-    matches!(
-        data_type,
-        ZCL_TYPE_UINT8
-            | ZCL_TYPE_UINT16
-            | ZCL_TYPE_UINT24
-            | ZCL_TYPE_UINT32
-            | ZCL_TYPE_UINT40
-            | ZCL_TYPE_UINT48
-            | ZCL_TYPE_UINT56
-            | ZCL_TYPE_UINT64
-            | ZCL_TYPE_INT8
-            | ZCL_TYPE_INT16
-            | ZCL_TYPE_INT24
-            | ZCL_TYPE_INT32
-            | ZCL_TYPE_INT64
-            | ZCL_TYPE_SINGLE_FLOAT
-    )
+    matches!(data_type, 0x20..=0x2F | 0x38..=0x3A | 0xE0..=0xE2)
 }
 
 /// Parse a ZCL Global `ConfigureReporting` (`0x06`) frame.
@@ -3888,7 +3832,10 @@ pub fn parse_zcl_configure_reporting(
             pos += w;
             rc
         } else if zcl_type_width(data_type).is_some()
-            || matches!(data_type, ZCL_TYPE_OCTET_STRING | ZCL_TYPE_CHAR_STRING)
+            || matches!(
+                data_type,
+                ZCL_TYPE_OCTET_STRING | ZCL_TYPE_CHAR_STRING | 0x43 | 0x44
+            )
         {
             Vec::new()
         } else {
@@ -4208,7 +4155,11 @@ fn parse_zcl_value(data_type: u8, bytes: &[u8], pos: &mut usize) -> Result<ZclVa
             if bytes.len() < *pos + 1 {
                 return Err(ApsZclError::TooShort);
             }
-            let v = bytes[*pos] != 0;
+            let v = match bytes[*pos] {
+                0x00 => false,
+                0x01 => true,
+                other => return Err(ApsZclError::InvalidStatus(other)),
+            };
             *pos += 1;
             ZclValue::Bool(v)
         }

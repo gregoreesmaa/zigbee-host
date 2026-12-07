@@ -167,6 +167,7 @@ impl ZigbeeHost {
                         nwk_header,
                         mac_src,
                         &aps,
+                        aps_originator_ieee,
                         &nwk_payload[aps_len..],
                         now_us,
                         incoming_cost,
@@ -293,12 +294,7 @@ impl ZigbeeHost {
             return Err(HostError::ApsZcl(ApsZclError::ReplayDetected));
         };
         if rec.has_aps_fc() && aps_fc <= rec.incoming_aps_fc {
-            if aps_fc == rec.incoming_aps_fc
-                && aps.ack_request
-                && self
-                    .aps_dup_table
-                    .contains(src_addr, aps.aps_counter, now_us)
-            {
+            if aps_fc == rec.incoming_aps_fc && aps.ack_request {
                 if aps.extended_header {
                     if let Some(eh) = aps.ext_hdr {
                         if eh.fragmentation == 0x01 || eh.fragmentation == 0x02 {
@@ -307,25 +303,61 @@ impl ZigbeeHost {
                             } else {
                                 eh.block_number.unwrap_or(0)
                             };
-                            self.enqueue_aps_frag_ack(src_addr, aps, ack_blk, 0xFF, now_us);
-                            return Ok((
-                                HostEvent::DuplicateApsFrame {
-                                    src_addr,
-                                    aps_counter: aps.aps_counter,
-                                },
-                                None,
-                            ));
+                            if self
+                                .aps_dup_table
+                                .contains(src_addr, aps.aps_counter, now_us)
+                            {
+                                self.enqueue_aps_frag_ack(src_addr, aps, ack_blk, 0xFF, now_us);
+                                return Ok((
+                                    HostEvent::DuplicateApsFrame {
+                                        src_addr,
+                                        aps_counter: aps.aps_counter,
+                                    },
+                                    None,
+                                ));
+                            }
+                            let mut active_frag_dup = false;
+                            for slot in self.aps_frag_slots.iter_mut() {
+                                if slot.in_use
+                                    && now_us.saturating_sub(slot.last_rx_us) < APS_FRAG_TTL_US
+                                    && slot.src_addr == src_addr
+                                    && slot.aps_counter == aps.aps_counter
+                                    && slot.security
+                                    && slot.originator_ieee == aps_originator_ieee
+                                    && ack_blk < slot.next_expected_block
+                                {
+                                    slot.last_rx_us = now_us;
+                                    active_frag_dup = true;
+                                    break;
+                                }
+                            }
+                            if active_frag_dup {
+                                self.enqueue_aps_frag_ack(src_addr, aps, ack_blk, 0xFF, now_us);
+                                return Ok((
+                                    HostEvent::DuplicateApsFrame {
+                                        src_addr,
+                                        aps_counter: aps.aps_counter,
+                                    },
+                                    None,
+                                ));
+                            }
+                            return Err(HostError::ApsZcl(ApsZclError::ReplayDetected));
                         }
                     }
                 }
-                self.maybe_enqueue_aps_ack(src_addr, aps, now_us);
-                return Ok((
-                    HostEvent::DuplicateApsFrame {
-                        src_addr,
-                        aps_counter: aps.aps_counter,
-                    },
-                    None,
-                ));
+                if self
+                    .aps_dup_table
+                    .contains(src_addr, aps.aps_counter, now_us)
+                {
+                    self.maybe_enqueue_aps_ack(src_addr, aps, now_us);
+                    return Ok((
+                        HostEvent::DuplicateApsFrame {
+                            src_addr,
+                            aps_counter: aps.aps_counter,
+                        },
+                        None,
+                    ));
+                }
             }
             return Err(HostError::ApsZcl(ApsZclError::ReplayDetected));
         }
@@ -339,6 +371,7 @@ impl ZigbeeHost {
                 nwk_header,
                 mac_src,
                 aps,
+                aps_originator_ieee,
                 &aps_dec_buf[..dec_len],
                 now_us,
                 incoming_cost,
@@ -484,7 +517,9 @@ impl ZigbeeHost {
                                     meta,
                                 ));
                             }
-                            Err(ApsZclError::UnsupportedDataType(_)) => {
+                            Err(
+                                ApsZclError::UnsupportedDataType(_) | ApsZclError::InvalidStatus(_),
+                            ) => {
                                 if zcl_hdr.manufacturer_code.is_none()
                                     && cluster_id == CLUSTER_ON_OFF
                                     && src_ep == 1
@@ -525,7 +560,9 @@ impl ZigbeeHost {
                                     meta,
                                 ));
                             }
-                            Err(ApsZclError::UnsupportedDataType(_)) => {
+                            Err(
+                                ApsZclError::UnsupportedDataType(_) | ApsZclError::InvalidStatus(_),
+                            ) => {
                                 if zcl_hdr.manufacturer_code.is_none()
                                     && cluster_id == CLUSTER_ON_OFF
                                     && src_ep == 1
@@ -606,6 +643,7 @@ impl ZigbeeHost {
         nwk_header: &NwkHeader,
         mac_src: Addr,
         aps: &ApsHeader,
+        aps_originator_ieee: u64,
         frag_payload: &[u8],
         now_us: u64,
         incoming_cost: u8,
@@ -624,10 +662,10 @@ impl ZigbeeHost {
             .block_number
             .ok_or(HostError::ApsZcl(ApsZclError::TooShort))?;
 
-        // Expire stale reassembly slots.
+        // Expire stale reassembly slots (zeroizing any buffered plaintext).
         for slot in self.aps_frag_slots.iter_mut() {
             if slot.in_use && now_us.saturating_sub(slot.last_rx_us) >= APS_FRAG_TTL_US {
-                slot.in_use = false;
+                slot.clear();
             }
         }
 
@@ -662,14 +700,32 @@ impl ZigbeeHost {
             {
                 return Err(HostError::ApsZcl(ApsZclError::UnsupportedExtendedHeader));
             }
-            // Reuse existing slot for same (src_addr, aps_counter), else first free, else oldest.
+            // Check for an existing in-use slot matching (src_addr, aps_counter, security, originator_ieee)
+            // before allocating or overwriting.
+            if let Some(existing_idx) = self.aps_frag_slots.iter().position(|s| {
+                s.in_use
+                    && s.src_addr == src_addr
+                    && s.aps_counter == aps.aps_counter
+                    && s.security == aps.security
+                    && s.originator_ieee == aps_originator_ieee
+            }) {
+                if self.aps_frag_slots[existing_idx].next_expected_block == 1 {
+                    self.aps_frag_slots[existing_idx].last_rx_us = now_us;
+                    self.enqueue_aps_frag_ack(src_addr, aps, 0, 0xFF, now_us);
+                }
+                return Ok((
+                    HostEvent::DuplicateApsFrame {
+                        src_addr,
+                        aps_counter: aps.aps_counter,
+                    },
+                    None,
+                ));
+            }
+            // Allocate first free slot, else evict oldest slot (zeroizing previous payload).
             let slot_idx = self
                 .aps_frag_slots
                 .iter()
-                .position(|s| {
-                    s.in_use && s.src_addr == src_addr && s.aps_counter == aps.aps_counter
-                })
-                .or_else(|| self.aps_frag_slots.iter().position(|s| !s.in_use))
+                .position(|s| !s.in_use)
                 .unwrap_or_else(|| {
                     self.aps_frag_slots
                         .iter()
@@ -678,9 +734,14 @@ impl ZigbeeHost {
                         .map_or(0, |(i, _)| i)
                 });
             let slot = &mut self.aps_frag_slots[slot_idx];
+            if slot.in_use {
+                slot.clear();
+            }
             slot.in_use = true;
             slot.src_addr = src_addr;
             slot.aps_counter = aps.aps_counter;
+            slot.security = aps.security;
+            slot.originator_ieee = aps_originator_ieee;
             slot.total_blocks = total_blocks;
             slot.next_expected_block = 1;
             slot.buf[..frag_payload.len()].copy_from_slice(frag_payload);
@@ -691,11 +752,11 @@ impl ZigbeeHost {
             self.enqueue_aps_frag_ack(src_addr, aps, 0, 0xFF, now_us);
 
             if total_blocks == 1 {
-                let mut reassembled = [0u8; APS_FRAG_MAX_PAYLOAD];
+                let mut reassembled = Zeroizing::new([0u8; APS_FRAG_MAX_PAYLOAD]);
                 let total_len = self.aps_frag_slots[slot_idx].len;
                 reassembled[..total_len]
                     .copy_from_slice(&self.aps_frag_slots[slot_idx].buf[..total_len]);
-                self.aps_frag_slots[slot_idx].in_use = false;
+                self.aps_frag_slots[slot_idx].clear();
                 self.aps_dup_table
                     .check_and_insert(src_addr, aps.aps_counter, now_us);
                 return self.dispatch_aps_data_payload(
@@ -723,11 +784,16 @@ impl ZigbeeHost {
 
         // Subsequent fragment (`fragmentation == 0x02`): blk_field is 0-based block index (>= 1).
         let block_idx = blk_field;
-        let Some(slot_idx) = self
-            .aps_frag_slots
-            .iter()
-            .position(|s| s.in_use && s.src_addr == src_addr && s.aps_counter == aps.aps_counter)
-        else {
+        if block_idx == 0 {
+            return Err(HostError::ApsZcl(ApsZclError::UnsupportedExtendedHeader));
+        }
+        let Some(slot_idx) = self.aps_frag_slots.iter().position(|s| {
+            s.in_use
+                && s.src_addr == src_addr
+                && s.aps_counter == aps.aps_counter
+                && s.security == aps.security
+                && s.originator_ieee == aps_originator_ieee
+        }) else {
             // No active reassembly slot -> drop without ACK (§2.2.8.4.5.4 p. 105).
             return Ok((
                 HostEvent::IgnoredMacFrame(ieee802154_core::frame::FrameType::Data),
@@ -761,7 +827,7 @@ impl ZigbeeHost {
 
         let cur_len = self.aps_frag_slots[slot_idx].len;
         if cur_len + frag_payload.len() > APS_FRAG_MAX_PAYLOAD {
-            self.aps_frag_slots[slot_idx].in_use = false;
+            self.aps_frag_slots[slot_idx].clear();
             return Err(HostError::ApsZcl(ApsZclError::BufferTooSmall));
         }
         self.aps_frag_slots[slot_idx].buf[cur_len..cur_len + frag_payload.len()]
@@ -773,11 +839,11 @@ impl ZigbeeHost {
         self.enqueue_aps_frag_ack(src_addr, aps, block_idx, 0xFF, now_us);
 
         if self.aps_frag_slots[slot_idx].next_expected_block == total_blocks {
-            let mut reassembled = [0u8; APS_FRAG_MAX_PAYLOAD];
+            let mut reassembled = Zeroizing::new([0u8; APS_FRAG_MAX_PAYLOAD]);
             let total_len = self.aps_frag_slots[slot_idx].len;
             reassembled[..total_len]
                 .copy_from_slice(&self.aps_frag_slots[slot_idx].buf[..total_len]);
-            self.aps_frag_slots[slot_idx].in_use = false;
+            self.aps_frag_slots[slot_idx].clear();
             self.aps_dup_table
                 .check_and_insert(src_addr, aps.aps_counter, now_us);
             return self.dispatch_aps_data_payload(
