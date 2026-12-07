@@ -524,6 +524,19 @@ pub(in crate::host) const APS_FRAG_TTL_US: u64 = 8_000_000;
 
 /// BDB `bdbTrustCenterNodeJoinTimeout` (`13-0402-13` §10.2.5 / Table 5: 15 seconds).
 pub(in crate::host) const BDB_TC_NODE_JOIN_TIMEOUT_US: u64 = 15_000_000;
+/// Bounded APS retry interval for unACKed `Confirm-Key` responses (800 ms).
+pub(in crate::host) const CONFIRM_KEY_RETRY_INTERVAL_US: u64 = 800_000;
+/// Maximum APS retries for an unACKed `Confirm-Key` response (`2` retries).
+pub(in crate::host) const CONFIRM_KEY_MAX_RETRIES: u8 = 2;
+
+/// Pending bounded APS retry for an unACKed `Confirm-Key` (`0x10`) response.
+pub(in crate::host) struct PendingConfirmKeyRetry {
+    pub(in crate::host) src_short: u16,
+    pub(in crate::host) aps_counter: u8,
+    pub(in crate::host) frame: Vec<u8>,
+    pub(in crate::host) next_retry_us: u64,
+    pub(in crate::host) retries_left: u8,
+}
 
 /// Active unsecured join awaiting BDB TCLK exchange (`Request-Key` -> `Verify-Key`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -746,6 +759,7 @@ pub struct ZigbeeHost {
     tclk_diag_count: u8,
     tclk_diag_total: u16,
     last_confirm_key: Option<(u16, u8)>,
+    pending_confirm_key_retry: Option<PendingConfirmKeyRetry>,
     last_device_left_flags: (bool, bool),
 }
 
@@ -848,6 +862,7 @@ impl ZigbeeHost {
             tclk_diag_count: 0,
             tclk_diag_total: 0,
             last_confirm_key: None,
+            pending_confirm_key_retry: None,
             last_device_left_flags: (false, false),
         }
     }
@@ -1242,6 +1257,19 @@ impl ZigbeeHost {
         self.last_tick_us = self.last_tick_us.max(now_us);
         self.rebase_restored_children(now_us);
         self.tick_tclk_timeouts(now_us);
+        if let Some(ref mut retry) = self.pending_confirm_key_retry {
+            if now_us >= retry.next_retry_us {
+                let src_short = retry.src_short;
+                let frame = retry.frame.clone();
+                retry.retries_left = retry.retries_left.saturating_sub(1);
+                if retry.retries_left == 0 {
+                    self.pending_confirm_key_retry = None;
+                } else {
+                    retry.next_retry_us = now_us.saturating_add(CONFIRM_KEY_RETRY_INTERVAL_US);
+                }
+                self.enqueue_reply_spinel(src_short, frame, now_us);
+            }
+        }
         if !self.end_device_children.is_empty() && now_us >= self.next_child_aging_due_us {
             self.tick_child_aging(now_us);
         }
@@ -1551,6 +1579,13 @@ impl ZigbeeHost {
             self.addr_table_dirty = true;
         }
         let mapped_short = removed_rec.and_then(|rec| rec.short_opt());
+        if self
+            .pending_confirm_key_retry
+            .as_ref()
+            .is_some_and(|r| r.src_short == short_addr || mapped_short == Some(r.src_short))
+        {
+            self.pending_confirm_key_retry = None;
+        }
         if let Some(s) = mapped_short {
             self.addr_table_dirty = true;
             self.short_to_ieee.remove(&s);

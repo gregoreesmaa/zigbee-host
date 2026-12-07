@@ -1280,3 +1280,236 @@ fn r3_26_27_28_aps_ext_zgp_maint_zcl_and_spinel_mac_nwk_polish() {
         CcmError::AuthFailed,
     );
 }
+
+#[test]
+fn test_diag_dev_leave_ring_dedup() {
+    let mut host = ZigbeeHost::new(ZigbeeHostConfig::new(
+        TEST_PAN_ID,
+        COORD_IEEE,
+        TEST_NWK_KEY,
+        TEST_CHANNEL,
+    ));
+
+    let leaving_ieee = 0x54EF_4410_0123_4567u64;
+    let leaving_short = 0x3A10u16;
+    let upd = UpdateDeviceCommand {
+        device_ieee: leaving_ieee,
+        device_short: leaving_short,
+        status: UpdateDeviceStatus::DeviceLeft,
+    }
+    .encode();
+
+    // Five different routers echo Update-Device(DeviceLeft) for the same device.
+    for i in 0u16..5 {
+        let router_short = 0x2000 + i;
+        let router_ieee = 0x0015_8D00_9999_0000 + u64::from(i);
+        let aps_cmd = encrypt_aps_cmd(
+            10 + i as u8,
+            1,
+            router_ieee,
+            &ZIGBEE_ALLIANCE_09_KEY,
+            ZigbeeKeyType::DataKey,
+            &upd,
+        );
+        let rx = build_nwk_spinel(
+            router_short,
+            router_short,
+            COORDINATOR_SHORT_ADDR,
+            router_ieee,
+            NwkFrameType::Data,
+            1,
+            10,
+            1 + i as u8,
+            Some(router_ieee),
+            None,
+            &aps_cmd,
+        );
+        let ev = host
+            .handle_spinel_rx(&rx, 10_000 + u64::from(i) * 1_000)
+            .unwrap();
+        assert_eq!(
+            ev,
+            HostEvent::DeviceLeft {
+                short_addr: leaving_short,
+                ieee: leaving_ieee,
+                rejoin: false,
+            }
+        );
+    }
+
+    let mut diag = [0u8; 256];
+    let n = host.encode_tclk_diag(&mut diag);
+    assert!(n >= 12);
+    let total = u16::from_le_bytes([diag[0], diag[1]]);
+    let count = diag[2];
+    assert_eq!(total, 1, "consecutive identical DIAG_DEV_LEAVE must dedup");
+    assert_eq!(count, 1);
+    assert_eq!(diag[4], 7); // DIAG_DEV_LEAVE
+
+    // A different device leaving MUST still be recorded.
+    let other_ieee = 0x54EF_4410_0123_9999u64;
+    let other_short = 0x3A20u16;
+    let upd2 = UpdateDeviceCommand {
+        device_ieee: other_ieee,
+        device_short: other_short,
+        status: UpdateDeviceStatus::DeviceLeft,
+    }
+    .encode();
+    let aps_cmd2 = encrypt_aps_cmd(
+        20,
+        2,
+        0x0015_8D00_9999_0000,
+        &ZIGBEE_ALLIANCE_09_KEY,
+        ZigbeeKeyType::DataKey,
+        &upd2,
+    );
+    let rx2 = build_nwk_spinel(
+        0x2000,
+        0x2000,
+        COORDINATOR_SHORT_ADDR,
+        0x0015_8D00_9999_0000,
+        NwkFrameType::Data,
+        2,
+        10,
+        20,
+        Some(0x0015_8D00_9999_0000),
+        None,
+        &aps_cmd2,
+    );
+    let _ = host.handle_spinel_rx(&rx2, 20_000).unwrap();
+    let _ = host.encode_tclk_diag(&mut diag);
+    assert_eq!(u16::from_le_bytes([diag[0], diag[1]]), 2);
+    assert_eq!(diag[2], 2);
+}
+
+#[test]
+fn test_confirm_key_retry_and_cancel_on_ack() {
+    use zigbee_host::aps_zcl::derive_key_verify_hash;
+
+    let mut host = ZigbeeHost::new(ZigbeeHostConfig::new(
+        TEST_PAN_ID,
+        COORD_IEEE,
+        TEST_NWK_KEY,
+        TEST_CHANNEL,
+    ));
+    let dev_short = 0x4100u16;
+    let dev_ieee = 0x54EF_4410_00AA_BB01u64;
+    let tclk = [0x42u8; 16];
+    host.register_pending_tclk(dev_ieee, tclk);
+
+    let initiator_hash = derive_key_verify_hash(&tclk);
+    let verify = VerifyKeyCommand {
+        key_type: REQUEST_KEY_TYPE_TC_LINK_KEY,
+        src_ieee: dev_ieee,
+        initiator_hash,
+    };
+    let mut aps_verify = ApsHeader::command(1, false, false).encode();
+    aps_verify.extend_from_slice(&verify.encode());
+
+    let rx = build_nwk_spinel(
+        dev_short,
+        dev_short,
+        COORDINATOR_SHORT_ADDR,
+        dev_ieee,
+        NwkFrameType::Data,
+        1,
+        10,
+        1,
+        Some(dev_ieee),
+        None,
+        &aps_verify,
+    );
+    let t0 = 1_000_000u64;
+    assert_eq!(
+        host.handle_spinel_rx(&rx, t0).unwrap(),
+        HostEvent::TclkVerified {
+            device_ieee: dev_ieee
+        }
+    );
+    // Initial Confirm-Key emitted immediately on tick(t0).
+    let initial = host.tick(t0);
+    assert_eq!(initial.len(), 1);
+
+    // Before 800 ms: no retry yet.
+    assert!(host.tick(t0 + 799_999).is_empty());
+    // At +800 ms: retry #1.
+    let r1 = host.tick(t0 + 800_000);
+    assert_eq!(r1.len(), 1);
+    assert_eq!(r1[0], initial[0]);
+    // At +1600 ms: retry #2.
+    let r2 = host.tick(t0 + 1_600_000);
+    assert_eq!(r2.len(), 1);
+    assert_eq!(r2[0], initial[0]);
+    // At +2400 ms: retries exhausted (bounded at 2).
+    assert!(host.tick(t0 + 2_400_000).is_empty());
+
+    // Now test cancel-on-ACK with a second device.
+    let dev2_short = 0x4101u16;
+    let dev2_ieee = 0x54EF_4410_00AA_BB02u64;
+    let tclk2 = [0x43u8; 16];
+    host.register_pending_tclk(dev2_ieee, tclk2);
+    let initiator_hash2 = derive_key_verify_hash(&tclk2);
+    let verify2 = VerifyKeyCommand {
+        key_type: REQUEST_KEY_TYPE_TC_LINK_KEY,
+        src_ieee: dev2_ieee,
+        initiator_hash: initiator_hash2,
+    };
+    let mut aps_verify2 = ApsHeader::command(2, false, false).encode();
+    aps_verify2.extend_from_slice(&verify2.encode());
+    let rx2 = build_nwk_spinel(
+        dev2_short,
+        dev2_short,
+        COORDINATOR_SHORT_ADDR,
+        dev2_ieee,
+        NwkFrameType::Data,
+        1,
+        10,
+        2,
+        Some(dev2_ieee),
+        None,
+        &aps_verify2,
+    );
+    let t1 = 10_000_000u64;
+    assert_eq!(
+        host.handle_spinel_rx(&rx2, t1).unwrap(),
+        HostEvent::TclkVerified {
+            device_ieee: dev2_ieee
+        }
+    );
+    let initial2 = host.tick(t1);
+    assert_eq!(initial2.len(), 1);
+
+    // Extract Confirm-Key's APS counter from the transmitted Spinel frame.
+    let sp = decode_spinel_frame(&initial2[0]).unwrap();
+    let mac = parse_frame(sp.payload).unwrap();
+    let nwk_dec = decrypt_nwk_frame(mac.payload, &TEST_NWK_KEY, Some(COORD_IEEE)).unwrap();
+    let (confirm_aps, _) = ApsHeader::parse(&nwk_dec.payload).unwrap();
+
+    // Send matching APS Command ACK (ack_format = true) before 800 ms.
+    let ack_bytes = build_aps_ack(&confirm_aps);
+    let ack_rx = build_nwk_spinel(
+        dev2_short,
+        dev2_short,
+        COORDINATOR_SHORT_ADDR,
+        dev2_ieee,
+        NwkFrameType::Data,
+        2,
+        10,
+        3,
+        Some(dev2_ieee),
+        None,
+        &ack_bytes,
+    );
+    assert!(matches!(
+        host.handle_spinel_rx(&ack_rx, t1 + 200_000).unwrap(),
+        HostEvent::ApsAck {
+            src_addr,
+            aps_counter,
+            ..
+        } if src_addr == dev2_short && aps_counter == confirm_aps.aps_counter
+    ));
+
+    // Retries must be cancelled after ACK.
+    assert!(host.tick(t1 + 800_000).is_empty());
+    assert!(host.tick(t1 + 1_600_000).is_empty());
+}

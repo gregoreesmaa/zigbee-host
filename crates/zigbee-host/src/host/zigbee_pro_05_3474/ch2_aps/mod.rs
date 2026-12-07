@@ -51,6 +51,13 @@ impl ZigbeeHost {
         if aps.frame_type == ApsFrameType::Ack {
             if self.last_confirm_key == Some((src_addr, aps.aps_counter)) {
                 self.last_confirm_key = None;
+                if self
+                    .pending_confirm_key_retry
+                    .as_ref()
+                    .is_some_and(|r| r.src_short == src_addr && r.aps_counter == aps.aps_counter)
+                {
+                    self.pending_confirm_key_retry = None;
+                }
                 self.record_tclk_diag(
                     DIAG_CONFIRM_KEY_ACK,
                     u8::from(aps.ack_format),

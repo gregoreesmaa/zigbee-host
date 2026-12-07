@@ -21,7 +21,8 @@ use crate::aps_zcl::{
     ZIGBEE_ALLIANCE_09_KEY,
 };
 use crate::host::{
-    HostError, HostEvent, PendingJoinTimeout, RxApsMeta, ZigbeeHost, BDB_TC_NODE_JOIN_TIMEOUT_US,
+    HostError, HostEvent, PendingConfirmKeyRetry, PendingJoinTimeout, RxApsMeta, ZigbeeHost,
+    BDB_TC_NODE_JOIN_TIMEOUT_US, CONFIRM_KEY_MAX_RETRIES, CONFIRM_KEY_RETRY_INTERVAL_US,
     COORDINATOR_SHORT_ADDR, DEV_FLAG_HAS_APS_FC, MAX_PENDING_TCLK,
 };
 use crate::nwk::{build_leave_cmd, LeaveCmd, NwkHeader, ZigbeeKeyType};
@@ -69,6 +70,15 @@ impl ZigbeeHost {
         extra: u16,
         now_us: u64,
     ) {
+        if kind == DIAG_DEV_LEAVE && self.tclk_diag_count > 0 {
+            let prev_idx = usize::from(
+                (self.tclk_diag_head + TCLK_DIAG_RING_CAP as u8 - 1) % TCLK_DIAG_RING_CAP as u8,
+            );
+            let prev = self.tclk_diag_ring[prev_idx];
+            if prev.kind == kind && prev.short_addr == short_addr && prev.extra == extra {
+                return;
+            }
+        }
         let idx = usize::from(self.tclk_diag_head);
         self.tclk_diag_ring[idx] = TclkDiagEvent {
             kind,
@@ -739,6 +749,16 @@ impl ZigbeeHost {
             );
         }
         self.maybe_enqueue_aps_ack(src_addr, aps, now_us);
+        if verified {
+            let aps_counter = self.last_confirm_key.map_or(0, |(_, cnt)| cnt);
+            self.pending_confirm_key_retry = Some(PendingConfirmKeyRetry {
+                src_short: src_addr,
+                aps_counter,
+                frame: confirm_frame.clone(),
+                next_retry_us: now_us.saturating_add(CONFIRM_KEY_RETRY_INTERVAL_US),
+                retries_left: CONFIRM_KEY_MAX_RETRIES,
+            });
+        }
         self.enqueue_reply_spinel(src_addr, confirm_frame, now_us);
         if verified {
             Ok((

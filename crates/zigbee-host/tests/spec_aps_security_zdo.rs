@@ -1548,7 +1548,8 @@ fn bdb_tclk_retries_not_suppressed_by_aps_dup_table_and_recorded_in_diag() {
         }
     );
     let etx2 = host.tick(2_400_000);
-    assert_eq!(etx2.len(), 2);
+    // 2 frames for dev2 (APS ACK + Transport-Key) + 1 bounded Confirm-Key retry for unACKed dev1.
+    assert_eq!(etx2.len(), 3);
 
     // Diagnostic ring must contain our chronological events.
     let mut diag = [0u8; 200];

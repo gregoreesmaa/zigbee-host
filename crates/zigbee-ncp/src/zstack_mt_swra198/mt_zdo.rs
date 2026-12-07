@@ -201,11 +201,15 @@ impl<N: NvStore> ZigbeeNcp<N> {
         if !rejoin {
             self.remove_from_all_groups(short_addr);
         }
+        let (request, remove_children) = self
+            .host
+            .as_deref()
+            .map_or((false, false), ZigbeeHost::last_device_left_flags);
         let ind = self.server.build_zdo_leave_ind(&ZdoLeaveInd {
             src_addr: short_addr,
             ext_addr: ieee.to_le_bytes(),
-            request: 0,
-            remove: 0,
+            request: u8::from(request),
+            remove: u8::from(remove_children),
             rejoin: u8::from(rejoin),
         });
         self.push_znp_frame(&ind);
