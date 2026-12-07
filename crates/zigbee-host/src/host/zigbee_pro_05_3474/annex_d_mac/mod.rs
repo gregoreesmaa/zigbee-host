@@ -21,9 +21,10 @@ use crate::host::{
     BEACON_COOLDOWN_OPEN_US, COORDINATOR_SHORT_ADDR, DEV_FLAG_HAS_APS_FC, DEV_FLAG_HAS_NWK_FC,
     MAC_ASSOC_STATUS_PAN_ACCESS_DENIED, MAC_ASSOC_STATUS_PAN_AT_CAPACITY, MAC_ASSOC_STATUS_SUCCESS,
     MAC_BROADCAST_ADDR, MAC_CMD_ASSOCIATION_REQUEST, MAC_CMD_ASSOCIATION_RESPONSE,
-    MAC_CMD_BEACON_REQUEST, MAC_CMD_DATA_REQUEST, MAC_TRANSACTION_PERSISTENCE_TIME_US,
-    MAX_DENIED_ASSOC_INDIRECT_DEVICES, MAX_INDIRECT_TX_DEVICES, MAX_INDIRECT_TX_PER_DEVICE,
-    MAX_REJOIN_POLL_ALIASES,
+    MAC_CMD_BEACON_REQUEST, MAC_CMD_COORDINATOR_REALIGNMENT, MAC_CMD_DATA_REQUEST,
+    MAC_CMD_DISASSOCIATION_NOTIFICATION, MAC_CMD_ORPHAN_NOTIFICATION,
+    MAC_TRANSACTION_PERSISTENCE_TIME_US, MAX_DENIED_ASSOC_INDIRECT_DEVICES,
+    MAX_INDIRECT_TX_DEVICES, MAX_INDIRECT_TX_PER_DEVICE, MAX_REJOIN_POLL_ALIASES,
 };
 use crate::nwk::{encode_zigbee_beacon_payload, DeviceType, NeighborEntry, ZigbeeBeaconPayload};
 
@@ -316,6 +317,18 @@ impl ZigbeeHost {
                     for frame in self.build_src_match_remove_frames(device_ieee) {
                         self.immediate_tx.push_back(frame);
                     }
+                } else if !frame_sent {
+                    // 05-3474-23 R23.1 §3.6.10.4 & §3.6.10.4.1 (p. 402; R21/R22 §3.6.11.2):
+                    // When an aged-out direct SED polls via MAC Data Request with no pending
+                    // indirect frame, enqueue NWK Leave(request=1, rejoin=1, remove_children=0)
+                    // in indirect_tx_queue so it triggers a fast rejoin.
+                    if let Some(short_addr) = self.ieee_to_short(device_ieee) {
+                        if self.neighbors.get(short_addr).is_none()
+                            && self.is_aged_out_child(device_ieee)
+                        {
+                            self.enqueue_aged_out_poll_leave(device_ieee, short_addr, now_us);
+                        }
+                    }
                 }
                 return Ok((
                     HostEvent::IndirectPoll {
@@ -324,6 +337,100 @@ impl ZigbeeHost {
                     },
                     None,
                 ));
+            }
+        }
+        // IEEE 802.15.4 Orphan Notification (0x06) -> Coordinator Realignment (0x08, Frame Version 0
+        // per 05-3474-23 R23.1 Annex D.6, p. 562).
+        if mac.payload.first() == Some(&MAC_CMD_ORPHAN_NOTIFICATION)
+            && matches!(mac.prefix.dst_addr, Addr::Short(MAC_BROADCAST_ADDR))
+            && (mac.prefix.dst_pan_id == Some(MAC_BROADCAST_ADDR)
+                || mac.prefix.dst_pan_id == Some(self.config.pan_id))
+        {
+            if let Addr::Extended(device_ieee) = mac.prefix.src_addr {
+                if device_ieee != self.config.ext_addr
+                    && device_ieee != 0
+                    && device_ieee != u64::MAX
+                {
+                    if let Some(short_addr) = self
+                        .ieee_to_short(device_ieee)
+                        .filter(|&s| s != COORDINATOR_SHORT_ADDR && s < 0xFFF8)
+                    {
+                        let is_direct_child = self.end_device_children.contains(&device_ieee)
+                            || self.neighbors.get(short_addr).is_some();
+                        if is_direct_child {
+                            self.neighbors.touch_with_lqi(
+                                short_addr,
+                                now_us,
+                                rx_lqi.map(|l| (lqi_to_link_cost(l), l)),
+                            );
+                            let realign =
+                                self.build_coordinator_realignment_spinel(device_ieee, short_addr)?;
+                            self.immediate_tx.push_back(realign);
+                            return Ok((
+                                HostEvent::OrphanRealigned {
+                                    device_ieee,
+                                    short_addr,
+                                },
+                                None,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        // IEEE 802.15.4 Disassociation Notification (0x03): remove direct child state.
+        if mac.payload.first() == Some(&MAC_CMD_DISASSOCIATION_NOTIFICATION)
+            && mac.payload.len() >= 2
+            && mac.prefix.dst_pan_id == Some(self.config.pan_id)
+            && (matches!(mac.prefix.dst_addr, Addr::Short(COORDINATOR_SHORT_ADDR))
+                || mac.prefix.dst_addr == Addr::Extended(self.config.ext_addr))
+        {
+            let reason = mac.payload[1];
+            if reason == 0x01 || reason == 0x02 {
+                let disassoc_ieee = match mac.prefix.src_addr {
+                    Addr::Extended(ieee) => Some(ieee),
+                    Addr::Short(short) => self.short_to_ieee.get(&short).copied(),
+                    Addr::None => None,
+                };
+                if let Some(device_ieee) =
+                    disassoc_ieee.filter(|&e| e != self.config.ext_addr && e != 0 && e != u64::MAX)
+                {
+                    let short_addr = self
+                        .ieee_to_short(device_ieee)
+                        .filter(|&s| s != COORDINATOR_SHORT_ADDR && s < 0xFFF8);
+                    let mut child_state_changed = self.remove_end_device_child(device_ieee);
+                    self.clear_aged_out_child(device_ieee);
+                    self.pending_rejoin_sleepy.remove(&device_ieee);
+                    if self.indirect_tx_queue.remove(&device_ieee).is_some() {
+                        if self.indirect_tx_queue.is_empty() {
+                            self.next_indirect_tx_expiry_us = u64::MAX;
+                        }
+                        for frame in self.build_src_match_remove_frames(device_ieee) {
+                            self.immediate_tx.push_back(frame);
+                        }
+                    }
+                    for frame in self.remove_rejoin_poll_aliases_for_ieee(device_ieee) {
+                        self.immediate_tx.push_back(frame);
+                    }
+                    if let Some(s) = short_addr {
+                        self.neighbors.remove(s);
+                        self.neighbor_link_costs.remove(&s);
+                        self.source_routes.remove(s);
+                        child_state_changed |= self.sleepy_neighbors.remove(&s);
+                        child_state_changed |= self.end_device_timeouts.remove(&s).is_some();
+                    }
+                    if child_state_changed {
+                        self.addr_table_dirty = true;
+                    }
+                    return Ok((
+                        HostEvent::Disassociated {
+                            device_ieee,
+                            short_addr,
+                            reason,
+                        },
+                        None,
+                    ));
+                }
             }
         }
         Ok((HostEvent::IgnoredMacFrame(FrameType::MacCommand), None))
@@ -643,6 +750,55 @@ impl ZigbeeHost {
             aux_security: None,
             header_ies: &[],
             payload: &mac_payload,
+        };
+        let mut psdu = [0u8; MAX_PSDU_LEN];
+        let len = build_frame(&builder, &mut psdu)?;
+        Ok(self.encode_spinel_set(SpinelProp::StreamRaw, &psdu[..len]))
+    }
+
+    /// Build an IEEE 802.15.4 `Coordinator Realignment` (`0x08`) MAC command frame in response to
+    /// an `Orphan Notification` (`0x06`), using Frame Version 0 (`FrameVersion::Ieee2003`) per
+    /// `05-3474-23` R23.1 Annex D.6 (p. 562).
+    #[inline(never)]
+    pub(in crate::host) fn build_coordinator_realignment_spinel(
+        &mut self,
+        dst_ieee: u64,
+        child_short: u16,
+    ) -> Result<Vec<u8>, HostError> {
+        let pan_le = self.config.pan_id.to_le_bytes();
+        let coord_le = COORDINATOR_SHORT_ADDR.to_le_bytes();
+        let short_le = child_short.to_le_bytes();
+        let payload = [
+            MAC_CMD_COORDINATOR_REALIGNMENT,
+            pan_le[0],
+            pan_le[1],
+            coord_le[0],
+            coord_le[1],
+            self.config.channel,
+            short_le[0],
+            short_le[1],
+        ];
+        let builder = FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::MacCommand,
+                security_enabled: false,
+                frame_pending: false,
+                ack_request: true,
+                pan_id_compression: false,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::Extended,
+                frame_version: FrameVersion::Ieee2003,
+                src_addr_mode: AddrMode::Extended,
+            },
+            seq_num: Some(self.alloc_mac_seq()),
+            dst_pan_id: Some(MAC_BROADCAST_ADDR),
+            dst_addr: Addr::Extended(dst_ieee),
+            src_pan_id: Some(self.config.pan_id),
+            src_addr: Addr::Extended(self.config.ext_addr),
+            aux_security: None,
+            header_ies: &[],
+            payload: &payload,
         };
         let mut psdu = [0u8; MAX_PSDU_LEN];
         let len = build_frame(&builder, &mut psdu)?;

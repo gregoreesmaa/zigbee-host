@@ -6,14 +6,16 @@ use ieee802154_core::frame::Addr;
 
 use super::routing::lqi_to_link_cost;
 use crate::host::{
-    HostError, HostEvent, RxApsMeta, ZigbeeHost, COORDINATOR_SHORT_ADDR,
+    HostError, HostEvent, RxApsMeta, ZigbeeHost, COORDINATOR_SHORT_ADDR, MAX_AGED_OUT_CHILDREN,
     PENDING_REJOIN_SLEEPY_TTL_US,
 };
 use crate::nwk::{
-    build_end_device_timeout_rsp_cmd, end_device_timeout_secs, parse_end_device_timeout_req_cmd,
-    DeviceType, EndDeviceTimeoutRspCmd, NeighborEntry, NwkAuxSecHeader, NwkHeader,
-    ED_TIMEOUT_PARENT_END_DEVICE_TIMEOUT_REQ_KEEPALIVE, ED_TIMEOUT_PARENT_MAC_DATA_POLL_KEEPALIVE,
-    ED_TIMEOUT_STATUS_INCORRECT_VALUE, ED_TIMEOUT_STATUS_SUCCESS, NWK_CMD_END_DEVICE_TIMEOUT_REQ,
+    build_end_device_timeout_rsp_cmd, build_leave_cmd, end_device_timeout_secs,
+    parse_end_device_timeout_req_cmd, DeviceType, EndDeviceTimeoutRspCmd, LeaveCmd, NeighborEntry,
+    NwkAuxSecHeader, NwkHeader, ED_TIMEOUT_PARENT_END_DEVICE_TIMEOUT_REQ_KEEPALIVE,
+    ED_TIMEOUT_PARENT_MAC_DATA_POLL_KEEPALIVE, ED_TIMEOUT_STATUS_INCORRECT_VALUE,
+    ED_TIMEOUT_STATUS_SUCCESS, ED_TIMEOUT_STATUS_UNSUPPORTED_FEATURE,
+    NWK_CMD_END_DEVICE_TIMEOUT_REQ,
 };
 
 /// Default Zigbee PRO Table 3-54 End Device Timeout duration when not explicitly negotiated
@@ -22,6 +24,7 @@ pub(in crate::host) const DEFAULT_END_DEVICE_TIMEOUT_SECS: u64 = 15_360;
 
 impl ZigbeeHost {
     pub(in crate::host) fn add_end_device_child(&mut self, device_ieee: u64) -> bool {
+        self.clear_aged_out_child(device_ieee);
         let inserted = if !self.end_device_children.contains(&device_ieee) {
             self.end_device_children.push(device_ieee);
             true
@@ -31,6 +34,76 @@ impl ZigbeeHost {
         self.current_end_device_children =
             self.end_device_children.len().min(u8::MAX as usize) as u8;
         inserted
+    }
+
+    pub(in crate::host) fn record_aged_out_child(&mut self, device_ieee: u64) {
+        if self.aged_out_children.contains(&device_ieee) {
+            return;
+        }
+        if self.aged_out_children.len() >= MAX_AGED_OUT_CHILDREN {
+            self.aged_out_children.remove(0);
+        }
+        self.aged_out_children.push(device_ieee);
+    }
+
+    pub(in crate::host) fn clear_aged_out_child(&mut self, device_ieee: u64) {
+        if let Some(pos) = self
+            .aged_out_children
+            .iter()
+            .position(|&x| x == device_ieee)
+        {
+            self.aged_out_children.swap_remove(pos);
+        }
+    }
+
+    pub(in crate::host) fn is_aged_out_child(&self, device_ieee: u64) -> bool {
+        self.aged_out_children.contains(&device_ieee)
+    }
+
+    /// Enqueue an encrypted NWK `Leave(request=1, rejoin=1, remove_children=0, dst_ieee=None)`
+    /// into `indirect_tx_queue` when an aged-out direct SED polls via MAC `Data Request`
+    /// (`05-3474-23` R23.1 §3.6.10.4 & §3.6.10.4.1, p. 402; R21/R22 §3.6.11.2).
+    pub(in crate::host) fn enqueue_aged_out_poll_leave(
+        &mut self,
+        device_ieee: u64,
+        short_addr: u16,
+        now_us: u64,
+    ) {
+        if short_addr == COORDINATOR_SHORT_ADDR || short_addr >= 0xFFF8 {
+            return;
+        }
+        let leave_bytes = build_leave_cmd(&LeaveCmd {
+            remove_children: false,
+            request: true,
+            rejoin: true,
+        });
+        if let Ok(frame) =
+            self.build_encrypted_nwk_command_spinel(short_addr, short_addr, &leave_bytes)
+        {
+            self.enqueue_indirect_spinel_for_ieee(device_ieee, frame, now_us);
+        }
+    }
+
+    /// Consume `pending_rejoin_sleepy` on a direct-hop NWK-secured `Device_annce` so ZHA 1.2
+    /// SEDs that perform unsecured TC Rejoin without sending `End_Device_Timeout_Req` (`0x0B`)
+    /// still restore `end_device_children` + `sleepy_neighbors`.
+    pub(in crate::host) fn restore_pending_rejoin_sleepy_on_device_annce(
+        &mut self,
+        device_ieee: u64,
+        now_us: u64,
+    ) -> bool {
+        let Some(hint_us) = self.pending_rejoin_sleepy.remove(&device_ieee) else {
+            return false;
+        };
+        if now_us.saturating_sub(hint_us) > PENDING_REJOIN_SLEEPY_TTL_US {
+            return false;
+        }
+        if self.config.max_end_device_children == 0
+            || self.end_device_children.len() >= usize::from(self.config.max_end_device_children)
+        {
+            return false;
+        }
+        self.add_end_device_child(device_ieee)
     }
 
     pub(in crate::host) fn remove_end_device_child(&mut self, device_ieee: u64) -> bool {
@@ -107,6 +180,8 @@ impl ZigbeeHost {
             return;
         }
         let was_direct_child = self.remove_end_device_child(device_ieee);
+        self.clear_aged_out_child(device_ieee);
+        self.pending_rejoin_sleepy.remove(&device_ieee);
         let mut child_state_changed = was_direct_child;
         if self.indirect_tx_queue.remove(&device_ieee).is_some() {
             if self.indirect_tx_queue.is_empty() {
@@ -185,10 +260,12 @@ impl ZigbeeHost {
             }
             if self.end_device_children.contains(&ieee) {
                 let mut child_state_changed = false;
-                if let Some(hint_us) = self.pending_rejoin_sleepy.remove(&ieee) {
-                    if !already && now_us.saturating_sub(hint_us) <= PENDING_REJOIN_SLEEPY_TTL_US {
-                        child_state_changed |= self.set_neighbor_rx_on_when_idle(src_addr, false);
-                    }
+                let _ = self.pending_rejoin_sleepy.remove(&ieee);
+                if !already {
+                    // Re-admitting an untracked direct SED on 0x0B: mark sleepy so
+                    // End_Device_Timeout_Rsp and future downlinks go via indirect_tx_queue
+                    // (05-3474-23 R23.1 §3.6.10.2, pp. 400-401).
+                    child_state_changed |= self.set_neighbor_rx_on_when_idle(src_addr, false);
                 }
                 let prev = self
                     .end_device_timeouts
@@ -204,16 +281,26 @@ impl ZigbeeHost {
                 );
             }
         }
-        let rsp = if valid_req && !is_known_router && self.end_device_children.contains(&ieee) {
+        let rsp = if req.requested_timeout > 14 {
+            EndDeviceTimeoutRspCmd {
+                status: ED_TIMEOUT_STATUS_INCORRECT_VALUE,
+                parent_info: 0,
+            }
+        } else if req.end_device_config != 0
+            || is_known_router
+            || !self.end_device_children.contains(&ieee)
+        {
+            // 05-3474-23 R23.1 Table 3-61 (p. 316) & §3.6.10.2 (pp. 400-401):
+            // unsupported config bits, non-children (routers), or capacity-full return 0x02.
+            EndDeviceTimeoutRspCmd {
+                status: ED_TIMEOUT_STATUS_UNSUPPORTED_FEATURE,
+                parent_info: 0,
+            }
+        } else {
             EndDeviceTimeoutRspCmd {
                 status: ED_TIMEOUT_STATUS_SUCCESS,
                 parent_info: ED_TIMEOUT_PARENT_MAC_DATA_POLL_KEEPALIVE
                     | ED_TIMEOUT_PARENT_END_DEVICE_TIMEOUT_REQ_KEEPALIVE,
-            }
-        } else {
-            EndDeviceTimeoutRspCmd {
-                status: ED_TIMEOUT_STATUS_INCORRECT_VALUE,
-                parent_info: 0,
             }
         };
         let rsp_bytes = build_end_device_timeout_rsp_cmd(&rsp);

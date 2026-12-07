@@ -199,6 +199,7 @@ impl ZigbeeHost {
             }
             for (child_ieee, short_opt) in expired_children {
                 let mut child_state_changed = self.remove_end_device_child(child_ieee);
+                self.record_aged_out_child(child_ieee);
                 self.indirect_tx_queue.remove(&child_ieee);
                 for frame in self.build_src_match_remove_frames(child_ieee) {
                     self.immediate_tx.push_back(frame);

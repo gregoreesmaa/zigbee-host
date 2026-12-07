@@ -44,10 +44,16 @@ use crate::storm_shaper::{HostScheduledTx, StormShaper, StormShaperConfig, Storm
 pub const MAC_CMD_ASSOCIATION_REQUEST: u8 = 0x01;
 /// IEEE 802.15.4 MAC Command ID for Association Response (`0x02`).
 pub const MAC_CMD_ASSOCIATION_RESPONSE: u8 = 0x02;
+/// IEEE 802.15.4 MAC Command ID for Disassociation Notification (`0x03`).
+pub const MAC_CMD_DISASSOCIATION_NOTIFICATION: u8 = 0x03;
 /// IEEE 802.15.4 MAC Command ID for Data Request (`0x04`).
 pub const MAC_CMD_DATA_REQUEST: u8 = 0x04;
+/// IEEE 802.15.4 MAC Command ID for Orphan Notification (`0x06`).
+pub const MAC_CMD_ORPHAN_NOTIFICATION: u8 = 0x06;
 /// IEEE 802.15.4 MAC Command ID for Beacon Request (`0x07`).
 pub const MAC_CMD_BEACON_REQUEST: u8 = 0x07;
+/// IEEE 802.15.4 MAC Command ID for Coordinator Realignment (`0x08`).
+pub const MAC_CMD_COORDINATOR_REALIGNMENT: u8 = 0x08;
 
 /// IEEE 802.15.4 MAC Association Status: Successful (`0x00`).
 pub const MAC_ASSOC_STATUS_SUCCESS: u8 = 0x00;
@@ -101,6 +107,10 @@ const MAX_PENDING_REJOIN_SLEEPY: usize = 16;
 
 /// TTL for pending sleepy-rejoin hints (`30 s`).
 const PENDING_REJOIN_SLEEPY_TTL_US: u64 = 30_000_000;
+
+/// Maximum aged-out direct end-device IEEE entries retained so a subsequent MAC `Data Request`
+/// poll triggers an NWK `Leave(request=1, rejoin=1)` per `05-3474-23` §3.6.10.4 (p. 402).
+const MAX_AGED_OUT_CHILDREN: usize = 32;
 
 /// Safety offset added to restored outgoing NWK/APS frame counters on [`ZigbeeHost::restore_snapshot`]
 /// (Zigbee PRO §4.4.4) so frames transmitted between the last NV write and a crash can never
@@ -330,6 +340,14 @@ pub enum HostEvent {
     },
     /// Received an IEEE 802.15.4 MAC `Data Request` (`0x04`) indirect poll from `device_ieee`.
     IndirectPoll { device_ieee: u64, frame_sent: bool },
+    /// Replied to an IEEE 802.15.4 MAC `Orphan Notification` (`0x06`) with `Coordinator Realignment` (`0x08`).
+    OrphanRealigned { device_ieee: u64, short_addr: u16 },
+    /// Received an IEEE 802.15.4 MAC `Disassociation Notification` (`0x03`) and removed direct child state.
+    Disassociated {
+        device_ieee: u64,
+        short_addr: Option<u16>,
+        reason: u8,
+    },
     /// Received an APS Acknowledgment matching (or unmatched against) an in-flight unicast.
     ApsAck {
         src_addr: u16,
@@ -521,6 +539,7 @@ pub struct ZigbeeHost {
     restored_children_need_rebase: bool,
     end_device_children: Vec<u64>,
     current_end_device_children: u8,
+    aged_out_children: Vec<u64>,
     next_router_short: u16,
     spinel_tid: u8,
     mac_seq: u8,
@@ -606,6 +625,7 @@ impl ZigbeeHost {
             restored_children_need_rebase: false,
             end_device_children: Vec::new(),
             current_end_device_children: 0,
+            aged_out_children: Vec::new(),
             next_router_short: 0x1000,
             spinel_tid: 1,
             mac_seq: 1,
@@ -1178,6 +1198,7 @@ impl ZigbeeHost {
             self.immediate_tx.push_back(frame);
         }
         self.pending_rejoin_sleepy.remove(&device_ieee);
+        self.clear_aged_out_child(device_ieee);
         let mapped_short = self
             .devices
             .remove(&device_ieee)
