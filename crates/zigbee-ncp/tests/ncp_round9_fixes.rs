@@ -208,6 +208,7 @@ fn round9_device_short_addr_replacement_prunes_stale_assoc_entry() {
             profile_id: Some(PROFILE_ZDO),
             src_endpoint: Some(0),
             aps_counter: mac_seq,
+            ext_hdr: None,
         };
         let mut aps_frame = aps_hdr.encode();
         aps_frame.extend_from_slice(&zdo_payload);

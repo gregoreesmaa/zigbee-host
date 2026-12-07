@@ -931,6 +931,39 @@ impl<N: NvStore> ZigbeeNcp<N> {
                             );
                         }
                     }
+                } else if frame.subsys == MtSubsys::Zdo
+                    && matches!(
+                        frame.cmd1,
+                        zdo_cmd::EXT_ROUTE_DISC | zdo_cmd::EXT_ROUTE_CHECK
+                    )
+                {
+                    let status = if frame.payload.len() < 2 {
+                        ZnpStatus::InvalidParam.as_u8()
+                    } else if frame.cmd1 == zdo_cmd::EXT_ROUTE_DISC {
+                        if let Some(h) = host.as_mut() {
+                            h.enqueue_mtorr(true);
+                            sent_spinel = true;
+                            ZnpStatus::Success.as_u8()
+                        } else {
+                            ZnpStatus::Failure.as_u8()
+                        }
+                    } else {
+                        let dst_addr = u16::from_le_bytes([frame.payload[0], frame.payload[1]]);
+                        let has_route = host.as_ref().is_some_and(|h| {
+                            dst_addr == COORD_SHORT_ADDR
+                                || h.neighbors().get(dst_addr).is_some()
+                                || h.source_routes().get_relays(dst_addr).is_some()
+                        });
+                        if has_route {
+                            ZnpStatus::Success.as_u8()
+                        } else {
+                            ZnpStatus::Failure.as_u8()
+                        }
+                    };
+                    push_znp_frame_ref_into(
+                        znp_tx,
+                        MtFrameRef::srsp(MtSubsys::Zdo, frame.cmd1, &[status]),
+                    );
                 } else if frame.subsys == MtSubsys::Util {
                     let host_ref = host.as_deref();
                     server.handle_frame_ref_with_addr_lookup(
@@ -1124,6 +1157,11 @@ impl<N: NvStore> ZigbeeNcp<N> {
                             ZnpActionRef::SetJoinUsesInstallCodeKey(enabled) => {
                                 if let Some(h) = host.as_mut() {
                                     h.set_join_uses_install_code_key(enabled);
+                                }
+                            }
+                            ZnpActionRef::SetTcRequireKeyExchange(require) => {
+                                if let Some(h) = host.as_mut() {
+                                    h.set_tc_require_key_exchange(require);
                                 }
                             }
                         },
@@ -1696,6 +1734,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
         cfg.compact_unicast_nonce = false;
         cfg.initial_nwk_frame_counter = self.init_nwk_fc.max(safe_persisted_nwk_fc).max(1);
         cfg.initial_aps_frame_counter = self.init_aps_fc.max(safe_persisted_aps_fc).max(1);
+        cfg.tc_require_key_exchange = self.server.tc_require_key_exchange();
 
         let mut host = Box::new(ZigbeeHost::new(cfg));
         host.set_periodic_link_status(true);
@@ -1972,6 +2011,10 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 {
                     let short_addr = u16::from_le_bytes([dev_buf[0], dev_buf[1]]);
                     let node_relation = dev_buf[4];
+                    if node_relation <= 0x05 {
+                        self.server
+                            .set_assoc_node_relation(short_addr, node_relation);
+                    }
                     if short_addr != COORD_SHORT_ADDR && short_addr < 0xFFF8 {
                         if node_relation == 0x01 {
                             host.mark_backup_end_device(short_addr, false);
@@ -2202,6 +2245,13 @@ impl<N: NvStore> ZigbeeNcp<N> {
             }
             HostEvent::DeviceAnnounced(annce) => {
                 self.emit_zdo_device_announced(annce, now_us);
+            }
+            HostEvent::ZdoRequestReplied {
+                src_addr,
+                cluster_id,
+                tsn,
+            } => {
+                self.emit_zdo_request_cb_incoming(*src_addr, *cluster_id, *tsn, aps_meta.as_ref());
             }
             HostEvent::DeviceLeft {
                 short_addr,

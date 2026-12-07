@@ -686,6 +686,7 @@ fn ep242_green_power_profile_zcl_read_roundtrip() {
         profile_id: Some(PROFILE_GP),
         src_endpoint: Some(ENDPOINT_GREEN_POWER),
         aps_counter: 0x22,
+        ext_hdr: None,
     };
     let mut aps_frame = rsp_aps.encode();
     aps_frame.extend_from_slice(&read_rsp_zcl);
@@ -897,6 +898,7 @@ fn ep242_from_ha_src_ep1_forces_gp_profile_and_src_ep242() {
         profile_id: Some(PROFILE_GP),
         src_endpoint: Some(ENDPOINT_GREEN_POWER),
         aps_counter: 0x33,
+        ext_hdr: None,
     };
     let mut aps_frame = rsp_aps.encode();
     aps_frame.extend_from_slice(&read_rsp_zcl);

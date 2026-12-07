@@ -10,14 +10,16 @@ use alloc::vec::Vec;
 use ieee802154_core::frame::{Addr, FrameError, MAX_PSDU_LEN};
 
 use crate::aps_zcl::{
-    build_aps_ack_into, parse_zcl_read_attributes_response, parse_zcl_report_attributes,
-    scan_zcl_read_attr_rsp_on_off, scan_zcl_report_on_off, ApsDeliveryMode, ApsFrameType,
-    ApsHeader, ApsZclError, OnOffCmd, ZclFrameType, ZclHeader, CLUSTER_ON_OFF, PROFILE_HA,
-    PROFILE_ZDO, ZCL_CMD_READ_ATTRIBUTES_RESPONSE, ZCL_CMD_REPORT_ATTRIBUTES,
+    build_aps_ack_into, build_aps_frag_ack_into, parse_zcl_read_attributes_response,
+    parse_zcl_report_attributes, scan_zcl_read_attr_rsp_on_off, scan_zcl_report_on_off,
+    ApsDeliveryMode, ApsFrameType, ApsHeader, ApsZclError, OnOffCmd, ZclFrameType, ZclHeader,
+    CLUSTER_ON_OFF, PROFILE_HA, PROFILE_ZDO, ZCL_CMD_READ_ATTRIBUTES_RESPONSE,
+    ZCL_CMD_REPORT_ATTRIBUTES,
 };
 use crate::host::bdb_13_0402::sec10_tclk::DIAG_APS_CMD_ERR;
 use crate::host::{
-    HostError, HostEvent, RxApsMeta, ZigbeeHost, COORDINATOR_SHORT_ADDR, DEV_FLAG_HAS_APS_FC,
+    HostError, HostEvent, RxApsMeta, ZigbeeHost, APS_FRAG_MAX_BLOCKS, APS_FRAG_MAX_PAYLOAD,
+    APS_FRAG_TTL_US, COORDINATOR_SHORT_ADDR, DEV_FLAG_HAS_APS_FC,
 };
 use crate::nwk::{
     encrypt_nwk_frame_with_relays_parts_into, NwkAuxSecHeader, NwkDiscoverRoute, NwkError,
@@ -132,6 +134,23 @@ impl ZigbeeHost {
                 capture_meta,
                 raw_zcl_only,
             );
+        }
+        if aps.extended_header {
+            if let Some(eh) = aps.ext_hdr {
+                if eh.fragmentation == 0x01 || eh.fragmentation == 0x02 {
+                    return self.handle_aps_fragmented_data_rx(
+                        nwk_header,
+                        mac_src,
+                        &aps,
+                        &nwk_payload[aps_len..],
+                        now_us,
+                        incoming_cost,
+                        lqi,
+                        capture_meta,
+                        raw_zcl_only,
+                    );
+                }
+            }
         }
         // O(1) APS duplicate rejection BEFORE dispatching ZCL/ZDO.
         // Per Zigbee PRO `05-3474-23` §2.2.8.4.2 (PDF pp. 101-102), ALL incoming APS frames
@@ -338,7 +357,7 @@ impl ZigbeeHost {
         let src_addr = nwk_header.src_addr;
 
         if aps.profile_id == Some(PROFILE_ZDO) {
-            if let Some(res) = self.dispatch_zdo_data_payload(
+            if let Some((ev, meta)) = self.dispatch_zdo_data_payload(
                 nwk_header,
                 mac_src,
                 aps,
@@ -347,7 +366,15 @@ impl ZigbeeHost {
                 incoming_cost,
                 lqi,
             )? {
-                return Ok(res);
+                let meta = if meta.is_none()
+                    && capture_meta
+                    && matches!(ev, HostEvent::ZdoRequestReplied { .. })
+                {
+                    Some(self.build_rx_aps_meta(nwk_header, mac_src, aps, aps_payload.to_vec()))
+                } else {
+                    meta
+                };
+                return Ok((ev, meta));
             }
         }
 
@@ -482,12 +509,227 @@ impl ZigbeeHost {
         {
             let mut ack_buf = [0u8; 8];
             let ack_len = build_aps_ack_into(aps, &mut ack_buf);
-            if let Ok(ack_spinel) =
-                self.build_encrypted_nwk_data_spinel(src_addr, true, &ack_buf[..ack_len])
-            {
-                self.enqueue_reply_spinel(src_addr, ack_spinel, now_us);
+            self.enqueue_aps_ack_raw(src_addr, &ack_buf[..ack_len], now_us);
+        }
+    }
+
+    fn enqueue_aps_frag_ack(
+        &mut self,
+        src_addr: u16,
+        aps: &ApsHeader,
+        block_number: u8,
+        ack_bitfield: u8,
+        now_us: u64,
+    ) {
+        if aps.delivery_mode == ApsDeliveryMode::Unicast
+            && src_addr != COORDINATOR_SHORT_ADDR
+            && src_addr < 0xFFF8
+        {
+            let mut ack_buf = [0u8; 11];
+            let ack_len = build_aps_frag_ack_into(aps, block_number, ack_bitfield, &mut ack_buf);
+            self.enqueue_aps_ack_raw(src_addr, &ack_buf[..ack_len], now_us);
+        }
+    }
+
+    fn enqueue_aps_ack_raw(&mut self, src_addr: u16, ack_bytes: &[u8], now_us: u64) {
+        if let Ok(ack_spinel) = self.build_encrypted_nwk_data_spinel(src_addr, true, ack_bytes) {
+            self.enqueue_reply_spinel(src_addr, ack_spinel, now_us);
+        }
+    }
+
+    /// Handle an incoming fragmented APS Data frame (`05-3474-23` §2.2.8.4.5.4, p. 105,
+    /// `apscWindowSize = 1`).
+    #[allow(clippy::too_many_arguments)]
+    fn handle_aps_fragmented_data_rx(
+        &mut self,
+        nwk_header: &NwkHeader,
+        mac_src: Addr,
+        aps: &ApsHeader,
+        frag_payload: &[u8],
+        now_us: u64,
+        incoming_cost: u8,
+        lqi: u8,
+        capture_meta: bool,
+        raw_zcl_only: bool,
+    ) -> Result<(HostEvent, Option<RxApsMeta>), HostError> {
+        let src_addr = nwk_header.src_addr;
+        let eh = aps
+            .ext_hdr
+            .ok_or(HostError::ApsZcl(ApsZclError::UnsupportedExtendedHeader))?;
+        let blk_field = eh
+            .block_number
+            .ok_or(HostError::ApsZcl(ApsZclError::TooShort))?;
+
+        // Expire stale reassembly slots.
+        for slot in &mut self.aps_frag_slots {
+            if slot.in_use && now_us.saturating_sub(slot.last_rx_us) >= APS_FRAG_TTL_US {
+                slot.in_use = false;
             }
         }
+
+        // Reject duplicates of already-completed fragmented transactions (§2.2.8.4.5.4 p. 105).
+        if self
+            .aps_dup_table
+            .contains(src_addr, aps.aps_counter, now_us)
+        {
+            return Ok((
+                HostEvent::DuplicateApsFrame {
+                    src_addr,
+                    aps_counter: aps.aps_counter,
+                },
+                None,
+            ));
+        }
+
+        if eh.fragmentation == 0x01 {
+            // First fragment: block_number carries total_blocks (1..=APS_FRAG_MAX_BLOCKS).
+            let total_blocks = blk_field;
+            if total_blocks == 0
+                || total_blocks > APS_FRAG_MAX_BLOCKS
+                || frag_payload.len() > APS_FRAG_MAX_PAYLOAD
+            {
+                return Err(HostError::ApsZcl(ApsZclError::UnsupportedExtendedHeader));
+            }
+            // Reuse existing slot for same (src_addr, aps_counter), else first free, else oldest.
+            let slot_idx = self
+                .aps_frag_slots
+                .iter()
+                .position(|s| {
+                    s.in_use && s.src_addr == src_addr && s.aps_counter == aps.aps_counter
+                })
+                .or_else(|| self.aps_frag_slots.iter().position(|s| !s.in_use))
+                .unwrap_or_else(|| {
+                    self.aps_frag_slots
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, s)| s.last_rx_us)
+                        .map_or(0, |(i, _)| i)
+                });
+            let slot = &mut self.aps_frag_slots[slot_idx];
+            slot.in_use = true;
+            slot.src_addr = src_addr;
+            slot.aps_counter = aps.aps_counter;
+            slot.total_blocks = total_blocks;
+            slot.next_expected_block = 1;
+            slot.buf[..frag_payload.len()].copy_from_slice(frag_payload);
+            slot.len = frag_payload.len();
+            slot.last_rx_us = now_us;
+
+            // Window size 1: ACK block 0 with ack_bitfield = 0xFF (§2.2.8.4.5.4 p. 105).
+            self.enqueue_aps_frag_ack(src_addr, aps, 0, 0xFF, now_us);
+
+            if total_blocks == 1 {
+                let mut reassembled = [0u8; APS_FRAG_MAX_PAYLOAD];
+                let total_len = self.aps_frag_slots[slot_idx].len;
+                reassembled[..total_len]
+                    .copy_from_slice(&self.aps_frag_slots[slot_idx].buf[..total_len]);
+                self.aps_frag_slots[slot_idx].in_use = false;
+                self.aps_dup_table
+                    .check_and_insert(src_addr, aps.aps_counter, now_us);
+                return self.dispatch_aps_data_payload(
+                    nwk_header,
+                    mac_src,
+                    aps,
+                    &reassembled[..total_len],
+                    now_us,
+                    incoming_cost,
+                    lqi,
+                    capture_meta,
+                    raw_zcl_only,
+                );
+            }
+            return Ok((
+                HostEvent::ApsFragmentReceived {
+                    src_addr,
+                    aps_counter: aps.aps_counter,
+                    block_number: 0,
+                    total_blocks,
+                },
+                None,
+            ));
+        }
+
+        // Subsequent fragment (`fragmentation == 0x02`): blk_field is 0-based block index (>= 1).
+        let block_idx = blk_field;
+        let Some(slot_idx) = self
+            .aps_frag_slots
+            .iter()
+            .position(|s| s.in_use && s.src_addr == src_addr && s.aps_counter == aps.aps_counter)
+        else {
+            // No active reassembly slot -> drop without ACK (§2.2.8.4.5.4 p. 105).
+            return Ok((
+                HostEvent::IgnoredMacFrame(ieee802154_core::frame::FrameType::Data),
+                None,
+            ));
+        };
+
+        let total_blocks = self.aps_frag_slots[slot_idx].total_blocks;
+        let expected = self.aps_frag_slots[slot_idx].next_expected_block;
+        if block_idx < expected {
+            // Duplicate retransmit of already-received block: re-ACK so sender advances.
+            self.aps_frag_slots[slot_idx].last_rx_us = now_us;
+            self.enqueue_aps_frag_ack(src_addr, aps, block_idx, 0xFF, now_us);
+            return Ok((
+                HostEvent::ApsFragmentReceived {
+                    src_addr,
+                    aps_counter: aps.aps_counter,
+                    block_number: block_idx,
+                    total_blocks,
+                },
+                None,
+            ));
+        }
+        if block_idx != expected || block_idx >= total_blocks {
+            // Out-of-window for apscWindowSize=1 -> drop WITHOUT ACK (§2.2.8.4.5.4 p. 105).
+            return Ok((
+                HostEvent::IgnoredMacFrame(ieee802154_core::frame::FrameType::Data),
+                None,
+            ));
+        }
+
+        let cur_len = self.aps_frag_slots[slot_idx].len;
+        if cur_len + frag_payload.len() > APS_FRAG_MAX_PAYLOAD {
+            self.aps_frag_slots[slot_idx].in_use = false;
+            return Err(HostError::ApsZcl(ApsZclError::BufferTooSmall));
+        }
+        self.aps_frag_slots[slot_idx].buf[cur_len..cur_len + frag_payload.len()]
+            .copy_from_slice(frag_payload);
+        self.aps_frag_slots[slot_idx].len = cur_len + frag_payload.len();
+        self.aps_frag_slots[slot_idx].next_expected_block = expected + 1;
+        self.aps_frag_slots[slot_idx].last_rx_us = now_us;
+
+        self.enqueue_aps_frag_ack(src_addr, aps, block_idx, 0xFF, now_us);
+
+        if self.aps_frag_slots[slot_idx].next_expected_block == total_blocks {
+            let mut reassembled = [0u8; APS_FRAG_MAX_PAYLOAD];
+            let total_len = self.aps_frag_slots[slot_idx].len;
+            reassembled[..total_len]
+                .copy_from_slice(&self.aps_frag_slots[slot_idx].buf[..total_len]);
+            self.aps_frag_slots[slot_idx].in_use = false;
+            self.aps_dup_table
+                .check_and_insert(src_addr, aps.aps_counter, now_us);
+            return self.dispatch_aps_data_payload(
+                nwk_header,
+                mac_src,
+                aps,
+                &reassembled[..total_len],
+                now_us,
+                incoming_cost,
+                lqi,
+                capture_meta,
+                raw_zcl_only,
+            );
+        }
+
+        Ok((
+            HostEvent::ApsFragmentReceived {
+                src_addr,
+                aps_counter: aps.aps_counter,
+                block_number: block_idx,
+                total_blocks,
+            },
+            None,
+        ))
     }
 
     #[inline(never)]

@@ -268,6 +268,14 @@ pub struct ZigbeeHostConfig {
     /// already-joined HA 1.2 / non-TCLK devices recorded in `self.devices` may complete
     /// Trust Center Rejoin while Permit-Join is closed.
     pub allow_rejoins_with_well_known_key: bool,
+    /// `nwkMaxBroadcastRetries` (`05-3474-23` §3.6.6, pp. 392–395) for locally originated
+    /// coordinator broadcasts awaiting passive-ACK from a neighbor router (`nwkPassiveAckTimeout`
+    /// = 500 ms). Default `0` (disabled for single-shot unit tests); set to
+    /// [`crate::nwk::NWK_MAX_BROADCAST_RETRIES`] (`3`) to enable full §3.6.6 passive-ACK retries.
+    pub passive_ack_retries: u8,
+    /// BDB `bdbTrustCenterRequireKeyExchange` (`13-0402` §10.2.5 / `SWRA198` §3.13.1.8 p. 210).
+    /// Default `true`.
+    pub tc_require_key_exchange: bool,
     pub shaper: StormShaperConfig,
 }
 
@@ -298,6 +306,8 @@ impl core::fmt::Debug for ZigbeeHostConfig {
                 "allow_rejoins_with_well_known_key",
                 &self.allow_rejoins_with_well_known_key,
             )
+            .field("passive_ack_retries", &self.passive_ack_retries)
+            .field("tc_require_key_exchange", &self.tc_require_key_exchange)
             .field("shaper", &self.shaper)
             .finish()
     }
@@ -330,6 +340,8 @@ impl ZigbeeHostConfig {
             tclk_rng_seed: None,
             mtorr_period_us: None,
             allow_rejoins_with_well_known_key: true,
+            passive_ack_retries: 0,
+            tc_require_key_exchange: true,
             shaper: StormShaperConfig::default(),
         }
     }
@@ -447,6 +459,20 @@ pub enum HostEvent {
         dst_addr: [u8; 8],
         gp_mpdu: Vec<u8>,
     },
+    /// Received a single block of a fragmented APS Data frame (`05-3474-23` §2.2.8.4.5, pp. 104–105);
+    /// reassembly is still in progress.
+    ApsFragmentReceived {
+        src_addr: u16,
+        aps_counter: u8,
+        block_number: u8,
+        total_blocks: u8,
+    },
+    /// Received an NWK `Network Report` (`0x09`) reporting a PAN ID conflict (`05-3474-23` §3.4.9, pp. 309–311).
+    PanIdConflictReported {
+        src_addr: u16,
+        epid: u64,
+        conflicting_pan_ids: Vec<u16>,
+    },
     /// MAC frame type ignored by the Zigbee coordinator (e.g., ACK or Beacon).
     IgnoredMacFrame(FrameType),
 }
@@ -462,6 +488,48 @@ const DEV_FLAG_HAS_APS_FC: u8 = 1 << 1;
 /// `Transport-Key`) to this peer (or its `Link Status` reported `0x0000` with `outgoing_cost > 0`).
 const DEV_FLAG_SENT_EXT_NONCE: u8 = 1 << 2;
 /// Maximum number of expanded per-device custom TCLK AES-128 ciphers cached in SRAM.
+
+/// Maximum concurrent APS fragmented RX reassembly transactions (`#![no_std]` fixed capacity).
+pub(in crate::host) const APS_FRAG_MAX_SLOTS: usize = 4;
+/// Maximum number of fragments per APS fragmented RX transaction.
+pub(in crate::host) const APS_FRAG_MAX_BLOCKS: u8 = 4;
+/// Maximum reassembled APS payload size in bytes.
+pub(in crate::host) const APS_FRAG_MAX_PAYLOAD: usize = 256;
+/// APS fragmentation reassembly TTL (8 s, matching `apscAckWaitDuration * (1 + apscMaxFrameRetries)`).
+pub(in crate::host) const APS_FRAG_TTL_US: u64 = 8_000_000;
+
+pub(in crate::host) struct ApsFragSlot {
+    pub(in crate::host) in_use: bool,
+    pub(in crate::host) src_addr: u16,
+    pub(in crate::host) aps_counter: u8,
+    pub(in crate::host) total_blocks: u8,
+    pub(in crate::host) next_expected_block: u8,
+    pub(in crate::host) buf: [u8; APS_FRAG_MAX_PAYLOAD],
+    pub(in crate::host) len: usize,
+    pub(in crate::host) last_rx_us: u64,
+}
+
+impl ApsFragSlot {
+    const fn empty() -> Self {
+        Self {
+            in_use: false,
+            src_addr: 0,
+            aps_counter: 0,
+            total_blocks: 0,
+            next_expected_block: 0,
+            buf: [0u8; APS_FRAG_MAX_PAYLOAD],
+            len: 0,
+            last_rx_us: 0,
+        }
+    }
+}
+
+pub(in crate::host) struct PendingBroadcastPassiveAck {
+    pub(in crate::host) nwk_seq: u8,
+    pub(in crate::host) frame: Vec<u8>,
+    pub(in crate::host) retries_left: u8,
+    pub(in crate::host) next_retry_us: u64,
+}
 
 /// Consolidated per-IEEE device state (replaces 4 separate dense `BTreeMap`s).
 struct DeviceRecord {
@@ -582,6 +650,8 @@ pub struct ZigbeeHost {
     immediate_tx: VecDeque<Vec<u8>>,
     scheduled_scratch: Vec<HostScheduledTx>,
     aps_tx_failures: Vec<(u16, u8)>,
+    aps_frag_slots: [ApsFragSlot; APS_FRAG_MAX_SLOTS],
+    pending_passive_acks: Vec<PendingBroadcastPassiveAck>,
     tclk_diag_ring: [TclkDiagEvent; TCLK_DIAG_RING_CAP],
     tclk_diag_head: u8,
     tclk_diag_count: u8,
@@ -676,6 +746,13 @@ impl ZigbeeHost {
             immediate_tx: VecDeque::new(),
             scheduled_scratch: Vec::new(),
             aps_tx_failures: Vec::new(),
+            aps_frag_slots: [
+                ApsFragSlot::empty(),
+                ApsFragSlot::empty(),
+                ApsFragSlot::empty(),
+                ApsFragSlot::empty(),
+            ],
+            pending_passive_acks: Vec::new(),
             tclk_diag_ring: [TclkDiagEvent::default(); TCLK_DIAG_RING_CAP],
             tclk_diag_head: 0,
             tclk_diag_count: 0,
@@ -1187,7 +1264,34 @@ impl ZigbeeHost {
         while let Some(imm) = self.immediate_tx.pop_front() {
             emit(&imm);
         }
+        // Drain NWK broadcast passive-ACK retries (`05-3474-23` §3.6.6, `nwkPassiveAckTimeout` = 500 ms).
+        let mut idx = 0usize;
+        while idx < self.pending_passive_acks.len() {
+            if now_us >= self.pending_passive_acks[idx].next_retry_us {
+                emit(&self.pending_passive_acks[idx].frame);
+                self.pending_passive_acks[idx].retries_left = self.pending_passive_acks[idx]
+                    .retries_left
+                    .saturating_sub(1);
+                if self.pending_passive_acks[idx].retries_left == 0 {
+                    self.pending_passive_acks.remove(idx);
+                    continue;
+                }
+                self.pending_passive_acks[idx].next_retry_us =
+                    now_us.saturating_add(crate::nwk::NWK_PASSIVE_ACK_TIMEOUT_US);
+            }
+            idx += 1;
+        }
         self.scheduled_scratch = scheduled;
+    }
+
+    /// Configure BDB `bdbTrustCenterRequireKeyExchange` (`13-0402` §10.2.5 / `SWRA198` §3.13.1.8).
+    pub fn set_tc_require_key_exchange(&mut self, require: bool) {
+        self.config.tc_require_key_exchange = require;
+    }
+
+    /// Return current `bdbTrustCenterRequireKeyExchange` policy flag.
+    pub const fn tc_require_key_exchange(&self) -> bool {
+        self.config.tc_require_key_exchange
     }
 
     /// Advance the host state machine to `now_us` and return all Spinel `IID 1` frames

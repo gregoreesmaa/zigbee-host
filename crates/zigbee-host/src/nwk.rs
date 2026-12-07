@@ -67,10 +67,24 @@ pub const NWK_CMD_REJOIN_REQUEST: u8 = 0x06;
 pub const NWK_CMD_REJOIN_RESPONSE: u8 = 0x07;
 /// NWK Command ID: Link Status.
 pub const NWK_CMD_LINK_STATUS: u8 = 0x08;
+/// NWK Command ID: Network Report (`05-3474-23` §3.4.9, pp. 309–311).
+pub const NWK_CMD_NETWORK_REPORT: u8 = 0x09;
+/// NWK Command ID: Network Update (`05-3474-23` §3.4.10, pp. 311–312).
+pub const NWK_CMD_NETWORK_UPDATE: u8 = 0x0A;
 /// NWK Command ID: End Device Timeout Request (Zigbee PRO r22 §3.4.11 / Table 3-54).
 pub const NWK_CMD_END_DEVICE_TIMEOUT_REQ: u8 = 0x0B;
 /// NWK Command ID: End Device Timeout Response (Zigbee PRO r22 §3.4.12).
 pub const NWK_CMD_END_DEVICE_TIMEOUT_RSP: u8 = 0x0C;
+
+/// `Network Report` command options report type: PAN ID conflict (`05-3474-23` Figure 3-25, p. 310).
+pub const NWK_REPORT_TYPE_PAN_ID_CONFLICT: u8 = 0x00;
+/// `Network Update` command options update type: PAN ID update (`05-3474-23` Figure 3-29, p. 312).
+pub const NWK_UPDATE_TYPE_PAN_ID_UPDATE: u8 = 0x00;
+
+/// `nwkPassiveAckTimeout`: 500 ms (`05-3474-23` §3.6.6 / Table 3-44, pp. 325, 394).
+pub const NWK_PASSIVE_ACK_TIMEOUT_US: u64 = 500_000;
+/// `nwkMaxBroadcastRetries`: 3 (`05-3474-23` §3.6.6 / Table 3-44, pp. 325, 394).
+pub const NWK_MAX_BROADCAST_RETRIES: u8 = 3;
 
 /// End Device Timeout Response Status: Success (`0x00`, `05-3474-23` Table 3-61).
 pub const ED_TIMEOUT_STATUS_SUCCESS: u8 = 0x00;
@@ -2149,5 +2163,112 @@ pub fn parse_end_device_timeout_rsp_cmd(bytes: &[u8]) -> Result<EndDeviceTimeout
     Ok(EndDeviceTimeoutRspCmd {
         status: bytes[1],
         parent_info: bytes[2],
+    })
+}
+
+/// Zigbee NWK `Network Report` (`0x09`) command (`05-3474-23` §3.4.9, pp. 309–311).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetworkReportCmd {
+    /// Report Command Identifier (bits 5..7 of command options; `0x00` = PAN ID conflict).
+    pub report_type: u8,
+    /// 64-bit Extended PAN ID of the reporting device's network.
+    pub epid: u64,
+    /// List of conflicting 16-bit PAN IDs (for `report_type == 0x00`).
+    pub pan_ids: Vec<u16>,
+}
+
+/// Build a Zigbee NWK `Network Report` (`0x09`) command payload.
+pub fn build_network_report_cmd(cmd: &NetworkReportCmd) -> Vec<u8> {
+    let count = cmd.pan_ids.len().min(0x1F) as u8;
+    let opts = ((cmd.report_type & 0x07) << 5) | (count & 0x1F);
+    let mut out = Vec::with_capacity(10 + usize::from(count) * 2);
+    out.push(NWK_CMD_NETWORK_REPORT);
+    out.push(opts);
+    out.extend_from_slice(&cmd.epid.to_le_bytes());
+    for &pan in cmd.pan_ids.iter().take(usize::from(count)) {
+        out.extend_from_slice(&pan.to_le_bytes());
+    }
+    out
+}
+
+/// Parse a Zigbee NWK `Network Report` (`0x09`) command payload (`05-3474-23` §3.4.9.3, pp. 310–311).
+pub fn parse_network_report_cmd(bytes: &[u8]) -> Result<NetworkReportCmd, NwkError> {
+    if bytes.len() < 10 {
+        return Err(NwkError::TooShort);
+    }
+    if bytes[0] != NWK_CMD_NETWORK_REPORT {
+        return Err(NwkError::InvalidCommand(bytes[0]));
+    }
+    let opts = bytes[1];
+    let count = usize::from(opts & 0x1F);
+    let report_type = (opts >> 5) & 0x07;
+    let epid = u64::from_le_bytes([
+        bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9],
+    ]);
+    let needed = 10 + count * 2;
+    if bytes.len() < needed {
+        return Err(NwkError::TooShort);
+    }
+    let mut pan_ids = Vec::with_capacity(count);
+    for i in 0..count {
+        let off = 10 + i * 2;
+        pan_ids.push(u16::from_le_bytes([bytes[off], bytes[off + 1]]));
+    }
+    Ok(NetworkReportCmd {
+        report_type,
+        epid,
+        pan_ids,
+    })
+}
+
+/// Zigbee NWK `Network Update` (`0x0A`) command (`05-3474-23` §3.4.10, pp. 311–312).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NetworkUpdateCmd {
+    /// Update Command Identifier (bits 5..7 of command options; `0x00` = PAN ID update).
+    pub update_type: u8,
+    /// 64-bit Extended PAN ID of the network being updated.
+    pub epid: u64,
+    /// Updated `nwkUpdateId` value.
+    pub update_id: u8,
+    /// New 16-bit PAN ID.
+    pub new_pan_id: u16,
+}
+
+/// Build a Zigbee NWK `Network Update` (`0x0A`) command payload (`05-3474-23` §3.4.10.3, p. 312).
+pub fn build_network_update_cmd(cmd: &NetworkUpdateCmd) -> Vec<u8> {
+    let opts = ((cmd.update_type & 0x07) << 5) | 0x01; // count = 1 record
+    let mut out = Vec::with_capacity(13);
+    out.push(NWK_CMD_NETWORK_UPDATE);
+    out.push(opts);
+    out.extend_from_slice(&cmd.epid.to_le_bytes());
+    out.push(cmd.update_id);
+    out.extend_from_slice(&cmd.new_pan_id.to_le_bytes());
+    out
+}
+
+/// Parse a Zigbee NWK `Network Update` (`0x0A`) command payload (`05-3474-23` §3.4.10.3, p. 312).
+pub fn parse_network_update_cmd(bytes: &[u8]) -> Result<NetworkUpdateCmd, NwkError> {
+    if bytes.len() < 13 {
+        return Err(NwkError::TooShort);
+    }
+    if bytes[0] != NWK_CMD_NETWORK_UPDATE {
+        return Err(NwkError::InvalidCommand(bytes[0]));
+    }
+    let opts = bytes[1];
+    let count = opts & 0x1F;
+    let update_type = (opts >> 5) & 0x07;
+    if count == 0 {
+        return Err(NwkError::TooShort);
+    }
+    let epid = u64::from_le_bytes([
+        bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9],
+    ]);
+    let update_id = bytes[10];
+    let new_pan_id = u16::from_le_bytes([bytes[11], bytes[12]]);
+    Ok(NetworkUpdateCmd {
+        update_type,
+        epid,
+        update_id,
+        new_pan_id,
     })
 }

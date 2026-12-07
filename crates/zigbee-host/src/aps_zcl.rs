@@ -318,6 +318,19 @@ impl ApsDeliveryMode {
     }
 }
 
+/// Zigbee APS Extended Header sub-frame (`05-3474-23` §2.2.5.1.8, p. 89).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ApsExtendedHeader {
+    /// Fragmentation sub-field (bits 0..1):
+    /// `0` = not fragmented, `1` = first fragment, `2` = subsequent fragment (`3` reserved).
+    pub fragmentation: u8,
+    /// Present when `fragmentation == 1` (total blocks) or `fragmentation == 2` (0-based block index),
+    /// and in fragmented APS ACKs (lowest block number in window).
+    pub block_number: Option<u8>,
+    /// Present ONLY in fragmented APS ACK frames (`05-3474-23` §2.2.5.1.8.3, p. 89).
+    pub ack_bitfield: Option<u8>,
+}
+
 /// Zigbee APS Frame Header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ApsHeader {
@@ -333,6 +346,7 @@ pub struct ApsHeader {
     pub profile_id: Option<u16>,
     pub src_endpoint: Option<u8>,
     pub aps_counter: u8,
+    pub ext_hdr: Option<ApsExtendedHeader>,
 }
 
 impl ApsHeader {
@@ -357,6 +371,7 @@ impl ApsHeader {
             profile_id: Some(PROFILE_HA),
             src_endpoint: Some(src_endpoint),
             aps_counter,
+            ext_hdr: None,
         }
     }
 
@@ -382,6 +397,7 @@ impl ApsHeader {
             profile_id: Some(PROFILE_HA),
             src_endpoint: Some(src_endpoint),
             aps_counter,
+            ext_hdr: None,
         }
     }
 
@@ -405,6 +421,7 @@ impl ApsHeader {
             profile_id: Some(PROFILE_ZDO),
             src_endpoint: Some(0),
             aps_counter,
+            ext_hdr: None,
         }
     }
 
@@ -423,6 +440,7 @@ impl ApsHeader {
             profile_id: None,
             src_endpoint: None,
             aps_counter,
+            ext_hdr: None,
         }
     }
 
@@ -452,6 +470,7 @@ impl ApsHeader {
             profile_id: Some(profile_id),
             src_endpoint: None,
             aps_counter: 0,
+            ext_hdr: None,
         }
     }
 
@@ -465,9 +484,9 @@ impl ApsHeader {
             | ((self.extended_header as u8) << 7)
     }
 
-    /// Return the exact encoded byte length of this APS header (`2`, `5`, `7`, `8`, or `9`).
+    /// Return the exact encoded byte length of this APS header (`2`..=`12`).
     pub const fn encoded_len(&self) -> usize {
-        match self.frame_type {
+        let base = match self.frame_type {
             ApsFrameType::Data => {
                 if matches!(self.delivery_mode, ApsDeliveryMode::Group) {
                     9
@@ -490,6 +509,21 @@ impl ApsHeader {
                     5
                 }
             }
+        };
+        if self.extended_header {
+            let ext_len = match self.ext_hdr {
+                Some(eh) if eh.fragmentation == 1 || eh.fragmentation == 2 => {
+                    if matches!(self.frame_type, ApsFrameType::Ack) {
+                        3
+                    } else {
+                        2
+                    }
+                }
+                _ => 1,
+            };
+            base + ext_len
+        } else {
+            base
         }
     }
 
@@ -556,10 +590,24 @@ impl ApsHeader {
             }
         }
 
+        if self.extended_header {
+            let frag = self.ext_hdr.map_or(0, |eh| eh.fragmentation & 0x03);
+            buf[pos] = frag;
+            pos += 1;
+            if frag == 1 || frag == 2 {
+                buf[pos] = self.ext_hdr.and_then(|eh| eh.block_number).unwrap_or(0);
+                pos += 1;
+                if self.frame_type == ApsFrameType::Ack {
+                    buf[pos] = self.ext_hdr.and_then(|eh| eh.ack_bitfield).unwrap_or(0xFF);
+                    pos += 1;
+                }
+            }
+        }
+
         Ok(pos)
     }
 
-    /// Encode the APS header into `buf` (needs at most 9 bytes for Groupcast, 8 for Unicast),
+    /// Encode the APS header into `buf` (needs at most 12 bytes with extended header),
     /// returning the number of bytes written.
     ///
     /// # Panics
@@ -573,7 +621,7 @@ impl ApsHeader {
 
     /// Encode the APS header into bytes.
     pub fn encode(&self) -> Vec<u8> {
-        let mut buf = [0u8; 9];
+        let mut buf = [0u8; 12];
         let len = self.encode_into(&mut buf);
         buf[..len].to_vec()
     }
@@ -590,9 +638,6 @@ impl ApsHeader {
         let security = (fc & (1 << 5)) != 0;
         let ack_request = (fc & (1 << 6)) != 0;
         let extended_header = (fc & (1 << 7)) != 0;
-        if extended_header {
-            return Err(ApsZclError::UnsupportedExtendedHeader);
-        }
 
         let mut dst_endpoint = None;
         let mut group_id = None;
@@ -654,6 +699,39 @@ impl ApsHeader {
             }
         }
 
+        let ext_hdr = if extended_header {
+            let (&ext_fc, rest) = cur.split_first().ok_or(ApsZclError::TooShort)?;
+            cur = rest;
+            let fragmentation = ext_fc & 0x03;
+            if fragmentation == 0x03 {
+                return Err(ApsZclError::UnsupportedExtendedHeader);
+            }
+            if fragmentation == 0x01 || fragmentation == 0x02 {
+                let (&blk, rest) = cur.split_first().ok_or(ApsZclError::TooShort)?;
+                cur = rest;
+                let ack_bitfield = if frame_type == ApsFrameType::Ack {
+                    let (&bf, rest) = cur.split_first().ok_or(ApsZclError::TooShort)?;
+                    cur = rest;
+                    Some(bf)
+                } else {
+                    None
+                };
+                Some(ApsExtendedHeader {
+                    fragmentation,
+                    block_number: Some(blk),
+                    ack_bitfield,
+                })
+            } else {
+                Some(ApsExtendedHeader {
+                    fragmentation,
+                    block_number: None,
+                    ack_bitfield: None,
+                })
+            }
+        } else {
+            None
+        };
+
         let consumed = bytes.len() - cur.len();
 
         Ok((
@@ -670,6 +748,7 @@ impl ApsHeader {
                 profile_id,
                 src_endpoint,
                 aps_counter,
+                ext_hdr,
             },
             consumed,
         ))
@@ -693,6 +772,7 @@ pub fn build_aps_ack_into(received: &ApsHeader, buf: &mut [u8]) -> usize {
             profile_id: received.profile_id,
             src_endpoint: received.dst_endpoint,
             aps_counter: received.aps_counter,
+            ext_hdr: None,
         },
         _ => ApsHeader {
             frame_type: ApsFrameType::Ack,
@@ -707,7 +787,38 @@ pub fn build_aps_ack_into(received: &ApsHeader, buf: &mut [u8]) -> usize {
             profile_id: None,
             src_endpoint: None,
             aps_counter: received.aps_counter,
+            ext_hdr: None,
         },
+    };
+    ack.encode_into(buf)
+}
+
+/// Build an extended-header fragmented APS Acknowledgment frame into `buf` (max 11 bytes)
+/// per `05-3474-23` §2.2.5.1.8 (p. 89) & §2.2.8.4.5.4 (p. 105).
+pub fn build_aps_frag_ack_into(
+    received: &ApsHeader,
+    block_number: u8,
+    ack_bitfield: u8,
+    buf: &mut [u8],
+) -> usize {
+    let ack = ApsHeader {
+        frame_type: ApsFrameType::Ack,
+        delivery_mode: ApsDeliveryMode::Unicast,
+        ack_format: false,
+        security: false,
+        ack_request: false,
+        extended_header: true,
+        dst_endpoint: received.src_endpoint,
+        group_id: None,
+        cluster_id: received.cluster_id,
+        profile_id: received.profile_id,
+        src_endpoint: received.dst_endpoint,
+        aps_counter: received.aps_counter,
+        ext_hdr: Some(ApsExtendedHeader {
+            fragmentation: if block_number == 0 { 0x01 } else { 0x02 },
+            block_number: Some(block_number),
+            ack_bitfield: Some(ack_bitfield),
+        }),
     };
     ack.encode_into(buf)
 }

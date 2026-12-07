@@ -249,6 +249,26 @@ impl ZigbeeHost {
                 now_us,
             );
         }
-        self.wrap_mac_data_spinel_into(MAC_BROADCAST_ADDR, false, &nwk_buf[..nwk_len], out)
+        let spinel_len =
+            self.wrap_mac_data_spinel_into(MAC_BROADCAST_ADDR, false, &nwk_buf[..nwk_len], out)?;
+        if self.config.passive_ack_retries > 0 && bcast.dst_addr >= 0xFFF8 {
+            if self.pending_passive_acks.len() >= crate::storm_shaper::BTT_MAX_ACTIVE {
+                self.pending_passive_acks.remove(0);
+            }
+            self.pending_passive_acks
+                .push(crate::host::PendingBroadcastPassiveAck {
+                    nwk_seq: nwk_hdr.seq_num,
+                    frame: out[..spinel_len].to_vec(),
+                    retries_left: self.config.passive_ack_retries,
+                    next_retry_us: now_us.saturating_add(crate::nwk::NWK_PASSIVE_ACK_TIMEOUT_US),
+                });
+        }
+        Ok(spinel_len)
+    }
+
+    /// Cancel any pending §3.6.6 passive-ACK retries for a locally originated coordinator broadcast
+    /// when a neighbor router's rebroadcast of `(0x0000, nwk_seq)` is overheard.
+    pub(in crate::host) fn cancel_broadcast_passive_ack(&mut self, nwk_seq: u8) {
+        self.pending_passive_acks.retain(|p| p.nwk_seq != nwk_seq);
     }
 }

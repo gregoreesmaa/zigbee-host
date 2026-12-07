@@ -157,6 +157,8 @@ pub enum ZnpActionRef<'a> {
     },
     /// Enable or disable BDB `bdbJoinUsesInstallCodeKey` enforcement.
     SetJoinUsesInstallCodeKey(bool),
+    /// Enable or disable BDB `bdbTrustCenterRequireKeyExchange` (`APP_CNF_BDB_SET_TC_REQUIRE_KEY_EXCHANGE`).
+    SetTcRequireKeyExchange(bool),
 }
 
 impl<'a> ZnpActionRef<'a> {
@@ -225,6 +227,7 @@ impl<'a> ZnpActionRef<'a> {
             Self::SetJoinUsesInstallCodeKey(enabled) => {
                 ZnpAction::SetJoinUsesInstallCodeKey(enabled)
             }
+            Self::SetTcRequireKeyExchange(require) => ZnpAction::SetTcRequireKeyExchange(require),
         }
     }
 }
@@ -274,6 +277,8 @@ pub enum ZnpAction {
     },
     /// Enable or disable BDB `bdbJoinUsesInstallCodeKey` enforcement.
     SetJoinUsesInstallCodeKey(bool),
+    /// Enable or disable BDB `bdbTrustCenterRequireKeyExchange` (`APP_CNF_BDB_SET_TC_REQUIRE_KEY_EXCHANGE`).
+    SetTcRequireKeyExchange(bool),
 }
 
 /// Result of handling one incoming [`MtFrame`].
@@ -307,6 +312,7 @@ pub struct ZnpServer<N: NvStore> {
     addr_mgr: BTreeMap<u64, u16>,
     use_external_addr_mgr: bool,
     assoc_devices: Vec<u16>,
+    assoc_relations: BTreeMap<u16, u8>,
     groups: Vec<(u8, u16, Vec<u8>)>,
     deleted_virtual_nv: Vec<u64>,
     ex_table_dirty_max: [u16; 3],
@@ -394,6 +400,7 @@ impl<N: NvStore> ZnpServer<N> {
             addr_mgr: BTreeMap::new(),
             use_external_addr_mgr: false,
             assoc_devices: Vec::new(),
+            assoc_relations: BTreeMap::new(),
             groups: Vec::new(),
             deleted_virtual_nv: Vec::new(),
             ex_table_dirty_max,
@@ -529,14 +536,24 @@ impl<N: NvStore> ZnpServer<N> {
             {
                 if old_short != short_addr {
                     self.assoc_devices.retain(|&a| a != old_short);
+                    self.assoc_relations.remove(&old_short);
                 }
             }
         }
         if short_addr != 0x0000 && !self.assoc_devices.contains(&short_addr) {
             if self.assoc_devices.len() >= MAX_ASSOC_DEVICES {
-                self.assoc_devices.remove(0);
+                let evicted = self.assoc_devices.remove(0);
+                self.assoc_relations.remove(&evicted);
             }
             self.assoc_devices.push(short_addr);
+        }
+    }
+
+    /// Record the Z-Stack `nodeRelation` (`0x00`=parent, `0x01`=child_rfd, `0x02`=child_rfd_rx_idle,
+    /// `0x03`=child_ffd, `0x04`=child_ffd_rx_idle, `0x05`=neighbor) for an associated device.
+    pub fn set_assoc_node_relation(&mut self, short_addr: u16, node_relation: u8) {
+        if short_addr != 0x0000 {
+            self.assoc_relations.insert(short_addr, node_relation);
         }
     }
 
@@ -552,6 +569,7 @@ impl<N: NvStore> ZnpServer<N> {
     /// address manager replaces or evicts an existing device's short address.
     pub fn remove_assoc_short_addr(&mut self, short_addr: u16) {
         self.assoc_devices.retain(|&a| a != short_addr);
+        self.assoc_relations.remove(&short_addr);
     }
 
     /// Notify the ZNP server that the host stack has formed/restored the network.
@@ -861,6 +879,7 @@ impl<N: NvStore> ZnpServer<N> {
                 }
                 if clear_state {
                     self.assoc_devices.clear();
+                    self.assoc_relations.clear();
                     self.addr_mgr.clear();
                     self.groups.clear();
                     self.deleted_virtual_nv.clear();
@@ -2225,7 +2244,11 @@ impl<N: NvStore> ZnpServer<N> {
                         UtilAssocFindDeviceRsp {
                             short_addr,
                             addr_idx: idx as u16,
-                            node_relation: 0x02,
+                            node_relation: self
+                                .assoc_relations
+                                .get(&short_addr)
+                                .copied()
+                                .unwrap_or(0x02),
                             ..UtilAssocFindDeviceRsp::not_found()
                         }
                     } else {
@@ -2270,7 +2293,11 @@ impl<N: NvStore> ZnpServer<N> {
                             UtilAssocFindDeviceRsp {
                                 short_addr: s,
                                 addr_idx: idx as u16,
-                                node_relation: 0x02,
+                                node_relation: self
+                                    .assoc_relations
+                                    .get(&s)
+                                    .copied()
+                                    .unwrap_or(0x02),
                                 ..UtilAssocFindDeviceRsp::not_found()
                             }
                         } else {
@@ -2470,6 +2497,9 @@ impl<N: NvStore> ZnpServer<N> {
                             ZnpStatus::Success.as_u8(),
                             on_response,
                         );
+                        on_action(ZnpActionRef::SetTcRequireKeyExchange(
+                            req.require_key_exchange,
+                        ));
                     }
                     Err(_) => {
                         emit_status_srsp(

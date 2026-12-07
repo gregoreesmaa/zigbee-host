@@ -26,14 +26,15 @@ use crate::host::{
     UNSECURED_REJOIN_GLOBAL_WINDOW_US, UNSECURED_REJOIN_PER_IEEE_COOLDOWN_US,
 };
 use crate::nwk::{
-    build_leave_cmd, build_network_status_cmd, build_rejoin_response_cmd, decrypt_nwk_frame_into,
-    encrypt_nwk_frame_into, encrypt_nwk_frame_with_relays_parts_into, parse_leave_cmd,
-    parse_rejoin_request_cmd, DeviceType, LeaveCmd, NeighborEntry, NetworkStatusCmd,
-    NwkAuxSecHeader, NwkDiscoverRoute, NwkError, NwkFrameControl, NwkFrameType, NwkHeader,
-    RejoinResponseCmd, SourceRouteSubframe, ZigbeeKeyType, NWK_CMD_END_DEVICE_TIMEOUT_REQ,
-    NWK_CMD_LEAVE, NWK_CMD_LINK_STATUS, NWK_CMD_NETWORK_STATUS, NWK_CMD_REJOIN_REQUEST,
+    build_leave_cmd, build_network_status_cmd, build_network_update_cmd, build_rejoin_response_cmd,
+    decrypt_nwk_frame_into, encrypt_nwk_frame_into, encrypt_nwk_frame_with_relays_parts_into,
+    parse_leave_cmd, parse_network_report_cmd, parse_rejoin_request_cmd, DeviceType, LeaveCmd,
+    NeighborEntry, NetworkStatusCmd, NetworkUpdateCmd, NwkAuxSecHeader, NwkDiscoverRoute, NwkError,
+    NwkFrameControl, NwkFrameType, NwkHeader, RejoinResponseCmd, SourceRouteSubframe,
+    ZigbeeKeyType, NWK_BROADCAST_RX_ON_IDLE, NWK_CMD_END_DEVICE_TIMEOUT_REQ, NWK_CMD_LEAVE,
+    NWK_CMD_LINK_STATUS, NWK_CMD_NETWORK_REPORT, NWK_CMD_NETWORK_STATUS, NWK_CMD_REJOIN_REQUEST,
     NWK_CMD_ROUTE_RECORD, NWK_CMD_ROUTE_REPLY, NWK_CMD_ROUTE_REQUEST, NWK_STATUS_LINK_FAILURE,
-    NWK_STATUS_SOURCE_ROUTE_FAILURE,
+    NWK_STATUS_SOURCE_ROUTE_FAILURE, NWK_UPDATE_TYPE_PAN_ID_UPDATE,
 };
 
 impl ZigbeeHost {
@@ -61,11 +62,17 @@ impl ZigbeeHost {
             return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
         }
         // Fast pre-decrypt drop of echoed coordinator NWK broadcasts/frames:
-        // NWK FCF bit 9 = security enabled, bytes 4..6 = nwk_src_addr.
+        // NWK FCF bit 9 = security enabled, bytes 2..4 = nwk_dst, bytes 4..6 = nwk_src, byte 7 = nwk_seq.
+        // Intercept neighbor router rebroadcasts BEFORE dropping so §3.6.6 passive-ACK cancels retries.
         if mac.payload.len() >= 8 {
             let nwk_fcf = u16::from_le_bytes([mac.payload[0], mac.payload[1]]);
+            let nwk_dst = u16::from_le_bytes([mac.payload[2], mac.payload[3]]);
             let nwk_src = u16::from_le_bytes([mac.payload[4], mac.payload[5]]);
+            let nwk_seq = mac.payload[7];
             if (nwk_fcf & (1 << 9)) != 0 && nwk_src == COORDINATOR_SHORT_ADDR {
+                if nwk_dst >= 0xFFF8 {
+                    self.cancel_broadcast_passive_ack(nwk_seq);
+                }
                 return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
             }
         }
@@ -404,6 +411,17 @@ impl ZigbeeHost {
                         lqi,
                         now_us,
                     )?;
+                }
+                NWK_CMD_NETWORK_REPORT => {
+                    let rpt = parse_network_report_cmd(nwk_payload)?;
+                    return Ok((
+                        HostEvent::PanIdConflictReported {
+                            src_addr,
+                            epid: rpt.epid,
+                            conflicting_pan_ids: rpt.pan_ids,
+                        },
+                        None,
+                    ));
                 }
                 NWK_CMD_END_DEVICE_TIMEOUT_REQ => {
                     if let Some(res) = self.handle_nwk_end_device_timeout_req_rx(
@@ -1249,5 +1267,49 @@ impl ZigbeeHost {
             &mut nwk_buf,
         )?;
         self.wrap_mac_data_spinel(mac_dst, true, &nwk_buf[..nwk_len])
+    }
+
+    /// Increment `nwkUpdateId` and build an NWK-encrypted broadcast (`0xFFFD`) `Network Update`
+    /// (`0x0A`, PAN ID update) Spinel frame sent under the **old** PAN ID (`05-3474-23` §3.4.10, pp. 311–312).
+    pub fn build_network_update_pan_id_spinel(
+        &mut self,
+        new_pan_id: u16,
+        now_us: u64,
+    ) -> Result<Vec<u8>, HostError> {
+        self.config.nwk_update_id = self.config.nwk_update_id.wrapping_add(1);
+        let payload = build_network_update_cmd(&NetworkUpdateCmd {
+            update_type: NWK_UPDATE_TYPE_PAN_ID_UPDATE,
+            epid: self.config.extended_pan_id,
+            update_id: self.config.nwk_update_id,
+            new_pan_id,
+        });
+        let bcast = crate::storm_shaper::BroadcastTx {
+            dst_addr: NWK_BROADCAST_RX_ON_IDLE,
+            is_nwk_command: true,
+            radius: 30,
+            payload,
+        };
+        let mut out = [0u8; MAX_PSDU_LEN + 8];
+        let len = self.build_broadcast_spinel_into(&bcast, now_us, &mut out)?;
+        Ok(out[..len].to_vec())
+    }
+
+    /// Increment `nwkUpdateId` and enqueue a rate-limited broadcast (`0xFFFD`) `Network Update`
+    /// (`0x0A`, PAN ID update) command via the StormShaper broadcast queue.
+    pub fn enqueue_network_update_pan_id(&mut self, new_pan_id: u16) -> bool {
+        self.config.nwk_update_id = self.config.nwk_update_id.wrapping_add(1);
+        let payload = build_network_update_cmd(&NetworkUpdateCmd {
+            update_type: NWK_UPDATE_TYPE_PAN_ID_UPDATE,
+            epid: self.config.extended_pan_id,
+            update_id: self.config.nwk_update_id,
+            new_pan_id,
+        });
+        self.shaper
+            .enqueue_broadcast(crate::storm_shaper::BroadcastTx {
+                dst_addr: NWK_BROADCAST_RX_ON_IDLE,
+                is_nwk_command: true,
+                radius: 30,
+                payload,
+            })
     }
 }

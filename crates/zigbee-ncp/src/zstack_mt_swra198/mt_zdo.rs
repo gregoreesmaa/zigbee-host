@@ -91,6 +91,17 @@ impl<N: NvStore> ZigbeeNcp<N> {
             annce.ieee_addr.to_le_bytes(),
             annce.capability,
         );
+        // Record real Z-Stack nodeRelation (`SWRA198` pp. 128–129):
+        // 0x05 = neighbor (FFD router), 0x02 = child_rfd_rx_idle, 0x01 = child_rfd (sleepy).
+        let node_relation = if annce.is_ffd() {
+            0x05
+        } else if (annce.capability & 0x08) != 0 {
+            0x02
+        } else {
+            0x01
+        };
+        self.server
+            .set_assoc_node_relation(annce.nwk_addr, node_relation);
 
         // Also emit ZDO_MSG_CB_INCOMING if the host registered for 0x0013.
         if self.server.has_zdo_callback(ZDO_DEVICE_ANNCE_CLUSTER) {
@@ -122,6 +133,56 @@ impl<N: NvStore> ZigbeeNcp<N> {
             .is_some_and(ZigbeeHost::take_addr_table_dirty)
         {
             self.save_snapshot_now(now_us);
+        }
+    }
+
+    /// Emit `ZDO_MSG_CB_INCOMING (0x45FF)` (`SWRA198` §3.12.2.31 p. 201) for a coordinator-handled
+    /// ZDO request (`Node_Desc_req`, `Match_Desc_req`, etc.) if the host registered that cluster ID.
+    pub(crate) fn emit_zdo_request_cb_incoming(
+        &mut self,
+        src_addr: u16,
+        cluster_id: u16,
+        tsn: u8,
+        aps_meta: Option<&zigbee_host::RxApsMeta>,
+    ) {
+        if !self.server.has_zdo_callback(cluster_id) {
+            return;
+        }
+        let (was_broadcast, mac_dst_addr, data): (u8, u16, &[u8]) = match aps_meta {
+            Some(m) => {
+                let zdo_body = if m.raw_zcl.len() > 1 {
+                    &m.raw_zcl[1..]
+                } else {
+                    &[]
+                };
+                (
+                    u8::from(m.was_broadcast),
+                    if m.was_broadcast {
+                        MAC_BROADCAST_ADDR
+                    } else {
+                        COORD_SHORT_ADDR
+                    },
+                    zdo_body,
+                )
+            }
+            None => (0, COORD_SHORT_ADDR, &[]),
+        };
+        let cb = ZdoMsgCbIncomingRef {
+            src_addr,
+            was_broadcast,
+            cluster_id,
+            security_use: 1,
+            seq_num: tsn,
+            mac_dst_addr,
+            data,
+        };
+        let mut buf = [0u8; MAX_PAYLOAD_LEN];
+        if let Ok(len) = cb.encode_payload_into(&mut buf) {
+            self.push_znp_frame_ref(MtFrameRef::areq(
+                MtSubsys::Zdo,
+                zdo_cmd::MSG_CB_INCOMING,
+                &buf[..len],
+            ));
         }
     }
 

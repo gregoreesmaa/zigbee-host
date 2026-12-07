@@ -326,6 +326,7 @@ pub(crate) fn handle_send_af_data(
                 profile_id: Some(profile_id),
                 src_endpoint: Some(effective_src_ep),
                 aps_counter,
+                ext_hdr: None,
             };
             let mut aps_buf = [0u8; MAX_PSDU_LEN];
             let hdr_len = aps.encode_into(&mut aps_buf);
@@ -358,6 +359,7 @@ pub(crate) fn handle_send_af_data(
                     profile_id: Some(profile_id),
                     src_endpoint: Some(effective_src_ep),
                     aps_counter,
+                    ext_hdr: None,
                 };
                 let mut aps_buf = [0u8; MAX_PSDU_LEN];
                 let hdr_len = aps.encode_into(&mut aps_buf);

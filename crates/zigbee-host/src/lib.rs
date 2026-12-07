@@ -40,30 +40,33 @@ pub mod mac {
 pub mod nwk_layer {
     pub use crate::nwk::{
         build_end_device_timeout_req_cmd, build_end_device_timeout_rsp_cmd, build_leave_cmd,
-        build_link_status_cmd, build_mtorr_cmd, build_network_status_cmd, build_rejoin_request_cmd,
-        build_rejoin_response_cmd, build_route_reply_cmd, build_route_request_cmd,
-        encode_zigbee_beacon_payload, end_device_timeout_secs, is_green_power_nwk_fcf,
-        is_interpan_nwk_fcf, network_status_has_target_addr, parse_end_device_timeout_req_cmd,
+        build_link_status_cmd, build_mtorr_cmd, build_network_report_cmd, build_network_status_cmd,
+        build_network_update_cmd, build_rejoin_request_cmd, build_rejoin_response_cmd,
+        build_route_reply_cmd, build_route_request_cmd, encode_zigbee_beacon_payload,
+        end_device_timeout_secs, is_green_power_nwk_fcf, is_interpan_nwk_fcf,
+        network_status_has_target_addr, parse_end_device_timeout_req_cmd,
         parse_end_device_timeout_rsp_cmd, parse_leave_cmd, parse_link_status_cmd,
-        parse_network_status_cmd, parse_rejoin_request_cmd, parse_rejoin_response_cmd,
-        parse_route_reply_cmd, parse_route_request_cmd, parse_zigbee_beacon_payload, DeviceType,
-        EndDeviceTimeoutReqCmd, EndDeviceTimeoutRspCmd, LeaveCmd, LinkStatusEntry, NeighborEntry,
-        NeighborTable, NetworkStatusCmd, NwkDiscoverRoute, NwkError, NwkFrameControl, NwkFrameType,
-        NwkHeader, RejoinRequestCmd, RejoinResponseCmd, RouteReplyCmd, RouteRequestCmd,
-        SourceRouteCache, SourceRouteSubframe, ZigbeeBeaconPayload, DEFAULT_MTORR_PERIOD_US,
-        ED_TIMEOUT_PARENT_END_DEVICE_TIMEOUT_REQ_KEEPALIVE,
+        parse_network_report_cmd, parse_network_status_cmd, parse_network_update_cmd,
+        parse_rejoin_request_cmd, parse_rejoin_response_cmd, parse_route_reply_cmd,
+        parse_route_request_cmd, parse_zigbee_beacon_payload, DeviceType, EndDeviceTimeoutReqCmd,
+        EndDeviceTimeoutRspCmd, LeaveCmd, LinkStatusEntry, NeighborEntry, NeighborTable,
+        NetworkReportCmd, NetworkStatusCmd, NetworkUpdateCmd, NwkDiscoverRoute, NwkError,
+        NwkFrameControl, NwkFrameType, NwkHeader, RejoinRequestCmd, RejoinResponseCmd,
+        RouteReplyCmd, RouteRequestCmd, SourceRouteCache, SourceRouteSubframe, ZigbeeBeaconPayload,
+        DEFAULT_MTORR_PERIOD_US, ED_TIMEOUT_PARENT_END_DEVICE_TIMEOUT_REQ_KEEPALIVE,
         ED_TIMEOUT_PARENT_MAC_DATA_POLL_KEEPALIVE, ED_TIMEOUT_STATUS_INCORRECT_VALUE,
         ED_TIMEOUT_STATUS_SUCCESS, ED_TIMEOUT_STATUS_UNSUPPORTED_FEATURE, LINK_STATUS_MAX_ENTRIES,
         LINK_STATUS_MAX_MISSED, LINK_STATUS_PERIOD_US, MAX_END_DEVICE_CHILDREN, MAX_NEIGHBORS,
         MAX_SOURCE_ROUTES_PER_DEST, MAX_SOURCE_ROUTE_DESTS, MAX_SOURCE_ROUTE_HOPS,
         NWK_BROADCAST_ROUTERS, NWK_CMD_END_DEVICE_TIMEOUT_REQ, NWK_CMD_END_DEVICE_TIMEOUT_RSP,
-        NWK_CMD_LEAVE, NWK_CMD_LINK_STATUS, NWK_CMD_NETWORK_STATUS, NWK_CMD_REJOIN_REQUEST,
-        NWK_CMD_REJOIN_RESPONSE, NWK_CMD_ROUTE_RECORD, NWK_CMD_ROUTE_REPLY, NWK_CMD_ROUTE_REQUEST,
-        NWK_INTERPAN_FCF, NWK_STATUS_ADDRESS_CONFLICT, NWK_STATUS_LEGACY_LINK_FAILURE,
-        NWK_STATUS_LINK_FAILURE, NWK_STATUS_MANY_TO_ONE_ROUTE_FAILURE,
-        NWK_STATUS_NETWORK_ADDRESS_UPDATE, NWK_STATUS_NO_ROUTE_AVAILABLE,
-        NWK_STATUS_PAN_ID_CONFLICT_REPORT, NWK_STATUS_PAN_ID_UPDATE,
-        NWK_STATUS_SOURCE_ROUTE_FAILURE, NWK_STATUS_UNKNOWN_COMMAND,
+        NWK_CMD_LEAVE, NWK_CMD_LINK_STATUS, NWK_CMD_NETWORK_REPORT, NWK_CMD_NETWORK_STATUS,
+        NWK_CMD_NETWORK_UPDATE, NWK_CMD_REJOIN_REQUEST, NWK_CMD_REJOIN_RESPONSE,
+        NWK_CMD_ROUTE_RECORD, NWK_CMD_ROUTE_REPLY, NWK_CMD_ROUTE_REQUEST, NWK_INTERPAN_FCF,
+        NWK_MAX_BROADCAST_RETRIES, NWK_PASSIVE_ACK_TIMEOUT_US, NWK_REPORT_TYPE_PAN_ID_CONFLICT,
+        NWK_STATUS_ADDRESS_CONFLICT, NWK_STATUS_LEGACY_LINK_FAILURE, NWK_STATUS_LINK_FAILURE,
+        NWK_STATUS_MANY_TO_ONE_ROUTE_FAILURE, NWK_STATUS_NETWORK_ADDRESS_UPDATE,
+        NWK_STATUS_NO_ROUTE_AVAILABLE, NWK_STATUS_PAN_ID_CONFLICT_REPORT, NWK_STATUS_PAN_ID_UPDATE,
+        NWK_STATUS_SOURCE_ROUTE_FAILURE, NWK_STATUS_UNKNOWN_COMMAND, NWK_UPDATE_TYPE_PAN_ID_UPDATE,
     };
 }
 
@@ -71,20 +74,21 @@ pub mod nwk_layer {
 /// (Zigbee PRO `05-3474-23` §2.2 & Zigbee Cluster Library).
 pub mod aps {
     pub use crate::aps_zcl::{
-        build_aps_ack_into, build_aps_tunnel_data, build_zcl_read_attributes,
-        build_zcl_read_attributes_response, parse_aps_tunnel_data, parse_zcl_read_attributes,
-        parse_zcl_read_attributes_response, scan_zcl_read_attr_rsp_on_off, scan_zcl_report_on_off,
-        ApsDeliveryMode, ApsDupTable, ApsFrameType, ApsHeader, ApsTunnelData, ApsZclError,
-        AttributeReport, MoveToLevelWithOnOff, OnOffCmd, ReadAttributeStatusRecord,
-        ReportingConfig, ZclDirection, ZclFrameType, ZclHeader, ZclValue, APS_CMD_TUNNEL_DATA,
-        APS_DUP_TTL_US, APS_STATUS_ILLEGAL_REQUEST, APS_STATUS_NOT_SUPPORTED,
-        APS_STATUS_SECURITY_FAIL, APS_STATUS_SUCCESS, CLUSTER_COLOR_CONTROL, CLUSTER_GREEN_POWER,
-        CLUSTER_GROUPS, CLUSTER_LEVEL_CONTROL, CLUSTER_ON_OFF, CLUSTER_TOUCHLINK,
-        ENDPOINT_GREEN_POWER, PROFILE_GP, PROFILE_HA, PROFILE_ZDO, PROFILE_ZLL,
-        REPORTING_DISABLED_INTERVAL, ZCL_ATTR_ON_OFF, ZCL_CMD_COLOR_MOVE_TO_COLOR,
-        ZCL_CMD_COLOR_MOVE_TO_COLOR_TEMPERATURE, ZCL_CMD_COLOR_MOVE_TO_HUE_AND_SATURATION,
-        ZCL_CMD_LEVEL_MOVE_TO_LEVEL, ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF,
-        ZCL_CMD_READ_ATTRIBUTES, ZCL_CMD_READ_ATTRIBUTES_RESPONSE, ZCL_STATUS_SUCCESS,
+        build_aps_ack_into, build_aps_frag_ack_into, build_aps_tunnel_data,
+        build_zcl_read_attributes, build_zcl_read_attributes_response, parse_aps_tunnel_data,
+        parse_zcl_read_attributes, parse_zcl_read_attributes_response,
+        scan_zcl_read_attr_rsp_on_off, scan_zcl_report_on_off, ApsDeliveryMode, ApsDupTable,
+        ApsExtendedHeader, ApsFrameType, ApsHeader, ApsTunnelData, ApsZclError, AttributeReport,
+        MoveToLevelWithOnOff, OnOffCmd, ReadAttributeStatusRecord, ReportingConfig, ZclDirection,
+        ZclFrameType, ZclHeader, ZclValue, APS_CMD_TUNNEL_DATA, APS_DUP_TTL_US,
+        APS_STATUS_ILLEGAL_REQUEST, APS_STATUS_NOT_SUPPORTED, APS_STATUS_SECURITY_FAIL,
+        APS_STATUS_SUCCESS, CLUSTER_COLOR_CONTROL, CLUSTER_GREEN_POWER, CLUSTER_GROUPS,
+        CLUSTER_LEVEL_CONTROL, CLUSTER_ON_OFF, CLUSTER_TOUCHLINK, ENDPOINT_GREEN_POWER, PROFILE_GP,
+        PROFILE_HA, PROFILE_ZDO, PROFILE_ZLL, REPORTING_DISABLED_INTERVAL, ZCL_ATTR_ON_OFF,
+        ZCL_CMD_COLOR_MOVE_TO_COLOR, ZCL_CMD_COLOR_MOVE_TO_COLOR_TEMPERATURE,
+        ZCL_CMD_COLOR_MOVE_TO_HUE_AND_SATURATION, ZCL_CMD_LEVEL_MOVE_TO_LEVEL,
+        ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF, ZCL_CMD_READ_ATTRIBUTES,
+        ZCL_CMD_READ_ATTRIBUTES_RESPONSE, ZCL_STATUS_SUCCESS,
     };
 }
 
@@ -1785,10 +1789,12 @@ mod tests {
     }
 
     #[test]
-    fn aps_header_parse_rejects_extended_header() {
+    fn aps_header_parse_rejects_truncated_and_reserved_extended_header() {
         let hdr = ApsHeader::unicast_ha(1, 1, CLUSTER_ON_OFF, 0x22, true);
         let mut bytes = hdr.encode();
-        bytes[0] |= 1 << 7; // Set extended_header bit
+        bytes[0] |= 1 << 7; // Set extended_header bit without extended header bytes
+        assert_eq!(ApsHeader::parse(&bytes), Err(ApsZclError::TooShort));
+        bytes.push(0x03); // Reserved fragmentation = 0b11 (§2.2.5.1.8.1 Table 2-22)
         assert_eq!(
             ApsHeader::parse(&bytes),
             Err(ApsZclError::UnsupportedExtendedHeader)
