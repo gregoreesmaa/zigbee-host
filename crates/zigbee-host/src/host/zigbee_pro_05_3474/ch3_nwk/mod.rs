@@ -26,13 +26,13 @@ use crate::host::{
     UNSECURED_REJOIN_PER_IEEE_COOLDOWN_US,
 };
 use crate::nwk::{
-    build_network_status_cmd, build_rejoin_response_cmd, decrypt_nwk_frame_into,
+    build_leave_cmd, build_network_status_cmd, build_rejoin_response_cmd, decrypt_nwk_frame_into,
     encrypt_nwk_frame_into, encrypt_nwk_frame_with_relays_parts_into, parse_leave_cmd,
-    parse_rejoin_request_cmd, DeviceType, NeighborEntry, NetworkStatusCmd, NwkAuxSecHeader,
-    NwkDiscoverRoute, NwkError, NwkFrameControl, NwkFrameType, NwkHeader, RejoinResponseCmd,
-    SourceRouteSubframe, ZigbeeKeyType, NWK_CMD_END_DEVICE_TIMEOUT_REQ, NWK_CMD_LEAVE,
-    NWK_CMD_LINK_STATUS, NWK_CMD_NETWORK_STATUS, NWK_CMD_REJOIN_REQUEST, NWK_CMD_ROUTE_RECORD,
-    NWK_CMD_ROUTE_REQUEST, NWK_STATUS_NO_ROUTE_AVAILABLE,
+    parse_rejoin_request_cmd, DeviceType, LeaveCmd, NeighborEntry, NetworkStatusCmd,
+    NwkAuxSecHeader, NwkDiscoverRoute, NwkError, NwkFrameControl, NwkFrameType, NwkHeader,
+    RejoinResponseCmd, SourceRouteSubframe, ZigbeeKeyType, NWK_CMD_END_DEVICE_TIMEOUT_REQ,
+    NWK_CMD_LEAVE, NWK_CMD_LINK_STATUS, NWK_CMD_NETWORK_STATUS, NWK_CMD_REJOIN_REQUEST,
+    NWK_CMD_ROUTE_RECORD, NWK_CMD_ROUTE_REQUEST, NWK_STATUS_NO_ROUTE_AVAILABLE,
 };
 
 impl ZigbeeHost {
@@ -132,6 +132,48 @@ impl ZigbeeHost {
         }
 
         let src_addr = nwk_header.src_addr;
+
+        // Zigbee PRO `05-3474-23` §3.3.1.1.8 (p. 291) & §3.6.2.2 (p. 373):
+        // A 1-hop NWK frame with `end_device_initiator == true` (FCF bit 13) from a short address
+        // NOT in `end_device_children` SHALL be dropped and trigger a direct-TX
+        // `NWK Leave (request=1, rejoin=1, remove_children=0, radius=1)` so the orphaned End
+        // Device immediately rejoins a valid parent.
+        if nwk_header.frame_ctrl.end_device_initiator
+            && src_addr != COORDINATOR_SHORT_ADDR
+            && src_addr < 0xFFF8
+            && (mac.prefix.src_addr == Addr::Short(src_addr)
+                || mac.prefix.src_addr == Addr::Extended(auth_src_ieee))
+        {
+            let is_rejoin_or_leave = nwk_header.frame_ctrl.frame_type == NwkFrameType::Command
+                && matches!(
+                    nwk_payload.first(),
+                    Some(&NWK_CMD_REJOIN_REQUEST | &NWK_CMD_LEAVE)
+                );
+            if !is_rejoin_or_leave {
+                let is_known_child = self.end_device_children.contains(&auth_src_ieee)
+                    || self
+                        .short_to_ieee
+                        .get(&src_addr)
+                        .is_some_and(|ieee| self.end_device_children.contains(ieee));
+                if !is_known_child {
+                    let leave_bytes = build_leave_cmd(&LeaveCmd {
+                        remove_children: false,
+                        request: true,
+                        rejoin: true,
+                    });
+                    if let Ok(frame) = self.build_encrypted_nwk_leave_request_spinel(
+                        src_addr,
+                        auth_src_ieee,
+                        &leave_bytes,
+                    ) {
+                        // Direct TX (`IndirectTx = FALSE`) per `05-3474-23` §3.6.2.2 p. 373.
+                        self.immediate_tx.push_back(frame);
+                    }
+                    return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
+                }
+            }
+        }
+
         if nwk_header.dst_addr != COORDINATOR_SHORT_ADDR && nwk_header.dst_addr < 0xFFF8 {
             if nwk_header.radius > 1 {
                 let fwd_target: Option<(u16, Option<SourceRouteSubframe>)> =
@@ -168,6 +210,7 @@ impl ZigbeeHost {
                     let nwk_fc = self.alloc_nwk_frame_counter()?;
                     let mut fwd_hdr = nwk_header;
                     fwd_hdr.radius -= 1;
+                    fwd_hdr.frame_ctrl.end_device_initiator = false;
                     fwd_hdr.frame_ctrl.source_route = fwd_sr.is_some();
                     if fwd_hdr.frame_ctrl.source_route {
                         fwd_hdr.frame_ctrl.discover_route = NwkDiscoverRoute::Suppress;
@@ -220,6 +263,23 @@ impl ZigbeeHost {
                 }
             }
             return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
+        } else if nwk_header.dst_addr >= 0xFFF8 {
+            // Zigbee PRO `05-3474-23` §3.6.6 (pp. 392–395), Table 3-80 (p. 392):
+            // Discard broadcast addresses that do not match a Coordinator (e.g. 0xFFFB, reserved).
+            if !broadcast::is_coordinator_broadcast_dst(nwk_header.dst_addr) {
+                return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
+            }
+            // Per §3.6.6 p. 392, Link Status and Route Request have dedicated handling in §3.6.4.
+            let is_dedicated_nwk_cmd = nwk_header.frame_ctrl.frame_type == NwkFrameType::Command
+                && matches!(
+                    nwk_payload.first(),
+                    Some(&NWK_CMD_LINK_STATUS | &NWK_CMD_ROUTE_REQUEST)
+                );
+            if !is_dedicated_nwk_cmd
+                && !self.handle_incoming_broadcast(&nwk_header, nwk_payload, now_us)?
+            {
+                return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
+            }
         }
         if let (Addr::Short(mac_src), Some(aux_ieee)) = (mac.prefix.src_addr, aux.source_ieee) {
             if mac_src == src_addr
@@ -1025,6 +1085,47 @@ impl ZigbeeHost {
             &mut nwk_buf,
         )?;
         self.wrap_mac_data_spinel(mac_dst, true, &nwk_buf[..nwk_len])
+    }
+
+    /// Build a secured 1-hop NWK `Leave` request Spinel frame per `05-3474-23` §3.4.4.2 (p. 303):
+    /// `radius = 1`, `src_ieee` present (coordinator IEEE), `dst_ieee` present (target IEEE).
+    #[inline(never)]
+    pub(in crate::host) fn build_encrypted_nwk_leave_request_spinel(
+        &mut self,
+        dst_short: u16,
+        dst_ieee: u64,
+        nwk_cmd_payload: &[u8],
+    ) -> Result<Vec<u8>, HostError> {
+        let nwk_seq = self.alloc_nwk_seq();
+        let nwk_fc = self.alloc_nwk_frame_counter()?;
+        let mut nwk_fcf = NwkFrameControl::command_secured();
+        nwk_fcf.dst_ieee = true;
+        nwk_fcf.src_ieee = true;
+        let nwk_hdr = NwkHeader {
+            frame_ctrl: nwk_fcf,
+            dst_addr: dst_short,
+            src_addr: COORDINATOR_SHORT_ADDR,
+            radius: 1,
+            seq_num: nwk_seq,
+            dst_ieee: Some(dst_ieee),
+            src_ieee: Some(self.config.ext_addr),
+            multicast_ctrl: None,
+            source_route: None,
+        };
+        let aux = NwkAuxSecHeader::network_key(
+            nwk_fc,
+            self.config.ext_addr,
+            self.config.network_key_seq_num,
+        );
+        let mut nwk_buf = [0u8; MAX_PSDU_LEN];
+        let nwk_len = encrypt_nwk_frame_into(
+            &nwk_hdr,
+            &aux,
+            nwk_cmd_payload,
+            &self.nwk_cipher,
+            &mut nwk_buf,
+        )?;
+        self.wrap_mac_data_spinel(dst_short, true, &nwk_buf[..nwk_len])
     }
 
     #[inline(never)]

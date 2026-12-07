@@ -529,10 +529,14 @@ fn bdb_tclk_broadcast_verify_key_is_dropped() {
         !matches!(res, Ok(HostEvent::TclkVerified { .. })),
         "broadcast Verify-Key must NOT verify/promote pending TCLK, got {res:?}"
     );
-    assert!(
-        host.tick(2_000).is_empty(),
-        "broadcast Verify-Key must be dropped without emitting Confirm-Key"
-    );
+    let emitted = host.tick(2_000);
+    for raw in &emitted {
+        let (nwk_hdr, _) = decode_outgoing_nwk(raw);
+        assert_ne!(
+            nwk_hdr.dst_addr, dev_short,
+            "broadcast Verify-Key must be dropped without emitting Confirm-Key"
+        );
+    }
     assert_eq!(
         host.device_link_key(dev_ieee),
         ZIGBEE_ALLIANCE_09_KEY,
