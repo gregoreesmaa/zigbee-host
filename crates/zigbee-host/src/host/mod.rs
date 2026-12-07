@@ -516,6 +516,7 @@ pub struct ZigbeeHost {
     pending_rejoin_sleepy: FxHashMap<u64, u64>,
     next_indirect_tx_expiry_us: u64,
     aps_dup_table: ApsDupTable,
+    gp_dup: crate::green_power::GpDuplicateTable,
     end_device_timeouts: FxHashMap<u16, u8>,
     sleepy_neighbors: BTreeSet<u16>,
     install_code_keys: FxHashMap<u64, [u8; 16]>,
@@ -603,6 +604,7 @@ impl ZigbeeHost {
             pending_rejoin_sleepy: FxHashMap::default(),
             next_indirect_tx_expiry_us: u64::MAX,
             aps_dup_table: ApsDupTable::new(APS_DUP_TTL_US),
+            gp_dup: crate::green_power::GpDuplicateTable::new(),
             end_device_timeouts: FxHashMap::default(),
             sleepy_neighbors: BTreeSet::new(),
             install_code_keys: FxHashMap::default(),
@@ -1169,7 +1171,7 @@ impl ZigbeeHost {
                         return self.handle_interpan_rx(&mac);
                     }
                     if is_green_power_nwk_fcf(mac.payload) {
-                        return self.handle_green_power_rx(&mac);
+                        return self.handle_green_power_rx(&mac, now_us);
                     }
                 }
                 self.handle_nwk_data_frame_rx(

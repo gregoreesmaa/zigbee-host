@@ -39,7 +39,7 @@ use zigbee_znp::{
 };
 
 use crate::zstack_mt_swra198::mt_af::handle_send_af_data;
-use crate::zstack_mt_swra198::mt_gp::{GpKeyId, MAX_GP_KEYS};
+use crate::zstack_mt_swra198::mt_gp::{sniff_zcl_gp_commissioning_mode, GpKeyId, MAX_GP_KEYS};
 use crate::zstack_mt_swra198::mt_zdo::handle_send_zdo;
 
 /// Default fallback 128-bit Zigbee network key when the host forms a network
@@ -279,6 +279,7 @@ pub struct ZigbeeNcp<N: NvStore> {
     init_aps_fc: u32,
     pub(crate) gp_replay: Option<Box<GpReplayTable>>,
     pub(crate) gp_keys: Vec<(GpKeyId, Zeroizing<[u8; 16]>)>,
+    pub(crate) gp_commissioning_until_us: Option<u64>,
 }
 
 impl<N: NvStore> Drop for ZigbeeNcp<N> {
@@ -321,6 +322,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
             init_aps_fc: 1,
             gp_replay: None,
             gp_keys: Vec::new(),
+            gp_commissioning_until_us: None,
         }
     }
 
@@ -704,6 +706,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 let group_members = &mut self.group_members;
                 let gp_keys = &mut self.gp_keys;
                 let gp_replay = &mut self.gp_replay;
+                let gp_commissioning_until_us = &mut self.gp_commissioning_until_us;
                 let pending_install_codes = &mut self.pending_install_codes;
                 let zdo_tsn = &mut self.zdo_tsn;
                 let use_ot_meta = self.use_ot_stream_raw_meta;
@@ -966,6 +969,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                                     group_members,
                                     gp_keys,
                                     gp_replay,
+                                    gp_commissioning_until_us,
                                     spinel_tx,
                                     use_ot_meta,
                                     interpan_channel,
@@ -1384,6 +1388,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                     self.rx_fc_snapshot_dirty = false;
                     self.gp_replay = None;
                     self.gp_keys.clear();
+                    self.gp_commissioning_until_us = None;
                     if clear_state {
                         self.group_members.clear();
                     }
@@ -1402,6 +1407,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 self.pending_install_codes.clear();
                 self.gp_replay = None;
                 self.gp_keys.clear();
+                self.gp_commissioning_until_us = None;
                 self.push_spinel_soft_reset_iid();
             }
         }
@@ -1606,12 +1612,16 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 }
                 self.gp_keys.clear();
                 self.gp_replay = None;
+                self.gp_commissioning_until_us = None;
                 for entry in snap.gp_keys.iter().take(MAX_GP_KEYS) {
                     let key_id = match entry.app_id {
                         0x00 if entry.device_id != 0 && entry.device_id <= u64::from(u32::MAX) => {
                             Some(GpKeyId::SrcId(entry.device_id as u32))
                         }
-                        0x02 if entry.device_id != 0 => Some(GpKeyId::Ieee(entry.device_id)),
+                        0x02 if entry.device_id != 0 => Some(GpKeyId::Ieee {
+                            ieee: entry.device_id,
+                            endpoint: entry.endpoint,
+                        }),
                         _ => None,
                     };
                     if let Some(key_id) = key_id {
@@ -1624,13 +1634,10 @@ impl<N: NvStore> ZigbeeNcp<N> {
                                 self.gp_keys.push((key_id, Zeroizing::new(entry.key)));
                             }
                             if let Some(last_fc) = entry.last_fc {
-                                let gp_app_id = match key_id {
-                                    GpKeyId::SrcId(_) => GpAppId::SrcId,
-                                    GpKeyId::Ieee(_) => GpAppId::Ieee,
-                                };
+                                let (gp_app_id, dev_id, ep) = key_id.to_app_device_and_ep();
                                 self.gp_replay
                                     .get_or_insert_with(|| Box::new(GpReplayTable::new()))
-                                    .seed_last_fc(gp_app_id, entry.device_id, last_fc);
+                                    .seed_last_fc_ep(gp_app_id, dev_id, ep, last_fc);
                             }
                         }
                     }
@@ -1646,7 +1653,12 @@ impl<N: NvStore> ZigbeeNcp<N> {
                     if let Some(gp_app_id) = gp_app_id {
                         self.gp_replay
                             .get_or_insert_with(|| Box::new(GpReplayTable::new()))
-                            .seed_last_fc(gp_app_id, entry.device_id, entry.last_fc);
+                            .seed_last_fc_ep(
+                                gp_app_id,
+                                entry.device_id,
+                                entry.endpoint,
+                                entry.last_fc,
+                            );
                     }
                 }
                 restored = true;
@@ -1660,6 +1672,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
             if had_persisted_snap {
                 self.gp_replay = None;
                 self.gp_keys.clear();
+                self.gp_commissioning_until_us = None;
             }
             for sub_id in 0u16..256 {
                 let mut buf = [0u8; 11];
@@ -2081,6 +2094,13 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 if *src_ep == 0 {
                     self.emit_zdo_incoming_rsp(*src_addr, *cluster_id, payload, aps_meta.as_ref());
                 } else {
+                    if *cluster_id == zigbee_host::CLUSTER_GREEN_POWER {
+                        sniff_zcl_gp_commissioning_mode(
+                            &mut self.gp_commissioning_until_us,
+                            payload,
+                            now_us,
+                        );
+                    }
                     self.emit_af_incoming(
                         *src_addr,
                         *src_ep,
@@ -2174,17 +2194,18 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 .iter()
                 .take(MAX_GP_KEYS)
                 .map(|(id, key)| {
-                    let (app_id, device_id, gp_app_id) = match *id {
-                        GpKeyId::SrcId(src_id) => (0x00, u64::from(src_id), GpAppId::SrcId),
-                        GpKeyId::Ieee(ieee) => (0x02, ieee, GpAppId::Ieee),
+                    let (app_id, device_id, endpoint, gp_app_id) = match *id {
+                        GpKeyId::SrcId(src_id) => (0x00, u64::from(src_id), 0u8, GpAppId::SrcId),
+                        GpKeyId::Ieee { ieee, endpoint } => (0x02, ieee, endpoint, GpAppId::Ieee),
                     };
                     let last_fc = self
                         .gp_replay
                         .as_ref()
-                        .and_then(|r| r.get_last_fc(gp_app_id, device_id));
+                        .and_then(|r| r.get_last_fc_ep(gp_app_id, device_id, endpoint));
                     GpKeySnapshotEntry {
                         app_id,
                         device_id,
+                        endpoint,
                         key: **key,
                         last_fc,
                     }
@@ -2195,15 +2216,18 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 .as_ref()
                 .map(|replay| {
                     replay
-                        .iter_entries()
-                        .map(|(gp_app_id, device_id, last_fc)| GpReplaySnapshotEntry {
-                            app_id: match gp_app_id {
-                                GpAppId::SrcId => 0x00,
-                                GpAppId::Ieee => 0x02,
+                        .iter_entries_with_ep()
+                        .map(
+                            |(gp_app_id, device_id, endpoint, last_fc)| GpReplaySnapshotEntry {
+                                app_id: match gp_app_id {
+                                    GpAppId::SrcId => 0x00,
+                                    GpAppId::Ieee => 0x02,
+                                },
+                                device_id,
+                                endpoint,
+                                last_fc,
                             },
-                            device_id,
-                            last_fc,
-                        })
+                        )
                         .collect()
                 })
                 .unwrap_or_default();

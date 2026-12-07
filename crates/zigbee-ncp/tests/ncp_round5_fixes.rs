@@ -256,6 +256,26 @@ fn gp_keys_persist_across_reboot_and_direction_bit_is_enforced() {
         );
     }
 
+    // Enter GP Proxy Commissioning Mode (14-0563-19 §A.3.3.5.3) so unprovisioned src_id_search
+    // emits GP Commissioning Notification (0x04) rather than being dropped in operational mode.
+    ncp2.feed_znp_bytes(
+        &AfDataRequest {
+            dst_addr: 0xFFFD,
+            dst_endpoint: 242,
+            src_endpoint: 242,
+            cluster_id: 0x0021,
+            trans_id: 1,
+            options: 0,
+            radius: 30,
+            data: vec![0x19, 0x01, 0x02, 0x01],
+        }
+        .to_frame()
+        .encode(),
+        24_000,
+    );
+    let _ = ncp2.drain_znp_tx();
+    let _ = ncp2.drain_spinel_tx();
+
     // src_id_search (from FCF 0x01 client-to-server frame) was NEVER stored -> Commissioning Notification (0x04).
     ncp2.feed_spinel_frame(&make_gp_frame(src_id_search, 10, &key_search, 3), 25_000)
         .unwrap();

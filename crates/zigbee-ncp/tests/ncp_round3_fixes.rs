@@ -20,9 +20,9 @@ use zigbee_host::{
 };
 use zigbee_ncp::ZigbeeNcp;
 use zigbee_znp::{
-    af_cmd, app_cnf_cmd, bdb_mode, sys_cmd, zdo_cmd, AfIncomingMsg, AppCnfBdbStartCommissioningReq,
-    InMemoryNvStore, MtFrame, MtFrameDecoder, MtSubsys, NvStore, SysSetTxPowerReq,
-    ZdoMgmtPermitJoinReq, ZdoPermitJoinInd, ZnpStatus, NV_PRECFGKEY,
+    af_cmd, app_cnf_cmd, bdb_mode, sys_cmd, zdo_cmd, AfDataRequest, AfIncomingMsg,
+    AppCnfBdbStartCommissioningReq, InMemoryNvStore, MtFrame, MtFrameDecoder, MtSubsys, NvStore,
+    SysSetTxPowerReq, ZdoMgmtPermitJoinReq, ZdoPermitJoinInd, ZnpStatus, NV_PRECFGKEY,
 };
 
 const COORD_IEEE: u64 = 0x0012_4B00_24AA_BBCC;
@@ -171,6 +171,25 @@ fn round3_gp_commissioning_commands_e2_e3_and_maintenance_emit_0x04() {
     nv.set_osal(NV_PRECFGKEY, &TEST_NWK_KEY);
     let mut ncp = ZigbeeNcp::new(nv, COORD_IEEE, None);
     let _ = form_network(&mut ncp, 1_000_000);
+
+    // Enable GP Proxy Commissioning Mode (14-0563-19 §A.3.3.5.3, cmd 0x02, Action=Enter).
+    ncp.feed_znp_bytes(
+        &AfDataRequest {
+            dst_addr: 0xFFFD,
+            dst_endpoint: 242,
+            src_endpoint: 242,
+            cluster_id: 0x0021,
+            trans_id: 1,
+            options: 0,
+            radius: 30,
+            data: vec![0x19, 0x01, 0x02, 0x01],
+        }
+        .to_frame()
+        .encode(),
+        1_500_000,
+    );
+    let _ = ncp.drain_znp_tx();
+    let _ = ncp.drain_spinel_tx();
 
     let cases = [
         (GpFrameType::Data, 0xE2u8, 10u8), // Channel Request / Success

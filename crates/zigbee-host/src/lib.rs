@@ -165,11 +165,12 @@ pub use aps_zcl::{
 };
 pub use green_power::{
     build_gp_nonce, decrypt_gp_frame_into, encode_gp_frame_into, encrypt_gp_frame_into,
-    parse_gp_frame, GpAppId, GpDirection, GpError, GpFrame, GpFrameType, GpReplayTable,
-    GpSecurityLevel, CLUSTER_GREEN_POWER, ENDPOINT_GREEN_POWER, GP_CCM_SECURITY_CONTROL,
-    GP_CCM_SECURITY_CONTROL_IEEE_TO_ZGPD, GP_NWK_FCF_AUTO_COMM_BIT, GP_NWK_FCF_EXT_BIT,
-    GP_NWK_FCF_MASK_TYPE, GP_NWK_FCF_PROTO_VER_GP, GP_NWK_FCF_PROTO_VER_MASK, GP_REPLAY_CAP,
-    PROFILE_GP,
+    parse_gp_frame, GpAppId, GpDirection, GpDuplicateTable, GpError, GpFrame, GpFrameType,
+    GpReplayTable, GpSecurityLevel, CLUSTER_GREEN_POWER, ENDPOINT_GREEN_POWER,
+    GP_CCM_SECURITY_CONTROL, GP_CCM_SECURITY_CONTROL_IEEE_TO_ZGPD,
+    GP_DEFAULT_COMMISSIONING_WINDOW_SECS, GP_DUPLICATE_CAP, GP_DUPLICATE_TIMEOUT_US,
+    GP_NWK_FCF_AUTO_COMM_BIT, GP_NWK_FCF_EXT_BIT, GP_NWK_FCF_MASK_TYPE, GP_NWK_FCF_PROTO_VER_GP,
+    GP_NWK_FCF_PROTO_VER_MASK, GP_REPLAY_CAP, PROFILE_GP,
 };
 pub use host::{
     HostError, HostEvent, LocalEndpointDesc, RxApsMeta, ZigbeeHost, ZigbeeHostConfig,
@@ -16349,6 +16350,7 @@ mod tests {
                 .map(|&(app_id, device_id, last_fc)| GpReplaySnapshotEntry {
                     app_id: app_id as u8,
                     device_id,
+                    endpoint: 0,
                     last_fc,
                 })
                 .collect(),
@@ -16363,6 +16365,7 @@ mod tests {
             .map(|i| GpReplaySnapshotEntry {
                 app_id: 0,
                 device_id: 0x5000 + i,
+                endpoint: 0,
                 last_fc: 10 + i as u32,
             })
             .collect();

@@ -393,6 +393,26 @@ fn green_power_sec_level_3_unknown_key_vs_valid_key_and_replay_protection() {
     let expected_mic: [u8; 4] = gp_nwk[gp_len - 4..gp_len].try_into().unwrap();
     let sp_frame = wrap_gp_mac_spinel(&gp_nwk[..gp_len], 9);
 
+    // Enable GP Proxy Commissioning Mode (14-0563-19 §A.3.3.5.3, cmd 0x02, Action=Enter)
+    // so unknown-key frames are forwarded as GP Commissioning Notification (0x04).
+    ncp.feed_znp_bytes(
+        &AfDataRequest {
+            dst_addr: 0xFFFD,
+            dst_endpoint: 242,
+            src_endpoint: 242,
+            cluster_id: 0x0021,
+            trans_id: 1,
+            options: 0,
+            radius: 30,
+            data: vec![0x19, 0x01, 0x02, 0x01],
+        }
+        .to_frame()
+        .encode(),
+        4_000,
+    );
+    let _ = ncp.drain_znp_tx();
+    let _ = ncp.drain_spinel_tx();
+
     // 1. Without a provisioned key: must emit GP Commissioning Notification (0x04)
     // with SecurityProcessingFailed = 1 (bit 9) and 4-byte SecurityMIC appended.
     ncp.feed_spinel_frame(&sp_frame, 5_000).unwrap();

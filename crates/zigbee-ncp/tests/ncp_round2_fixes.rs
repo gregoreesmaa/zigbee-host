@@ -184,6 +184,26 @@ fn clear_state_and_clear_config_wipe_gp_replay_and_gp_keys() {
         );
         form_network(&mut ncp, 8_000);
 
+        // Enter GP Proxy Commissioning Mode (14-0563-19 §A.3.3.5.3) so the unprovisioned
+        // frame emits GP Commissioning Notification (0x04) with SecurityProcessingFailed=1.
+        ncp.feed_znp_bytes(
+            &AfDataRequest {
+                dst_addr: 0xFFFD,
+                dst_endpoint: 242,
+                src_endpoint: 242,
+                cluster_id: 0x0021,
+                trans_id: 1,
+                options: 0,
+                radius: 30,
+                data: vec![0x19, 0x01, 0x02, 0x01],
+            }
+            .to_frame()
+            .encode(),
+            8_500,
+        );
+        let _ = ncp.drain_znp_tx();
+        let _ = ncp.drain_spinel_tx();
+
         // Same GP frame now has no provisioned key (gp_keys cleared) -> Commissioning Notification (0x04)
         // with SecurityProcessingFailed=1 (and not silently dropped by stale gp_replay).
         ncp.feed_spinel_frame(&sp_frame, 9_000).unwrap();

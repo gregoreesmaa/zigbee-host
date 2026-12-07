@@ -428,7 +428,26 @@ fn green_power_stub_nwk_rx_emits_ep242_zcl_gp_notification() {
     ];
     assert_eq!(inc.data, expected_zcl);
 
-    // 2. Extended Data GPDF (`0x8C`) Commissioning (`0xE0`) with StreamRawRxMeta (RSSI=-50, LQI=220).
+    // 2. Enable GP Proxy Commissioning Mode (14-0563-19 §A.3.3.5.3, cmd 0x02, Action=Enter)
+    // before sending Extended Data GPDF (`0x8C`) Commissioning (`0xE0`) with StreamRawRxMeta.
+    let _ = send_znp(
+        &mut ncp,
+        &AfDataRequest {
+            dst_addr: 0xFFFD,
+            dst_endpoint: ENDPOINT_GREEN_POWER,
+            src_endpoint: ENDPOINT_GREEN_POWER,
+            cluster_id: CLUSTER_GREEN_POWER,
+            trans_id: 0x70,
+            options: 0x00,
+            radius: 30,
+            data: vec![0x19, 0x01, 0x02, 0x01],
+        }
+        .to_frame(),
+        150_000,
+    );
+    let _ = ncp.drain_spinel_tx();
+
+    // Extended Data GPDF (`0x8C`) Commissioning (`0xE0`) with StreamRawRxMeta (RSSI=-50, LQI=220).
     let comm_payload = [0x02u8, 0x11];
     let gp_comm = GpFrame {
         nwk_fcf: 0x8C,
