@@ -1271,3 +1271,181 @@ fn snapshot_tlv_rejects_every_truncation_and_corruption_mode() {
         );
     }
 }
+
+#[test]
+fn bdb_tclk_retries_not_suppressed_by_aps_dup_table_and_recorded_in_diag() {
+    let mut cfg = ZigbeeHostConfig::new(TEST_PAN_ID, COORD_IEEE, TEST_NWK_KEY, TEST_CHANNEL);
+    cfg.tclk_rng_seed = Some([0x77u8; 32]);
+    let mut host = ZigbeeHost::new(cfg);
+    host.permit_join(60, 0);
+
+    // Case 1: NWK-only Request-Key & Verify-Key retries with ack_request=true and same aps_counter.
+    let dev_short = 0x4302u16;
+    let dev_ieee = 0x54EF_4410_014F_615Eu64;
+
+    let req_bytes = RequestKeyCommand::trust_center_link_key().encode();
+    let mut req_aps = ApsHeader::command(7, false, true).encode();
+    req_aps.extend_from_slice(&req_bytes);
+
+    let req_rx1 =
+        build_device_nwk_data_spinel(dev_short, dev_ieee, COORD_SHORT, COORD_SHORT, 1, &req_aps);
+    assert_eq!(
+        host.handle_spinel_rx(&req_rx1, 100_000).expect("req1"),
+        HostEvent::TclkRequested {
+            src_addr: dev_short,
+            device_ieee: dev_ieee,
+        }
+    );
+    let tx1 = host.tick(100_000);
+    // APS ACK + Transport-Key(TCLK)
+    assert_eq!(tx1.len(), 2);
+    let (_, tk1_nwk_payload) = decode_outgoing_nwk(&tx1[1]);
+    let (_, _, tk1) =
+        parse_transport_link_key_aps(&tk1_nwk_payload, &ZIGBEE_ALLIANCE_09_KEY, Some(COORD_IEEE))
+            .expect("tk1");
+
+    // Retry with identical aps_counter=7 within dup TTL: MUST NOT be suppressed, MUST re-send same staged key.
+    let req_rx2 =
+        build_device_nwk_data_spinel(dev_short, dev_ieee, COORD_SHORT, COORD_SHORT, 2, &req_aps);
+    assert_eq!(
+        host.handle_spinel_rx(&req_rx2, 500_000)
+            .expect("req2 retry"),
+        HostEvent::TclkRequested {
+            src_addr: dev_short,
+            device_ieee: dev_ieee,
+        }
+    );
+    let tx2 = host.tick(500_000);
+    assert_eq!(tx2.len(), 2);
+    let (_, tk2_nwk_payload) = decode_outgoing_nwk(&tx2[1]);
+    let (_, _, tk2) =
+        parse_transport_link_key_aps(&tk2_nwk_payload, &ZIGBEE_ALLIANCE_09_KEY, Some(COORD_IEEE))
+            .expect("tk2");
+    assert_eq!(tk1.link_key, tk2.link_key);
+
+    // Verify-Key with ack_request=true, then retry with identical aps_counter=8.
+    let verify = VerifyKeyCommand::for_tclk(dev_ieee, &tk1.link_key);
+    let mut verify_aps = ApsHeader::command(8, false, true).encode();
+    verify_aps.extend_from_slice(&verify.encode());
+
+    let verify_rx1 = build_device_nwk_data_spinel(
+        dev_short,
+        dev_ieee,
+        COORD_SHORT,
+        COORD_SHORT,
+        3,
+        &verify_aps,
+    );
+    assert_eq!(
+        host.handle_spinel_rx(&verify_rx1, 900_000)
+            .expect("verify1"),
+        HostEvent::TclkVerified {
+            device_ieee: dev_ieee,
+        }
+    );
+    let vtx1 = host.tick(900_000);
+    assert_eq!(vtx1.len(), 2);
+
+    let verify_rx2 = build_device_nwk_data_spinel(
+        dev_short,
+        dev_ieee,
+        COORD_SHORT,
+        COORD_SHORT,
+        4,
+        &verify_aps,
+    );
+    assert_eq!(
+        host.handle_spinel_rx(&verify_rx2, 1_300_000)
+            .expect("verify2 retry"),
+        HostEvent::TclkVerified {
+            device_ieee: dev_ieee,
+        }
+    );
+    let vtx2 = host.tick(1_300_000);
+    assert_eq!(vtx2.len(), 2);
+    let (_, confirm_payload) = decode_outgoing_nwk(&vtx2[1]);
+    let (_, confirm_hdr_len) = ApsHeader::parse(&confirm_payload).expect("confirm hdr");
+    let confirm = ConfirmKeyCommand::parse(&confirm_payload[confirm_hdr_len..]).expect("confirm");
+    assert_eq!(confirm.status, APS_STATUS_SUCCESS);
+
+    // Case 2: APS-encrypted Request-Key verbatim retry (same aps_fc, aps_counter, ack_request=true).
+    let dev2_short = 0x4303u16;
+    let dev2_ieee = 0x54EF_4410_014F_615Fu64;
+    let enc_req = {
+        let aps_hdr = ApsHeader::command(11, true, true).encode();
+        let aux = NwkAuxSecHeader {
+            key_type: ZigbeeKeyType::DataKey,
+            extended_nonce: true,
+            sec_ctrl_upper: 0,
+            frame_counter: 1,
+            source_ieee: Some(dev2_ieee),
+            key_seq_num: None,
+        };
+        let mut aad = Vec::with_capacity(aps_hdr.len() + aux.encoded_len());
+        aad.extend_from_slice(&aps_hdr);
+        aad.extend_from_slice(&aux.encode_crypto());
+        let mut ct = req_bytes.to_vec();
+        let nonce = build_zigbee_nonce(dev2_ieee, 1, aux.sec_ctrl_crypto());
+        let mut mic = [0u8; 4];
+        ccm_star_encrypt(
+            &ZIGBEE_ALLIANCE_09_KEY,
+            &nonce,
+            &aad,
+            &mut ct,
+            SecurityLevel::EncMic32,
+            &mut mic,
+        )
+        .expect("APS CCM* encrypt");
+        let mut out = aps_hdr;
+        out.extend_from_slice(&aux.encode_wire());
+        out.extend_from_slice(&ct);
+        out.extend_from_slice(&mic);
+        out
+    };
+    let enc_rx1 = build_device_nwk_data_spinel(
+        dev2_short,
+        dev2_ieee,
+        COORD_SHORT,
+        COORD_SHORT,
+        10,
+        &enc_req,
+    );
+    assert_eq!(
+        host.handle_spinel_rx(&enc_rx1, 2_000_000)
+            .expect("enc req1"),
+        HostEvent::TclkRequested {
+            src_addr: dev2_short,
+            device_ieee: dev2_ieee,
+        }
+    );
+    let etx1 = host.tick(2_000_000);
+    assert_eq!(etx1.len(), 2);
+
+    let enc_rx2 = build_device_nwk_data_spinel(
+        dev2_short,
+        dev2_ieee,
+        COORD_SHORT,
+        COORD_SHORT,
+        11,
+        &enc_req,
+    );
+    assert_eq!(
+        host.handle_spinel_rx(&enc_rx2, 2_400_000)
+            .expect("enc req2 verbatim retry"),
+        HostEvent::TclkRequested {
+            src_addr: dev2_short,
+            device_ieee: dev2_ieee,
+        }
+    );
+    let etx2 = host.tick(2_400_000);
+    assert_eq!(etx2.len(), 2);
+
+    // Diagnostic ring must contain our chronological events.
+    let mut diag = [0u8; 200];
+    let diag_len = host.encode_tclk_diag(&mut diag);
+    assert!(diag_len >= 4 + 8 * 8);
+    let total = u16::from_le_bytes([diag[0], diag[1]]);
+    let count = diag[2];
+    assert_eq!(total, 10);
+    assert_eq!(count, 10);
+}

@@ -572,6 +572,36 @@ const TCLK_CIPHER_CACHE_CAP: usize = 4;
 /// when no cached source route remains for a destination (30 seconds).
 const ROUTE_FAILOVER_MTORR_COOLDOWN_US: u64 = 30_000_000;
 
+/// Capacity of the compact TCLK / join / APS-command diagnostic ring buffer.
+const TCLK_DIAG_RING_CAP: usize = 24;
+
+/// Compact 8-byte diagnostic record for live TCLK / join / leave debugging.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TclkDiagEvent {
+    /// Event kind:
+    /// 1=NodeDescReq0, 2=ReqKeyRx, 3=TxTransportTclk, 4=VerifyKeyOk,
+    /// 5=VerifyKeyFail, 6=ApsCmdErr, 7=DevLeave, 8=AssocJoin, 9=ApsCmdDup.
+    kind: u8,
+    /// Event-specific flags or error code.
+    detail: u8,
+    /// Device 16-bit short address.
+    short_addr: u16,
+    /// Event-specific 16-bit payload (e.g. `(cmd_id << 8) | aps_counter`, `tsn`, or `ieee & 0xFFFF`).
+    extra: u16,
+    /// Relative millisecond timestamp (`(now_us / 1000) as u16`).
+    time_ms: u16,
+}
+
+const DIAG_NODE_DESC_REQ0: u8 = 1;
+const DIAG_REQ_KEY_RX: u8 = 2;
+const DIAG_TX_TRANSPORT_TCLK: u8 = 3;
+const DIAG_VERIFY_KEY_OK: u8 = 4;
+const DIAG_VERIFY_KEY_FAIL: u8 = 5;
+const DIAG_APS_CMD_ERR: u8 = 6;
+const DIAG_DEV_LEAVE: u8 = 7;
+const DIAG_ASSOC_JOIN: u8 = 8;
+const DIAG_APS_CMD_DUP: u8 = 9;
+
 /// Consolidated per-IEEE device state (replaces 4 separate dense `BTreeMap`s).
 struct DeviceRecord {
     incoming_nwk_fc: u32,
@@ -685,6 +715,10 @@ pub struct ZigbeeHost {
     last_tick_us: u64,
     immediate_tx: VecDeque<Vec<u8>>,
     scheduled_scratch: Vec<HostScheduledTx>,
+    tclk_diag_ring: [TclkDiagEvent; TCLK_DIAG_RING_CAP],
+    tclk_diag_head: u8,
+    tclk_diag_count: u8,
+    tclk_diag_total: u16,
 }
 
 impl Drop for ZigbeeHost {
@@ -766,7 +800,58 @@ impl ZigbeeHost {
             last_tick_us: 0,
             immediate_tx: VecDeque::new(),
             scheduled_scratch: Vec::new(),
+            tclk_diag_ring: [TclkDiagEvent::default(); TCLK_DIAG_RING_CAP],
+            tclk_diag_head: 0,
+            tclk_diag_count: 0,
+            tclk_diag_total: 0,
         }
+    }
+
+    #[inline]
+    fn record_tclk_diag(&mut self, kind: u8, detail: u8, short_addr: u16, extra: u16, now_us: u64) {
+        let idx = usize::from(self.tclk_diag_head);
+        self.tclk_diag_ring[idx] = TclkDiagEvent {
+            kind,
+            detail,
+            short_addr,
+            extra,
+            time_ms: (now_us / 1000) as u16,
+        };
+        self.tclk_diag_head = ((idx + 1) % TCLK_DIAG_RING_CAP) as u8;
+        if usize::from(self.tclk_diag_count) < TCLK_DIAG_RING_CAP {
+            self.tclk_diag_count += 1;
+        }
+        self.tclk_diag_total = self.tclk_diag_total.wrapping_add(1);
+    }
+
+    /// Encode the compact TCLK/join diagnostic ring into `out` in chronological order:
+    /// `[total: u16 LE, count: u8, cap: u8, count * (kind: u8, detail: u8, short: u16 LE, extra: u16 LE, time_ms: u16 LE)]`.
+    pub fn encode_tclk_diag(&self, out: &mut [u8]) -> usize {
+        if out.len() < 4 {
+            return 0;
+        }
+        let max_entries = ((out.len() - 4) / 8).min(usize::from(self.tclk_diag_count));
+        out[0..2].copy_from_slice(&self.tclk_diag_total.to_le_bytes());
+        out[2] = max_entries as u8;
+        out[3] = TCLK_DIAG_RING_CAP as u8;
+        let count = usize::from(self.tclk_diag_count);
+        let oldest = if count < TCLK_DIAG_RING_CAP {
+            0
+        } else {
+            usize::from(self.tclk_diag_head)
+        };
+        let skip = count.saturating_sub(max_entries);
+        let mut pos = 4;
+        for i in 0..max_entries {
+            let ev = self.tclk_diag_ring[(oldest + skip + i) % TCLK_DIAG_RING_CAP];
+            out[pos] = ev.kind;
+            out[pos + 1] = ev.detail;
+            out[pos + 2..pos + 4].copy_from_slice(&ev.short_addr.to_le_bytes());
+            out[pos + 4..pos + 6].copy_from_slice(&ev.extra.to_le_bytes());
+            out[pos + 6..pos + 8].copy_from_slice(&ev.time_ms.to_le_bytes());
+            pos += 8;
+        }
+        pos
     }
 
     /// Register (or replace) a local coordinator application endpoint descriptor used to answer
@@ -3841,6 +3926,13 @@ impl ZigbeeHost {
                             } else {
                                 self.source_routes.remove(src_addr);
                             }
+                            self.record_tclk_diag(
+                                DIAG_DEV_LEAVE,
+                                u8::from(leave.rejoin),
+                                src_addr,
+                                (device_ieee & 0xFFFF) as u16,
+                                now_us,
+                            );
                             return Ok((
                                 HostEvent::DeviceLeft {
                                     short_addr: src_addr,
@@ -3880,8 +3972,32 @@ impl ZigbeeHost {
                 // header `src_ieee`, `short_to_ieee[nwk.src_addr]`, or APS aux `source_ieee`
                 // before falling back to the 1-hop relay `aux.source_ieee`.
                 let aps_aux_source_ieee = if aps.security {
-                    let (aps_aux, _) = NwkAuxSecHeader::parse(&nwk_payload[aps_len..])?;
+                    let (aps_aux, _) = match NwkAuxSecHeader::parse(&nwk_payload[aps_len..]) {
+                        Ok(parsed) => parsed,
+                        Err(err) => {
+                            if aps.frame_type == ApsFrameType::Command {
+                                self.record_tclk_diag(
+                                    DIAG_APS_CMD_ERR,
+                                    0x80 | 1,
+                                    src_addr,
+                                    u16::from(aps.aps_counter),
+                                    now_us,
+                                );
+                            }
+                            return Err(err.into());
+                        }
+                    };
                     if aps_aux.key_type != ZigbeeKeyType::DataKey {
+                        if aps.frame_type == ApsFrameType::Command {
+                            self.record_tclk_diag(
+                                DIAG_APS_CMD_ERR,
+                                0x80 | 2,
+                                src_addr,
+                                (u16::from(aps_aux.key_type as u8) << 8)
+                                    | u16::from(aps.aps_counter),
+                                now_us,
+                            );
+                        }
                         return Err(HostError::ApsZcl(ApsZclError::Nwk(
                             NwkError::InvalidKeyType(aps_aux.key_type as u8),
                         )));
@@ -4063,25 +4179,58 @@ impl ZigbeeHost {
                 Err(err) => {
                     if let Some((_, pending_key)) = self.pending_tclk_keys.get(&aps_originator_ieee)
                     {
-                        let (fc, len) = decrypt_aps_command_payload_into(
+                        match decrypt_aps_command_payload_into(
                             nwk_payload,
                             aps_len,
                             pending_key,
                             Some(aps_originator_ieee),
                             &mut aps_dec_buf,
-                        )?;
-                        (fc, len, true)
+                        ) {
+                            Ok((fc, len)) => (fc, len, true),
+                            Err(pend_err) => {
+                                let has_custom = self
+                                    .device_custom_link_key_ref(aps_originator_ieee)
+                                    .is_some();
+                                self.record_tclk_diag(
+                                    DIAG_APS_CMD_ERR,
+                                    0x80 | 3 | 0x10 | (u8::from(has_custom) << 5),
+                                    src_addr,
+                                    u16::from(aps.aps_counter),
+                                    now_us,
+                                );
+                                return Err(pend_err.into());
+                            }
+                        }
                     } else {
+                        let has_custom = self
+                            .device_custom_link_key_ref(aps_originator_ieee)
+                            .is_some();
+                        self.record_tclk_diag(
+                            DIAG_APS_CMD_ERR,
+                            0x80 | 3 | (u8::from(has_custom) << 5),
+                            src_addr,
+                            u16::from(aps.aps_counter),
+                            now_us,
+                        );
                         return Err(err.into());
                     }
                 }
             };
+            let cmd_id = aps_dec_buf[..dec_len].first().copied().unwrap_or(0xFF);
+            let is_tclk_cmd = matches!(cmd_id, APS_CMD_REQUEST_KEY | APS_CMD_VERIFY_KEY);
             let mut aps_fc_rollback: Option<(u32, bool, bool)> = None;
             if used_pending_key {
                 verified_pending_aps_fc = Some(aps_fc);
             } else {
                 let prev_rx_fc_dirty = self.rx_fc_dirty;
                 let Some(rec) = self.ensure_device_entry_mut(aps_originator_ieee) else {
+                    self.record_tclk_diag(
+                        DIAG_APS_CMD_ERR,
+                        0x80 | 4,
+                        src_addr,
+                        (u16::from(cmd_id) << 8) | u16::from(aps.aps_counter),
+                        now_us,
+                    );
                     return Err(HostError::ApsZcl(ApsZclError::ReplayDetected));
                 };
                 if rec.has_aps_fc() && aps_fc <= rec.incoming_aps_fc {
@@ -4091,27 +4240,56 @@ impl ZigbeeHost {
                             .aps_dup_table
                             .contains(src_addr, aps.aps_counter, now_us)
                     {
-                        self.maybe_enqueue_aps_ack(src_addr, aps, now_us);
-                        return Ok((
-                            HostEvent::DuplicateApsFrame {
+                        // Never suppress Request-Key / Verify-Key retries: re-dispatch so
+                        // Transport-Key(TCLK) or Confirm-Key(SUCCESS) is re-transmitted.
+                        if !is_tclk_cmd {
+                            self.record_tclk_diag(
+                                DIAG_APS_CMD_DUP,
+                                0x03,
                                 src_addr,
-                                aps_counter: aps.aps_counter,
-                            },
-                            None,
-                        ));
+                                (u16::from(cmd_id) << 8) | u16::from(aps.aps_counter),
+                                now_us,
+                            );
+                            self.maybe_enqueue_aps_ack(src_addr, aps, now_us);
+                            return Ok((
+                                HostEvent::DuplicateApsFrame {
+                                    src_addr,
+                                    aps_counter: aps.aps_counter,
+                                },
+                                None,
+                            ));
+                        }
+                    } else {
+                        self.record_tclk_diag(
+                            DIAG_APS_CMD_ERR,
+                            0x80 | 5,
+                            src_addr,
+                            (u16::from(cmd_id) << 8) | u16::from(aps.aps_counter),
+                            now_us,
+                        );
+                        return Err(HostError::ApsZcl(ApsZclError::ReplayDetected));
                     }
-                    return Err(HostError::ApsZcl(ApsZclError::ReplayDetected));
+                } else {
+                    aps_fc_rollback =
+                        Some((rec.incoming_aps_fc, rec.has_aps_fc(), prev_rx_fc_dirty));
+                    rec.incoming_aps_fc = aps_fc;
+                    rec.flags |= DEV_FLAG_HAS_APS_FC;
+                    self.rx_fc_dirty = true;
                 }
-                aps_fc_rollback = Some((rec.incoming_aps_fc, rec.has_aps_fc(), prev_rx_fc_dirty));
-                rec.incoming_aps_fc = aps_fc;
-                rec.flags |= DEV_FLAG_HAS_APS_FC;
-                self.rx_fc_dirty = true;
             }
             if check_dup
+                && !is_tclk_cmd
                 && self
                     .aps_dup_table
                     .contains(src_addr, aps.aps_counter, now_us)
             {
+                self.record_tclk_diag(
+                    DIAG_APS_CMD_DUP,
+                    0x01,
+                    src_addr,
+                    (u16::from(cmd_id) << 8) | u16::from(aps.aps_counter),
+                    now_us,
+                );
                 self.maybe_enqueue_aps_ack(src_addr, aps, now_us);
                 return Ok((
                     HostEvent::DuplicateApsFrame {
@@ -4131,6 +4309,13 @@ impl ZigbeeHost {
             ) {
                 Ok(res) => res,
                 Err(err @ HostError::MissingPendingTclk(_)) => {
+                    self.record_tclk_diag(
+                        DIAG_APS_CMD_ERR,
+                        0x80 | 10,
+                        src_addr,
+                        (u16::from(cmd_id) << 8) | u16::from(aps.aps_counter),
+                        now_us,
+                    );
                     if let Some((prev_aps_fc, prev_has_aps_fc, prev_rx_fc_dirty)) = aps_fc_rollback
                     {
                         if let Some(rec) = self.devices.get_mut(&aps_originator_ieee) {
@@ -4145,7 +4330,17 @@ impl ZigbeeHost {
                     }
                     return Err(err);
                 }
-                Err(err) => return Err(err),
+                Err(err) => {
+                    let code = Self::aps_cmd_err_code(&err);
+                    self.record_tclk_diag(
+                        DIAG_APS_CMD_ERR,
+                        0x80 | code,
+                        src_addr,
+                        (u16::from(cmd_id) << 8) | u16::from(aps.aps_counter),
+                        now_us,
+                    );
+                    return Err(err);
+                }
             };
             if check_dup {
                 self.aps_dup_table
@@ -4153,11 +4348,21 @@ impl ZigbeeHost {
             }
             Ok(res)
         } else {
+            let cmd_id = nwk_payload[aps_len..].first().copied().unwrap_or(0xFF);
+            let is_tclk_cmd = matches!(cmd_id, APS_CMD_REQUEST_KEY | APS_CMD_VERIFY_KEY);
             if check_dup
+                && !is_tclk_cmd
                 && self
                     .aps_dup_table
                     .contains(src_addr, aps.aps_counter, now_us)
             {
+                self.record_tclk_diag(
+                    DIAG_APS_CMD_DUP,
+                    0x00,
+                    src_addr,
+                    (u16::from(cmd_id) << 8) | u16::from(aps.aps_counter),
+                    now_us,
+                );
                 self.maybe_enqueue_aps_ack(src_addr, aps, now_us);
                 return Ok((
                     HostEvent::DuplicateApsFrame {
@@ -4167,19 +4372,44 @@ impl ZigbeeHost {
                     None,
                 ));
             }
-            let res = self.dispatch_aps_command_payload(
+            let res = match self.dispatch_aps_command_payload(
                 nwk_header,
                 aps,
                 &nwk_payload[aps_len..],
                 aps_originator_ieee,
                 verified_pending_aps_fc,
                 now_us,
-            )?;
-            if check_dup {
+            ) {
+                Ok(res) => res,
+                Err(err) => {
+                    let code = Self::aps_cmd_err_code(&err);
+                    self.record_tclk_diag(
+                        DIAG_APS_CMD_ERR,
+                        code,
+                        src_addr,
+                        (u16::from(cmd_id) << 8) | u16::from(aps.aps_counter),
+                        now_us,
+                    );
+                    return Err(err);
+                }
+            };
+            if check_dup && !is_tclk_cmd {
                 self.aps_dup_table
                     .check_and_insert(src_addr, aps.aps_counter, now_us);
             }
             Ok(res)
+        }
+    }
+
+    #[inline]
+    fn aps_cmd_err_code(err: &HostError) -> u8 {
+        match err {
+            HostError::ApsZcl(ApsZclError::TooShort) => 6,
+            HostError::ApsZcl(ApsZclError::Crypto(_)) => 7,
+            HostError::ApsZcl(ApsZclError::InvalidDeliveryMode(_)) => 8,
+            HostError::ApsZcl(ApsZclError::SecurityNotEnabled) => 9,
+            HostError::MissingPendingTclk(_) => 10,
+            _ => 11,
         }
     }
 
@@ -4236,6 +4466,15 @@ impl ZigbeeHost {
                     )));
                 }
                 let req = RequestKeyCommand::parse(cmd_payload)?;
+                self.record_tclk_diag(
+                    DIAG_REQ_KEY_RX,
+                    u8::from(aps.security)
+                        | (u8::from(aps.ack_request) << 1)
+                        | ((req.key_type & 0x0F) << 4),
+                    src_addr,
+                    u16::from(aps.aps_counter),
+                    now_us,
+                );
                 if !aps.security {
                     let allow_nwk_only_tclk = req.key_type == REQUEST_KEY_TYPE_TC_LINK_KEY
                         && self
@@ -4260,6 +4499,10 @@ impl ZigbeeHost {
                             return Err(HostError::ApsZcl(ApsZclError::SecurityNotEnabled));
                         }
                     }
+                    let was_staged = self.pending_tclk_keys.contains_key(&aps_originator_ieee);
+                    let has_custom = self
+                        .device_custom_link_key_ref(aps_originator_ieee)
+                        .is_some();
                     let new_tclk = Zeroizing::new(
                         if let Some(&(_, staged)) = self.pending_tclk_keys.get(&aps_originator_ieee)
                         {
@@ -4281,6 +4524,13 @@ impl ZigbeeHost {
                         aps_originator_ieee,
                         *new_tclk,
                     )?;
+                    self.record_tclk_diag(
+                        DIAG_TX_TRANSPORT_TCLK,
+                        u8::from(has_custom) | (u8::from(was_staged) << 1),
+                        src_addr,
+                        (self.aps_frame_counter & 0xFFFF) as u16,
+                        now_us,
+                    );
                     self.maybe_enqueue_aps_ack(src_addr, aps, now_us);
                     self.enqueue_reply_spinel(src_addr, tk_frame, now_us);
                     return Ok((
@@ -4310,6 +4560,13 @@ impl ZigbeeHost {
                 // possession via HMAC-AES-MMO(TCLK, 0x03).
                 let verify = VerifyKeyCommand::parse(cmd_payload)?;
                 if verify.src_ieee != aps_originator_ieee {
+                    self.record_tclk_diag(
+                        DIAG_VERIFY_KEY_FAIL,
+                        1 | (u8::from(aps.security) << 7),
+                        src_addr,
+                        u16::from(aps.aps_counter),
+                        now_us,
+                    );
                     let confirm = ConfirmKeyCommand {
                         status: APS_STATUS_SECURITY_FAIL,
                         key_type: verify.key_type,
@@ -4335,8 +4592,16 @@ impl ZigbeeHost {
                         None,
                     ));
                 }
+                let had_pending = self.pending_tclk_keys.contains_key(&verify.src_ieee);
                 let (verified, confirm_frame) = self.handle_tclk_verify_key(src_addr, &verify)?;
                 if verified {
+                    self.record_tclk_diag(
+                        DIAG_VERIFY_KEY_OK,
+                        u8::from(aps.security) | (u8::from(had_pending) << 1),
+                        src_addr,
+                        u16::from(aps.aps_counter),
+                        now_us,
+                    );
                     if let Some(pending_fc) = verified_pending_aps_fc {
                         if let Some(rec) = self.ensure_device_entry_mut(verify.src_ieee) {
                             rec.incoming_aps_fc = pending_fc;
@@ -4344,6 +4609,14 @@ impl ZigbeeHost {
                             self.rx_fc_dirty = true;
                         }
                     }
+                } else {
+                    self.record_tclk_diag(
+                        DIAG_VERIFY_KEY_FAIL,
+                        2 | (u8::from(aps.security) << 7),
+                        src_addr,
+                        u16::from(aps.aps_counter),
+                        now_us,
+                    );
                 }
                 self.maybe_enqueue_aps_ack(src_addr, aps, now_us);
                 self.enqueue_reply_spinel(src_addr, confirm_frame, now_us);
@@ -4500,6 +4773,13 @@ impl ZigbeeHost {
                 Some(ZDO_NODE_DESC_REQ) => {
                     let (tsn, nwk_addr) = parse_node_desc_req(aps_payload)?;
                     if nwk_addr == COORDINATOR_SHORT_ADDR {
+                        self.record_tclk_diag(
+                            DIAG_NODE_DESC_REQ0,
+                            aps.aps_counter,
+                            src_addr,
+                            u16::from(tsn),
+                            now_us,
+                        );
                         let rsp_bytes = NodeDescRsp::coordinator_z30(tsn, 0x0000).encode();
                         self.build_zdo_reply_spinel(
                             src_addr,
@@ -5230,6 +5510,13 @@ impl ZigbeeHost {
         match upd.status {
             UpdateDeviceStatus::DeviceLeft => {
                 self.purge_device_state(upd.device_short, upd.device_ieee);
+                self.record_tclk_diag(
+                    DIAG_DEV_LEAVE,
+                    0x02,
+                    upd.device_short,
+                    (upd.device_ieee & 0xFFFF) as u16,
+                    now_us,
+                );
                 Ok(HostEvent::DeviceLeft {
                     short_addr: upd.device_short,
                     ieee: upd.device_ieee,
@@ -5237,6 +5524,13 @@ impl ZigbeeHost {
                 })
             }
             UpdateDeviceStatus::StandardUnsecuredJoin => {
+                self.record_tclk_diag(
+                    DIAG_ASSOC_JOIN,
+                    0x02,
+                    upd.device_short,
+                    (upd.device_ieee & 0xFFFF) as u16,
+                    now_us,
+                );
                 if self.is_permit_join_open(now_us)
                     && (!self.join_uses_install_code_key
                         || self.install_code_keys.contains_key(&upd.device_ieee))

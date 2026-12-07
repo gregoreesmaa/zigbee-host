@@ -4976,8 +4976,9 @@ mod tests {
         assert_eq!(ack.aps_counter, 0x13);
         assert!(ack.ack_format);
 
-        // 4a. Identical cached-FC APS Command retry within dup TTL (same aps_fc=20, same aps_counter=0x13, ack_request=true)
-        //     -> Ok(DuplicateApsFrame) and re-emits ONLY the APS ACK (no second Transport-Key).
+        // 4a. Identical cached-FC Request-Key retry within dup TTL (same aps_fc=20, same aps_counter=0x13, ack_request=true)
+        //     -> never suppressed; re-dispatches Request-Key so Transport-Key(TCLK) is re-transmitted
+        //     alongside the APS ACK.
         let retry_frame = wrap_device_spinel_data(
             pan_id,
             dev_short,
@@ -4989,16 +4990,16 @@ mod tests {
         );
         assert_eq!(
             host.handle_spinel_rx(&retry_frame, 4_000).unwrap(),
-            HostEvent::DuplicateApsFrame {
+            HostEvent::TclkRequested {
                 src_addr: dev_short,
-                aps_counter: 0x13,
+                device_ieee: dev_ieee,
             }
         );
         let retry_tx = host.tick(4_000);
         assert_eq!(
             retry_tx.len(),
-            1,
-            "cached-FC retry must emit ONLY APS ACK, not re-execute Request-Key"
+            2,
+            "cached-FC Request-Key retry must emit APS ACK and re-send Transport-Key(TCLK)"
         );
         // 4b. True replay after dup TTL expires (same aps_fc=20) -> Err(ReplayDetected) and NO APS ACK.
         let replayed_frame = wrap_device_spinel_data(
@@ -6699,8 +6700,9 @@ mod tests {
             }
         );
 
-        // Identical cached-FC retry within dup TTL returns DuplicateApsFrame; true replay after TTL
-        // under promoted new_tclk must be rejected as ReplayDetected.
+        // Identical cached-FC Verify-Key retry within dup TTL re-dispatches TclkVerified so
+        // Confirm-Key(SUCCESS) is re-sent; true replay after TTL under promoted new_tclk must
+        // still be rejected as ReplayDetected.
         let replay_rx = wrap_device_spinel_data(
             0x1A62,
             dev_short,
@@ -6712,9 +6714,8 @@ mod tests {
         );
         assert_eq!(
             host.handle_spinel_rx(&replay_rx, 3_000).unwrap(),
-            HostEvent::DuplicateApsFrame {
-                src_addr: dev_short,
-                aps_counter: 2,
+            HostEvent::TclkVerified {
+                device_ieee: dev_ieee,
             }
         );
         let replay_after_ttl = wrap_device_spinel_data(

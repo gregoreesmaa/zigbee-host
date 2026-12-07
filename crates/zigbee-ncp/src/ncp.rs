@@ -425,6 +425,21 @@ impl<N: NvStore> ZigbeeNcp<N> {
         self.last_tick_us = self.last_tick_us.max(now_us);
         let mut decoder = core::mem::take(&mut self.decoder);
         decoder.feed_with(bytes, |frame| {
+            // Live TCLK/join diagnostic ring query: SYS SREQ cmd1=0xFE -> SRSP cmd1=0xFE.
+            if frame.cmd_type == MtCmdType::Sreq
+                && frame.subsys == MtSubsys::Sys
+                && frame.cmd1 == 0xFE
+            {
+                let mut diag_buf = [0u8; 200];
+                let len = if let Some(host) = self.host.as_ref() {
+                    host.encode_tclk_diag(&mut diag_buf)
+                } else {
+                    4
+                };
+                self.push_znp_frame_ref(MtFrameRef::srsp(MtSubsys::Sys, 0xFE, &diag_buf[..len]));
+                return;
+            }
+
             // Track ZDO_EXT_ADD_GROUP (subsys=Zdo, cmd1=0x4B: ep(1) + group_id(2)).
             if frame.subsys == MtSubsys::Zdo
                 && frame.cmd1 == zdo_cmd::EXT_ADD_GROUP
