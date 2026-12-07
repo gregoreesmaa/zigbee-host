@@ -10,7 +10,6 @@ use alloc::vec::Vec;
 
 use ieee802154_core::frame::MAX_PSDU_LEN;
 use ieee802154_core::spinel::SpinelProp;
-use zeroize::Zeroizing;
 use zigbee_host::{
     ApsDeliveryMode, ApsFrameType, ApsHeader, GpReplayTable, RxApsMeta, ZigbeeHost,
     CLUSTER_GREEN_POWER, CLUSTER_GROUPS, CLUSTER_ON_OFF, CLUSTER_TOUCHLINK, ENDPOINT_GREEN_POWER,
@@ -29,7 +28,7 @@ use crate::ncp::{
     NWK_BROADCAST_RX_ON_IDLE,
 };
 use crate::zstack_mt_swra198::mt_gp::{
-    sniff_zcl_gp_commissioning_mode, sniff_zcl_gp_pairing, GpKeyId,
+    sniff_zcl_gp_commissioning_mode, sniff_zcl_gp_pairing, GpKeyEntry,
 };
 
 impl<N: NvStore> ZigbeeNcp<N> {
@@ -184,9 +183,10 @@ impl<N: NvStore> ZigbeeNcp<N> {
 pub(crate) fn handle_send_af_data(
     host: Option<&mut ZigbeeHost>,
     group_members: &mut BTreeMap<u16, Vec<u16>>,
-    gp_keys: &mut Vec<(GpKeyId, Zeroizing<[u8; 16]>)>,
+    gp_keys: &mut Vec<GpKeyEntry>,
     gp_replay: &mut Option<Box<GpReplayTable>>,
     gp_commissioning_until_us: &mut Option<u64>,
+    gp_commissioning_exit_on_pairing: &mut bool,
     spinel_tx: &mut FrameQueue,
     use_ot_stream_raw_meta: bool,
     interpan_channel: Option<u8>,
@@ -255,8 +255,19 @@ pub(crate) fn handle_send_af_data(
         || req.src_endpoint == ENDPOINT_GREEN_POWER
         || req.cluster_id == CLUSTER_GREEN_POWER;
     let gp_keys_mutated = if is_green_power {
-        sniff_zcl_gp_commissioning_mode(gp_commissioning_until_us, req.data, now_us);
-        sniff_zcl_gp_pairing(gp_keys, gp_replay, req.data)
+        sniff_zcl_gp_commissioning_mode(
+            gp_commissioning_until_us,
+            gp_commissioning_exit_on_pairing,
+            req.data,
+            now_us,
+        );
+        sniff_zcl_gp_pairing(
+            gp_keys,
+            gp_replay,
+            gp_commissioning_until_us,
+            gp_commissioning_exit_on_pairing,
+            req.data,
+        )
     } else {
         false
     };

@@ -12,7 +12,7 @@ use zeroize::Zeroizing;
 use zigbee_host::{
     decrypt_gp_frame_into, parse_gp_frame, GpAppId, GpDirection, GpFrameType, GpReplayTable,
     GpSecurityLevel, RxApsMeta, CLUSTER_GREEN_POWER, ENDPOINT_GREEN_POWER,
-    GP_DEFAULT_COMMISSIONING_WINDOW_SECS,
+    GP_DEFAULT_COMMISSIONING_WINDOW_SECS, GP_DUPLICATE_TIMEOUT_US,
 };
 use zigbee_znp::NvStore;
 
@@ -20,6 +20,8 @@ use crate::ncp::{ZigbeeNcp, COORD_SHORT_ADDR};
 
 /// Maximum provisioned Green Power device keys cached in RAM.
 pub(crate) const MAX_GP_KEYS: usize = 32;
+/// Maximum bounded dedup ring entries for unverified secured commissioning GPDF bursts.
+pub(crate) const GP_UNVERIFIED_DEDUP_CAP: usize = 16;
 
 /// Green Power device key identifier (`ApplicationID` `0x00` = SrcId, `0x02` = IEEE + Endpoint,
 /// `14-0563-19` §A.3.6.1.2–A.3.6.1.3 p. 182, 184).
@@ -27,6 +29,51 @@ pub(crate) const MAX_GP_KEYS: usize = 32;
 pub(crate) enum GpKeyId {
     SrcId(u32),
     Ieee { ieee: u64, endpoint: u8 },
+}
+
+/// Provisioned Green Power key entry with its `SecurityKeyType` (`14-0563-19` Table 12).
+#[derive(Clone)]
+pub(crate) struct GpKeyEntry {
+    pub(crate) id: GpKeyId,
+    pub(crate) key: Zeroizing<[u8; 16]>,
+    pub(crate) sec_key_type: u8,
+}
+
+fn lookup_gp_key(
+    gp_keys: &[GpKeyEntry],
+    app_id: GpAppId,
+    src_id: Option<u32>,
+    src_ieee: Option<u64>,
+    endpoint: Option<u8>,
+) -> Option<(Zeroizing<[u8; 16]>, u8)> {
+    match app_id {
+        GpAppId::SrcId => src_id.and_then(|id| {
+            gp_keys
+                .iter()
+                .find(|e| e.id == GpKeyId::SrcId(id))
+                .map(|e| (Zeroizing::new(*e.key), e.sec_key_type))
+        }),
+        GpAppId::Ieee => src_ieee.and_then(|ieee| {
+            let ep = endpoint.unwrap_or(0);
+            // 14-0563-19 §A.3.6.1.3 (p. 184): match exact (IEEE, endpoint) first;
+            // fall back to wildcard endpoint 0xFF or 0x00 only if no exact entry exists.
+            gp_keys
+                .iter()
+                .find(|e| e.id == GpKeyId::Ieee { ieee, endpoint: ep })
+                .or_else(|| {
+                    gp_keys.iter().find(|e| {
+                        matches!(
+                            e.id,
+                            GpKeyId::Ieee {
+                                ieee: k_ieee,
+                                endpoint: 0xFF | 0x00
+                            } if k_ieee == ieee
+                        )
+                    })
+                })
+                .map(|e| (Zeroizing::new(*e.key), e.sec_key_type))
+        }),
+    }
 }
 
 impl GpKeyId {
@@ -68,13 +115,15 @@ impl<N: NvStore> ZigbeeNcp<N> {
             _ => None,
         };
         if let Some(key_id) = key_id {
+            let sec_key_type = payload[17] & 0x07;
             let mut key = Zeroizing::new([0u8; 16]);
             key.copy_from_slice(&payload[18..34]);
             if *key != [0u8; 16] {
                 let mut mutated = false;
-                if let Some((_, existing)) = self.gp_keys.iter_mut().find(|(id, _)| *id == key_id) {
-                    if !bool::from(existing.ct_eq(&*key)) {
-                        *existing = key;
+                if let Some(existing) = self.gp_keys.iter_mut().find(|e| e.id == key_id) {
+                    if !bool::from(existing.key.ct_eq(&*key)) {
+                        existing.key = key;
+                        existing.sec_key_type = sec_key_type;
                         if let Some(replay) = self.gp_replay.as_deref_mut() {
                             let (app_id, dev_id, ep) = key_id.to_app_device_and_ep();
                             if app_id == GpAppId::Ieee && matches!(ep, 0x00 | 0xFF) {
@@ -84,15 +133,25 @@ impl<N: NvStore> ZigbeeNcp<N> {
                             }
                         }
                         mutated = true;
+                    } else if existing.sec_key_type != sec_key_type {
+                        existing.sec_key_type = sec_key_type;
+                        mutated = true;
                     }
                 } else {
                     if self.gp_keys.len() >= MAX_GP_KEYS {
                         self.gp_keys.remove(0);
                     }
-                    self.gp_keys.push((key_id, key));
+                    self.gp_keys.push(GpKeyEntry {
+                        id: key_id,
+                        key,
+                        sec_key_type,
+                    });
                     mutated = true;
                 }
                 if mutated {
+                    let (app_id, dev_id, _) = key_id.to_app_device_and_ep();
+                    self.gp_unverified_dedup
+                        .retain(|&(a, d, _, _, _)| !(a == app_id && d == dev_id));
                     self.snapshot_dirty = true;
                     if self.host.is_some() {
                         self.save_snapshot_now(now_us);
@@ -152,47 +211,43 @@ impl<N: NvStore> ZigbeeNcp<N> {
             .is_some_and(|until| now_us < until);
         if !commissioning_active {
             self.gp_commissioning_until_us = None;
+            self.gp_commissioning_exit_on_pairing = false;
         }
 
         let mut plain_buf = Zeroizing::new([0u8; 128]);
         let mut verified_for_replay: Option<bool> = None;
+        let mut matched_sec_key_type: Option<u8> = None;
         let (effective_cmd_id, effective_payload, sec_processing_failed, append_mic): (
             u8,
             &[u8],
             bool,
             Option<[u8; 4]>,
         ) = match gp.security_level {
-            GpSecurityLevel::NoSecurity => (gp.command_id, gp.command_payload, false, None),
+            GpSecurityLevel::NoSecurity => {
+                // 14-0563-19 §A.3.5.2.1: silently drop unsecured GPDFs if a security key is
+                // provisioned for this GPD (prevents SecurityLevel=0b00 downgrade bypass).
+                if lookup_gp_key(
+                    &self.gp_keys,
+                    gp.app_id,
+                    gp.src_id,
+                    gp.src_ieee,
+                    gp.endpoint,
+                )
+                .is_some()
+                {
+                    return;
+                }
+                (gp.command_id, gp.command_payload, false, None)
+            }
             GpSecurityLevel::Full4ByteFc4ByteMic | GpSecurityLevel::Encrypted4ByteFc4ByteMic => {
-                let explicit_key = match gp.app_id {
-                    GpAppId::SrcId => gp.src_id.and_then(|src_id| {
-                        self.gp_keys
-                            .iter()
-                            .find(|(id, _)| *id == GpKeyId::SrcId(src_id))
-                            .map(|(_, k)| Zeroizing::new(**k))
-                    }),
-                    GpAppId::Ieee => gp.src_ieee.and_then(|ieee| {
-                        let ep = gp.endpoint.unwrap_or(0);
-                        // 14-0563-19 §A.3.6.1.3 (p. 184): match exact (IEEE, endpoint) first;
-                        // fall back to wildcard endpoint 0xFF or 0x00 only if no exact entry exists.
-                        self.gp_keys
-                            .iter()
-                            .find(|(id, _)| *id == GpKeyId::Ieee { ieee, endpoint: ep })
-                            .or_else(|| {
-                                self.gp_keys.iter().find(|(id, _)| {
-                                    matches!(
-                                        *id,
-                                        GpKeyId::Ieee {
-                                            ieee: k_ieee,
-                                            endpoint: 0xFF | 0x00
-                                        } if k_ieee == ieee
-                                    )
-                                })
-                            })
-                            .map(|(_, k)| Zeroizing::new(**k))
-                    }),
-                };
-                let fallback_nwk_key = if explicit_key.is_none() && !gp.security_key {
+                let explicit_entry = lookup_gp_key(
+                    &self.gp_keys,
+                    gp.app_id,
+                    gp.src_id,
+                    gp.src_ieee,
+                    gp.endpoint,
+                );
+                let fallback_nwk_key = if explicit_entry.is_none() && !gp.security_key {
                     // ZGP 14-0563 §A.1.4.1.3: SecurityKey == 0 uses the shared
                     // Zigbee NWK key when no explicit per-GPD key is provisioned.
                     self.host
@@ -201,12 +256,14 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 } else {
                     None
                 };
-                if let Some(plain_len) = explicit_key.as_ref().and_then(|key| {
+                if let Some((plain_len, kt)) = explicit_entry.as_ref().and_then(|(key, kt)| {
                     decrypt_gp_frame_into(gp_mpdu, &gp, key, &mut plain_buf[..])
                         .ok()
                         .filter(|&len| len > 0)
+                        .map(|len| (len, *kt))
                 }) {
                     verified_for_replay = Some(true);
+                    matched_sec_key_type = Some(kt);
                     (plain_buf[0], &plain_buf[1..plain_len], false, None)
                 } else if let Some(plain_len) = fallback_nwk_key.and_then(|key| {
                     decrypt_gp_frame_into(gp_mpdu, &gp, &key, &mut plain_buf[..])
@@ -214,6 +271,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                         .filter(|&len| len > 0)
                 }) {
                     verified_for_replay = Some(false);
+                    matched_sec_key_type = Some(1);
                     (plain_buf[0], &plain_buf[1..plain_len], false, None)
                 } else {
                     // Explicit key decryption failed or no matching provisioned/shared NWK key:
@@ -250,6 +308,33 @@ impl<N: NvStore> ZigbeeNcp<N> {
         if commissioning_only && !commissioning_active {
             return;
         }
+        let effective_app_id = if gp.frame_type == GpFrameType::Maintenance {
+            GpAppId::SrcId
+        } else {
+            gp.app_id
+        };
+        let sec_fc = gp.sec_frame_counter.unwrap_or(u32::from(seq_num));
+        if sec_processing_failed {
+            // Deduplicate unverified secured GPDF commissioning bursts within 2 s without
+            // mutating GpReplayTable.
+            let dev_id = match effective_app_id {
+                GpAppId::SrcId => u64::from(gp.src_id.unwrap_or(0)),
+                GpAppId::Ieee => gp.src_ieee.unwrap_or(0),
+            };
+            let ep = gp.endpoint.unwrap_or(0);
+            self.gp_unverified_dedup
+                .retain(|&(_, _, _, _, ts)| now_us.saturating_sub(ts) < GP_DUPLICATE_TIMEOUT_US);
+            if self.gp_unverified_dedup.iter().any(|&(a, d, e, fc, _)| {
+                a == effective_app_id && d == dev_id && e == ep && fc == sec_fc
+            }) {
+                return;
+            }
+            if self.gp_unverified_dedup.len() >= GP_UNVERIFIED_DEDUP_CAP {
+                self.gp_unverified_dedup.remove(0);
+            }
+            self.gp_unverified_dedup
+                .push((effective_app_id, dev_id, ep, sec_fc, now_us));
+        }
         if let Some(is_individual) = verified_for_replay {
             let gp_replay = self
                 .gp_replay
@@ -260,26 +345,28 @@ impl<N: NvStore> ZigbeeNcp<N> {
             {
                 return;
             }
-            self.rx_fc_snapshot_dirty = true;
+            self.snapshot_dirty = true;
         }
         let is_commissioning = commissioning_only
             || (commissioning_active && (gp.auto_commissioning || effective_cmd_id == 0xE1));
         let zcl_cmd = if is_commissioning { 0x04u8 } else { 0x00u8 };
-        let effective_app_id = if gp.frame_type == GpFrameType::Maintenance {
-            GpAppId::SrcId
-        } else {
-            gp.app_id
-        };
         let sec_level = (gp.security_level as u16) & 0x03;
         let sec_key_type: u16 = match gp.security_level {
             GpSecurityLevel::NoSecurity => 0,
             GpSecurityLevel::Full4ByteFc4ByteMic | GpSecurityLevel::Encrypted4ByteFc4ByteMic => {
-                if gp.security_key {
+                if let Some(kt) = matched_sec_key_type {
+                    let kt = kt & 0x07;
+                    if kt != 0 {
+                        u16::from(kt)
+                    } else if gp.security_key {
+                        4
+                    } else {
+                        1
+                    }
+                } else if gp.security_key {
                     4
-                } else if sec_processing_failed {
-                    0
                 } else {
-                    1
+                    0
                 }
             }
         };
@@ -312,7 +399,6 @@ impl<N: NvStore> ZigbeeNcp<N> {
             let lqi_2bit = (link_quality >> 6) & 0x03;
             (lqi_2bit << 6) | rssi_6bit
         };
-        let sec_fc = gp.sec_frame_counter.unwrap_or(u32::from(seq_num));
 
         let mut zcl_buf = [0u8; 144];
         zcl_buf[0] = 0x01; // ZCL cluster-specific, client-to-server
@@ -380,8 +466,10 @@ impl<N: NvStore> ZigbeeNcp<N> {
 /// on EP 242 / cluster `0x0021` to keep `gp_keys` synchronized with the Z2M/ZHA GP sink.
 /// Returns `true` if `gp_keys` was mutated.
 pub(crate) fn sniff_zcl_gp_pairing(
-    gp_keys: &mut Vec<(GpKeyId, Zeroizing<[u8; 16]>)>,
+    gp_keys: &mut Vec<GpKeyEntry>,
     gp_replay: &mut Option<Box<GpReplayTable>>,
+    gp_commissioning_until_us: &mut Option<u64>,
+    gp_commissioning_exit_on_pairing: &mut bool,
     data: &[u8],
 ) -> bool {
     // ZCL header: FCF(1), TSN(1), CmdId(1) + GP Pairing Options(3) = min 6 bytes.
@@ -458,11 +546,10 @@ pub(crate) fn sniff_zcl_gp_pairing(
         } = key_id
         {
             let before = gp_keys.len();
-            gp_keys.retain(
-                |(id, _)| !matches!(*id, GpKeyId::Ieee { ieee: k_ieee, .. } if k_ieee == ieee),
-            );
+            gp_keys
+                .retain(|e| !matches!(e.id, GpKeyId::Ieee { ieee: k_ieee, .. } if k_ieee == ieee));
             gp_keys.len() < before
-        } else if let Some(pos) = gp_keys.iter().position(|(id, _)| *id == key_id) {
+        } else if let Some(pos) = gp_keys.iter().position(|e| e.id == key_id) {
             gp_keys.swap_remove(pos);
             true
         } else {
@@ -471,11 +558,20 @@ pub(crate) fn sniff_zcl_gp_pairing(
         return removed_replay || removed_key;
     }
 
-    // ZGP 14-0563 Table 31: bit 15 = GPDsecurityKeyPresent, bit 14 = GPDsecurityFrameCounterPresent.
+    // 14-0563-19 §A.3.3.5.3: Exit mode bit 0 (Exit on first Pairing success) closes
+    // commissioning mode when a GP Pairing command adds a sink without removing the GPD.
+    if add_sink && *gp_commissioning_exit_on_pairing {
+        *gp_commissioning_until_us = None;
+        *gp_commissioning_exit_on_pairing = false;
+    }
+
+    // ZGP 14-0563 Table 31: bit 15 = GPDsecurityKeyPresent, bit 14 = GPDsecurityFrameCounterPresent,
+    // bits 11..13 = SecurityKeyType.
     let key_present = (opts & (1 << 15)) != 0;
     if !add_sink || !key_present {
         return false;
     }
+    let sec_key_type = ((opts >> 11) & 0x07) as u8;
 
     let comm_mode = ((opts >> 5) & 0x03) as u8;
     let sink_addr_len = match comm_mode {
@@ -498,9 +594,10 @@ pub(crate) fn sniff_zcl_gp_pairing(
     if *key == [0u8; 16] {
         return false;
     }
-    if let Some((_, existing)) = gp_keys.iter_mut().find(|(id, _)| *id == key_id) {
-        if !bool::from(existing.ct_eq(&*key)) {
-            *existing = key;
+    if let Some(existing) = gp_keys.iter_mut().find(|e| e.id == key_id) {
+        if !bool::from(existing.key.ct_eq(&*key)) {
+            existing.key = key;
+            existing.sec_key_type = sec_key_type;
             if let Some(replay) = gp_replay.as_deref_mut() {
                 let (gp_app_id, dev_id, ep) = key_id.to_app_device_and_ep();
                 if gp_app_id == GpAppId::Ieee && matches!(ep, 0x00 | 0xFF) {
@@ -511,12 +608,20 @@ pub(crate) fn sniff_zcl_gp_pairing(
             }
             return true;
         }
+        if existing.sec_key_type != sec_key_type {
+            existing.sec_key_type = sec_key_type;
+            return true;
+        }
         false
     } else {
         if gp_keys.len() >= MAX_GP_KEYS {
             gp_keys.remove(0);
         }
-        gp_keys.push((key_id, key));
+        gp_keys.push(GpKeyEntry {
+            id: key_id,
+            key,
+            sec_key_type,
+        });
         true
     }
 }
@@ -526,6 +631,7 @@ pub(crate) fn sniff_zcl_gp_pairing(
 /// on EP 242 / cluster `0x0021` to gate `GP_COMMISSIONING_NOTIFICATION` (`0x04`) forwarding.
 pub(crate) fn sniff_zcl_gp_commissioning_mode(
     gp_commissioning_until_us: &mut Option<u64>,
+    gp_commissioning_exit_on_pairing: &mut bool,
     data: &[u8],
     now_us: u64,
 ) {
@@ -543,6 +649,7 @@ pub(crate) fn sniff_zcl_gp_commissioning_mode(
     let action_enter = (options & 0x01) != 0;
     if !action_enter {
         *gp_commissioning_until_us = None;
+        *gp_commissioning_exit_on_pairing = false;
         return;
     }
     let window_present = (options & 0x02) != 0;
@@ -556,8 +663,10 @@ pub(crate) fn sniff_zcl_gp_commissioning_mode(
     };
     if window_secs == 0 {
         *gp_commissioning_until_us = None;
+        *gp_commissioning_exit_on_pairing = false;
     } else {
         *gp_commissioning_until_us =
             Some(now_us.saturating_add(u64::from(window_secs).saturating_mul(1_000_000)));
+        *gp_commissioning_exit_on_pairing = (options & 0x04) != 0;
     }
 }

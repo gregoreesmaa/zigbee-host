@@ -523,7 +523,7 @@ fn sys_legacy_osal_nv_crud_and_ext_roundtrip() {
     );
     assert_eq!(
         out.responses[0].payload,
-        vec![ZnpStatus::NvOperFailed.as_u8()]
+        vec![ZnpStatus::NvItemUninit.as_u8()]
     );
 
     // Init creates item zero-padded to item_len and returns NvItemUninit
@@ -1646,7 +1646,7 @@ fn wire_constants_and_zdo_ext_nwk_info_24_bytes() {
 }
 
 #[test]
-fn sys_osal_nv_write_ext_uses_u16_le_length() {
+fn sys_osal_nv_write_ext_uses_u8_length() {
     let mut server = new_server();
     let req = SysOsalNvWriteExtReq {
         id: 0x0410,
@@ -1654,10 +1654,10 @@ fn sys_osal_nv_write_ext_uses_u16_le_length() {
         value: vec![0xDE, 0xAD, 0xBE, 0xEF],
     };
     let frame = req.to_frame();
-    // Wire payload: id(2) + offset(2) + len(2 LE) + value(4) = 10 bytes
+    // Wire payload (SWRA198 §3.8.1.35): id(2) + offset(2) + len(1) + value(4) = 9 bytes
     assert_eq!(
         frame.payload,
-        vec![0x10, 0x04, 0x04, 0x00, 0x04, 0x00, 0xDE, 0xAD, 0xBE, 0xEF]
+        vec![0x10, 0x04, 0x04, 0x00, 0x04, 0xDE, 0xAD, 0xBE, 0xEF]
     );
     assert_eq!(SysOsalNvWriteExtReq::decode(&frame.payload).unwrap(), req);
 
@@ -1878,31 +1878,48 @@ fn zdo_ext_groups_sys_stack_tune_zdo_reqs_and_install_code_key_flag() {
     assert_eq!(out.responses[0].payload, vec![ZnpStatus::Success.as_u8()]);
 
     // All 11 over-the-air ZDO request SREQs return Status(0x00) + emit ZnpAction::SendZdo
-    let zdo_cmds = [
-        zdo_cmd::NWK_ADDR_REQ,
-        zdo_cmd::IEEE_ADDR_REQ,
-        zdo_cmd::NODE_DESC_REQ,
-        zdo_cmd::SIMPLE_DESC_REQ,
-        zdo_cmd::ACTIVE_EP_REQ,
-        zdo_cmd::BIND_REQ,
-        zdo_cmd::UNBIND_REQ,
-        zdo_cmd::MGMT_LQI_REQ,
-        zdo_cmd::MGMT_RTG_REQ,
-        zdo_cmd::MGMT_BIND_REQ,
-        zdo_cmd::MGMT_LEAVE_REQ,
+    let zdo_cases: &[(u8, Vec<u8>)] = &[
+        (
+            zdo_cmd::NWK_ADDR_REQ,
+            vec![0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x00, 0x00],
+        ),
+        (zdo_cmd::IEEE_ADDR_REQ, vec![0x34, 0x12, 0x00, 0x00]),
+        (zdo_cmd::NODE_DESC_REQ, vec![0x34, 0x12, 0x34, 0x12]),
+        (zdo_cmd::SIMPLE_DESC_REQ, vec![0x34, 0x12, 0x34, 0x12, 0x01]),
+        (zdo_cmd::ACTIVE_EP_REQ, vec![0x34, 0x12, 0x34, 0x12]),
+        (zdo_cmd::BIND_REQ, {
+            let mut p = vec![
+                0x34, 0x12, 1, 2, 3, 4, 5, 6, 7, 8, 1, 0x06, 0x00, 0x01, 0x01, 0x00,
+            ];
+            p[13] = 0x01; // group mode
+            p
+        }),
+        (zdo_cmd::UNBIND_REQ, {
+            let mut p = vec![
+                0x34, 0x12, 1, 2, 3, 4, 5, 6, 7, 8, 1, 0x06, 0x00, 0x01, 0x01, 0x00,
+            ];
+            p[13] = 0x01; // group mode
+            p
+        }),
+        (zdo_cmd::MGMT_LQI_REQ, vec![0x34, 0x12, 0x00]),
+        (zdo_cmd::MGMT_RTG_REQ, vec![0x34, 0x12, 0x00]),
+        (zdo_cmd::MGMT_BIND_REQ, vec![0x34, 0x12, 0x00]),
+        (
+            zdo_cmd::MGMT_LEAVE_REQ,
+            vec![0x34, 0x12, 1, 2, 3, 4, 5, 6, 7, 8, 0x00],
+        ),
     ];
-    for cmd1 in zdo_cmds {
-        let payload = vec![0x34, 0x12, 0x34, 0x12, 0x01];
+    for (cmd1, payload) in zdo_cases {
         let out = wire_dispatch(
             &mut server,
-            MtFrame::sreq(MtSubsys::Zdo, cmd1, payload.clone()),
+            MtFrame::sreq(MtSubsys::Zdo, *cmd1, payload.clone()),
         );
         assert_eq!(out.responses[0].payload, vec![ZnpStatus::Success.as_u8()]);
         assert_eq!(
             out.actions,
             vec![ZnpAction::SendZdo {
-                cluster_id: u16::from(cmd1),
-                payload,
+                cluster_id: u16::from(*cmd1),
+                payload: payload.clone(),
             }]
         );
     }
@@ -2256,7 +2273,7 @@ fn review2_virtual_nv_tombstone_and_osal_nv_item_init_preserves_default() {
     );
     assert_eq!(
         out.responses[0].payload,
-        vec![ZnpStatus::NvOperFailed.as_u8()]
+        vec![ZnpStatus::NvItemUninit.as_u8()]
     );
 
     // Tombstoned virtual item reports length 0 and NvOperFailed on read.

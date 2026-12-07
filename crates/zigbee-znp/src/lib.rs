@@ -15,10 +15,10 @@ pub mod nv;
 pub mod server;
 
 pub use commands::{
-    af_cmd, app_cnf_cmd, bdb_mode, gp_cmd, mt_cap, rpc_err, sapi_cmd, sys_cmd, util_cmd, zdo_cmd,
-    AfDataConfirm, AfDataRequest, AfDataRequestExt, AfDataRequestExtRef, AfDataRequestRef,
-    AfDataRequestSrcRtg, AfDataRequestSrcRtgRef, AfDeleteReq, AfIncomingMsg, AfIncomingMsgExt,
-    AfIncomingMsgExtRef, AfIncomingMsgRef, AfInterPanCtlReq, AfRegisterReq,
+    af_cmd, app_cnf_cmd, bdb_mode, bdb_notif_mode, gp_cmd, mt_cap, rpc_err, sapi_cmd, sys_cmd,
+    util_cmd, zdo_cmd, AfDataConfirm, AfDataRequest, AfDataRequestExt, AfDataRequestExtRef,
+    AfDataRequestRef, AfDataRequestSrcRtg, AfDataRequestSrcRtgRef, AfDeleteReq, AfIncomingMsg,
+    AfIncomingMsgExt, AfIncomingMsgExtRef, AfIncomingMsgRef, AfInterPanCtlReq, AfRegisterReq,
     AppCnfBdbAddInstallCodeReq, AppCnfBdbCommissioningNotification, AppCnfBdbSetChannelReq,
     AppCnfBdbSetJoinUsesInstallCodeKeyReq, AppCnfBdbSetTcRequireKeyExchangeReq,
     AppCnfBdbStartCommissioningReq, CodecError, GpDataIndRef, InterPanCtlCmd,
@@ -228,7 +228,7 @@ mod tests {
         let bdb_notif =
             AppCnfBdbCommissioningNotification::decode(&formed_inds[1].payload).unwrap();
         assert_eq!(bdb_notif.status, ZnpStatus::Success.as_u8());
-        assert_eq!(bdb_notif.commissioning_mode, bdb_mode::NETWORK_FORMATION);
+        assert_eq!(bdb_notif.commissioning_mode, bdb_notif_mode::FORMATION);
 
         // Verify ZDO_EXT_NWK_INFO reflects formed network
         let out = wire_roundtrip(
