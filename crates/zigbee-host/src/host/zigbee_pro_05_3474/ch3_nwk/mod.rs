@@ -1,4 +1,4 @@
-//! Zigbee PRO Network Layer (NWK) (`05-3474-23` §3.2–3.4):
+//! Zigbee PRO Network Layer (NWK) (`05-3474-23` §3.2–3.4, `specs/INDEX.md` #1):
 //! - NWK RX decryption, replay checking, multi-hop forwarding, and NWK command dispatch.
 //! - `NWK Leave`, secured and unsecured (Trust Center) `Rejoin Request` / `Rejoin Response`.
 //! - Outbound NWK data & command Spinel frame builders.
@@ -13,17 +13,17 @@ use alloc::vec::Vec;
 use ieee802154_core::frame::{Addr, FrameError, FrameType, ParsedFrame, MAX_PSDU_LEN};
 
 use self::routing::lqi_to_link_cost;
-use super::ch4_security::DIAG_DEV_LEAVE;
-use super::{
+use crate::aps_zcl::{
+    build_transport_key_aps, build_transport_key_aps_with_cipher, TransportKeyCommand,
+};
+use crate::host::bdb_13_0402::sec10_tclk::DIAG_DEV_LEAVE;
+use crate::host::{
     HostError, HostEvent, RxApsMeta, ZigbeeHost, COORDINATOR_SHORT_ADDR, DEV_FLAG_HAS_NWK_FC,
     DEV_FLAG_SENT_EXT_NONCE, MAC_ASSOC_STATUS_PAN_ACCESS_DENIED, MAC_ASSOC_STATUS_PAN_AT_CAPACITY,
     MAC_ASSOC_STATUS_SUCCESS, MAC_BROADCAST_ADDR, MAX_PENDING_REJOIN_SLEEPY,
     PENDING_REJOIN_SLEEPY_TTL_US, UNSECURED_REJOIN_COOLDOWN_CAP,
     UNSECURED_REJOIN_GLOBAL_MAX_PER_SEC, UNSECURED_REJOIN_GLOBAL_WINDOW_US,
     UNSECURED_REJOIN_PER_IEEE_COOLDOWN_US,
-};
-use crate::aps_zcl::{
-    build_transport_key_aps, build_transport_key_aps_with_cipher, TransportKeyCommand,
 };
 use crate::nwk::{
     build_network_status_cmd, build_rejoin_response_cmd, decrypt_nwk_frame_into,

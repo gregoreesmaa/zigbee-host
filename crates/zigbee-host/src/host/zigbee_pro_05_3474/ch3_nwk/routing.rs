@@ -1,4 +1,4 @@
-//! Zigbee PRO Network Layer Routing (`05-3474-23` §3.6.3):
+//! Zigbee PRO Network Layer Routing (`05-3474-23` §3.6.3, `specs/INDEX.md` #1):
 //! - `Route Request` / `Route Reply`, `Route Record`, source routing & fallback routes.
 //! - `Network Status` failover, `Link Status` periodic TX/RX, and `MTORR`.
 
@@ -6,8 +6,8 @@ use alloc::vec::Vec;
 
 use ieee802154_core::frame::Addr;
 
-use super::super::{HostError, ZigbeeHost, COORDINATOR_SHORT_ADDR};
 use super::child_aging::DEFAULT_END_DEVICE_TIMEOUT_SECS;
+use crate::host::{HostError, ZigbeeHost, COORDINATOR_SHORT_ADDR};
 use crate::nwk::{
     build_link_status_cmd, build_mtorr_cmd, build_route_reply_cmd, find_link_status_entry_for_addr,
     parse_network_status_cmd, parse_route_record_cmd_into, parse_route_request_cmd, DeviceType,

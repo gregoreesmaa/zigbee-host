@@ -1,24 +1,23 @@
-//! Zigbee PRO Application Support Sub-layer (APS) (`05-3474-23` §2.2):
+//! Zigbee PRO Application Support Sub-layer (APS) (`05-3474-23` §2.2, `specs/INDEX.md` #1):
 //! - APS Data / Command / ACK RX dispatch, `ApsDupTable` duplicate filtering, and APS ACK generation.
 //! - Outbound APS unicast and groupcast Spinel frame builders.
-//! - Submodules: `zdp_zdo` (`05-3474-23` §2.4–2.5) and `touchlink` (`13-0402-13` §8.7–8.8).
+//! - Submodule: `zdp_zdo` (`05-3474-23` §2.4–2.5).
 
-mod touchlink;
 mod zdp_zdo;
 
 use alloc::vec::Vec;
 
 use ieee802154_core::frame::{Addr, FrameError, MAX_PSDU_LEN};
 
-use super::ch4_security::DIAG_APS_CMD_ERR;
-use super::{
-    HostError, HostEvent, RxApsMeta, ZigbeeHost, COORDINATOR_SHORT_ADDR, DEV_FLAG_HAS_APS_FC,
-};
 use crate::aps_zcl::{
     build_aps_ack_into, parse_zcl_read_attributes_response, parse_zcl_report_attributes,
     scan_zcl_read_attr_rsp_on_off, scan_zcl_report_on_off, ApsDeliveryMode, ApsFrameType,
     ApsHeader, ApsZclError, OnOffCmd, ZclFrameType, ZclHeader, CLUSTER_ON_OFF, PROFILE_HA,
     PROFILE_ZDO, ZCL_CMD_READ_ATTRIBUTES_RESPONSE, ZCL_CMD_REPORT_ATTRIBUTES,
+};
+use crate::host::bdb_13_0402::sec10_tclk::DIAG_APS_CMD_ERR;
+use crate::host::{
+    HostError, HostEvent, RxApsMeta, ZigbeeHost, COORDINATOR_SHORT_ADDR, DEV_FLAG_HAS_APS_FC,
 };
 use crate::nwk::{
     encrypt_nwk_frame_with_relays_parts_into, NwkAuxSecHeader, NwkDiscoverRoute, NwkError,

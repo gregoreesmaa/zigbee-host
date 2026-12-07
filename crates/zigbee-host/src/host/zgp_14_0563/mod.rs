@@ -1,5 +1,6 @@
-//! Zigbee Green Power (ZGP) Basic Specification (`14-0563-19`):
-//! - Green Power Data Frame (GPDF) RX parsing and `HostEvent::GreenPowerFrame` emission.
+//! Zigbee Green Power (ZGP) Basic Specification (`14-0563-19` v1.1.2, `specs/INDEX.md` #3):
+//! - §A.1 Green Power Stub (cGP/dGP frame formats & RX processing) and §A.3 Proxy/Commissioning
+//!   integration (`HostEvent::GreenPowerFrame` emission to `zigbee-ncp` GP Proxy).
 
 use ieee802154_core::frame::{Addr, ParsedFrame};
 

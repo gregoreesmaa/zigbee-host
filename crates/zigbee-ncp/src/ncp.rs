@@ -1,4 +1,9 @@
 //! Core `ZigbeeNcp<N: NvStore>` state machine wiring `ZnpServer` ↔ `ZigbeeHost`.
+//!
+//! Z-Stack MT (`SWRA198` §3) subsystem handlers live under [`crate::zstack_mt_swra198`]:
+//! - `mt_af` (§3.2 `MT_AF`)
+//! - `mt_zdo` (§3.12 `MT_ZDO`)
+//! - `mt_gp` (§3.14 `MT_GREENPOWER`)
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -14,14 +19,11 @@ use zeroize::{Zeroize, Zeroizing};
 use zigbee_host::green_power::GpReplayTable;
 use zigbee_host::security::ZIGBEE_ALLIANCE_09_KEY;
 use zigbee_host::{
-    decode_snapshot, decrypt_gp_frame_into, derive_domain_key, encode_snapshot, parse_gp_frame,
-    ApsDeliveryMode, ApsFrameType, ApsHeader, CoalescedZclCmd, GpAppId, GpDirection, GpFrameType,
-    GpKeySnapshotEntry, GpReplaySnapshotEntry, GpSecurityLevel, HostError, HostEvent,
+    decode_snapshot, derive_domain_key, encode_snapshot, ApsDeliveryMode, ApsHeader,
+    CoalescedZclCmd, GpAppId, GpKeySnapshotEntry, GpReplaySnapshotEntry, HostError, HostEvent,
     LocalEndpointDesc, RxApsMeta, UpdateDeviceStatus, ZigbeeHost, ZigbeeHostConfig,
-    CLUSTER_COLOR_CONTROL, CLUSTER_GREEN_POWER, CLUSTER_GROUPS, CLUSTER_LEVEL_CONTROL,
-    CLUSTER_ON_OFF, CLUSTER_TOUCHLINK, ENDPOINT_GREEN_POWER, LINK_STATUS_JITTER_US,
-    MAC_ASSOC_STATUS_SUCCESS, NWK_CMD_ROUTE_RECORD, PROFILE_GP, PROFILE_HA, PROFILE_ZDO,
-    PROFILE_ZLL, SNAPSHOT_FC_SAFETY_JUMP, ZCL_CMD_COLOR_MOVE_TO_COLOR,
+    CLUSTER_COLOR_CONTROL, CLUSTER_LEVEL_CONTROL, LINK_STATUS_JITTER_US, MAC_ASSOC_STATUS_SUCCESS,
+    NWK_CMD_ROUTE_RECORD, PROFILE_ZDO, SNAPSHOT_FC_SAFETY_JUMP, ZCL_CMD_COLOR_MOVE_TO_COLOR,
     ZCL_CMD_COLOR_MOVE_TO_COLOR_TEMPERATURE, ZCL_CMD_COLOR_MOVE_TO_HUE_AND_SATURATION,
     ZCL_CMD_LEVEL_MOVE_TO_LEVEL, ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF,
 };
@@ -31,11 +33,14 @@ use zigbee_znp::nv::{
     NV_OSAL_SUB_ID, NV_PRECFGKEY, NV_SYS_ID_OSAL, NV_SYS_ID_ZSTACK, NV_TCLK_SEED,
 };
 use zigbee_znp::{
-    af_cmd, app_cnf_cmd, bdb_mode, gp_cmd, sys_cmd, zdo_cmd, AfIncomingMsgExtRef, AfIncomingMsgRef,
-    AfSendRequestRef, InterPanCtlCmd, MtCmdType, MtFrame, MtFrameDecoder, MtFrameRef, MtSubsys,
-    NvStore, SysNvKeyReq, SysNvReadReq, SysOsalNvLengthReq, SysOsalNvReadExtReq, SysOsalNvReadReq,
-    ZdoLeaveInd, ZdoMsgCbIncomingRef, ZnpActionRef, ZnpServer, ZnpStatus, MAX_PAYLOAD_LEN,
+    af_cmd, app_cnf_cmd, bdb_mode, gp_cmd, sys_cmd, zdo_cmd, MtCmdType, MtFrame, MtFrameDecoder,
+    MtFrameRef, MtSubsys, NvStore, SysNvKeyReq, SysNvReadReq, SysOsalNvLengthReq,
+    SysOsalNvReadExtReq, SysOsalNvReadReq, ZnpActionRef, ZnpServer, ZnpStatus, MAX_PAYLOAD_LEN,
 };
+
+use crate::zstack_mt_swra198::mt_af::handle_send_af_data;
+use crate::zstack_mt_swra198::mt_gp::{GpKeyId, MAX_GP_KEYS};
+use crate::zstack_mt_swra198::mt_zdo::handle_send_zdo;
 
 /// Default fallback 128-bit Zigbee network key when the host forms a network
 /// without first writing `NV_PRECFGKEY` and no `tclk_seed` was supplied.
@@ -44,15 +49,15 @@ const FALLBACK_NETWORK_KEY: [u8; 16] = [
 ];
 
 /// Coordinator short address (`0x0000`).
-const COORD_SHORT_ADDR: u16 = 0x0000;
+pub(crate) const COORD_SHORT_ADDR: u16 = 0x0000;
 /// IEEE 802.15.4 MAC broadcast short address (`0xFFFF`).
-const MAC_BROADCAST_ADDR: u16 = 0xFFFF;
+pub(crate) const MAC_BROADCAST_ADDR: u16 = 0xFFFF;
 /// Zigbee NWK broadcast to all rx-on-when-idle devices (`0xFFFD`).
-const NWK_BROADCAST_RX_ON_IDLE: u16 = 0xFFFD;
+pub(crate) const NWK_BROADCAST_RX_ON_IDLE: u16 = 0xFFFD;
 /// Zigbee NWK broadcast to all routers & coordinator (`0xFFFC`).
-const NWK_BROADCAST_ROUTERS: u16 = 0xFFFC;
+pub(crate) const NWK_BROADCAST_ROUTERS: u16 = 0xFFFC;
 /// Zigbee ZDO Device_annce cluster ID (`0x0013`).
-const ZDO_DEVICE_ANNCE_CLUSTER: u16 = 0x0013;
+pub(crate) const ZDO_DEVICE_ANNCE_CLUSTER: u16 = 0x0013;
 
 /// Internal NV storage key for persisting [`CoordinatorSnapshot`].
 const NV_SYS_ID_INTERNAL: u8 = 0xFE;
@@ -94,12 +99,10 @@ const DEFAULT_LINK_QUALITY: u8 = 200;
 const MAX_PENDING_INSTALL_CODES: usize = 32;
 /// Maximum number of Zigbee groups tracked in `group_members`.
 const MAX_GROUPS: usize = 64;
-/// Maximum number of provisioned Green Power device keys cached in RAM.
-const MAX_GP_KEYS: usize = 32;
 
 /// Flat byte-arena queue storing variable-length frames with zero per-frame heap allocations
 /// in steady state.
-struct FrameQueue {
+pub(crate) struct FrameQueue {
     buf: Vec<u8>,
     lens: Vec<u16>,
 }
@@ -217,22 +220,6 @@ impl Drop for ZeroizedBytes {
     }
 }
 
-/// Green Power device key identifier (`ApplicationID` `0x00` = SrcId, `0x02` = IEEE).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum GpKeyId {
-    SrcId(u32),
-    Ieee(u64),
-}
-
-impl GpKeyId {
-    fn to_app_and_device_id(self) -> (GpAppId, u64) {
-        match self {
-            Self::SrcId(id) => (GpAppId::SrcId, u64::from(id)),
-            Self::Ieee(ieee) => (GpAppId::Ieee, ieee),
-        }
-    }
-}
-
 /// Authoritative live NV `SYS_NV_READ` / `SYS_OSAL_NV_READ*` overlay result when `self.host.is_some()`.
 enum LiveNvReadOverlay {
     AddrMgr {
@@ -267,9 +254,9 @@ enum LiveNvLenOverlay {
 /// Complete onboard Zigbee 3.0 Network Co-Processor bridging Z-Stack 3.x.0 ZNP
 /// serial MT frames to OpenThread Multi-IID Spinel (`IID 1`) radio frames.
 pub struct ZigbeeNcp<N: NvStore> {
-    server: ZnpServer<N>,
+    pub(crate) server: ZnpServer<N>,
     decoder: MtFrameDecoder,
-    host: Option<Box<ZigbeeHost>>,
+    pub(crate) host: Option<Box<ZigbeeHost>>,
     coordinator_ieee: u64,
     tclk_seed: Option<[u8; 32]>,
     znp_tx: FrameQueue,
@@ -278,8 +265,8 @@ pub struct ZigbeeNcp<N: NvStore> {
     pending_install_codes: Vec<(u8, u64, ZeroizedBytes)>,
     use_ot_stream_raw_meta: bool,
     tx_power_dbm: Option<i8>,
-    snapshot_dirty: bool,
-    rx_fc_snapshot_dirty: bool,
+    pub(crate) snapshot_dirty: bool,
+    pub(crate) rx_fc_snapshot_dirty: bool,
     last_snapshot_save_us: u64,
     last_tick_us: u64,
     boot_mtorr_due_us: Option<u64>,
@@ -290,8 +277,8 @@ pub struct ZigbeeNcp<N: NvStore> {
     zdo_tsn: u8,
     init_nwk_fc: u32,
     init_aps_fc: u32,
-    gp_replay: Option<Box<GpReplayTable>>,
-    gp_keys: Vec<(GpKeyId, Zeroizing<[u8; 16]>)>,
+    pub(crate) gp_replay: Option<Box<GpReplayTable>>,
+    pub(crate) gp_keys: Vec<(GpKeyId, Zeroizing<[u8; 16]>)>,
 }
 
 impl<N: NvStore> Drop for ZigbeeNcp<N> {
@@ -411,7 +398,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
         );
     }
 
-    fn remove_from_all_groups(&mut self, member: u16) {
+    pub(crate) fn remove_from_all_groups(&mut self, member: u16) {
         remove_from_all_groups_in(&mut self.group_members, self.host.as_deref_mut(), member);
     }
 
@@ -453,69 +440,9 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 }
             }
 
-            // Capture Green Power device key from GP_SEC_RSP (subsys=Gp 0x15, cmd1=0x02):
-            // [status(1), handle(1), app_id(1), src_id(4), ieee(8), ep(1), sec_lvl(1), key_type(1), key(16), ...]
-            if frame.subsys == MtSubsys::Gp
-                && frame.cmd1 == gp_cmd::SEC_RSP
-                && frame.payload.len() >= 34
-                && frame.payload[0] == 0x00
-            {
-                let key_id = match frame.payload[2] {
-                    0x00 => {
-                        let src_id = u32::from_le_bytes([
-                            frame.payload[3],
-                            frame.payload[4],
-                            frame.payload[5],
-                            frame.payload[6],
-                        ]);
-                        (src_id != 0).then_some(GpKeyId::SrcId(src_id))
-                    }
-                    0x02 => {
-                        let ieee = u64::from_le_bytes([
-                            frame.payload[7],
-                            frame.payload[8],
-                            frame.payload[9],
-                            frame.payload[10],
-                            frame.payload[11],
-                            frame.payload[12],
-                            frame.payload[13],
-                            frame.payload[14],
-                        ]);
-                        (ieee != 0).then_some(GpKeyId::Ieee(ieee))
-                    }
-                    _ => None,
-                };
-                if let Some(key_id) = key_id {
-                    let mut key = Zeroizing::new([0u8; 16]);
-                    key.copy_from_slice(&frame.payload[18..34]);
-                    if *key != [0u8; 16] {
-                        let mut mutated = false;
-                        if let Some((_, existing)) =
-                            self.gp_keys.iter_mut().find(|(id, _)| *id == key_id)
-                        {
-                            if !bool::from(existing.ct_eq(&*key)) {
-                                *existing = key;
-                                if let Some(replay) = self.gp_replay.as_deref_mut() {
-                                    let (app_id, dev_id) = key_id.to_app_and_device_id();
-                                    replay.remove(app_id, dev_id);
-                                }
-                                mutated = true;
-                            }
-                        } else {
-                            if self.gp_keys.len() >= MAX_GP_KEYS {
-                                self.gp_keys.remove(0);
-                            }
-                            self.gp_keys.push((key_id, key));
-                            mutated = true;
-                        }
-                        if mutated {
-                            self.snapshot_dirty = true;
-                            if self.host.is_some() {
-                                self.save_snapshot_now(now_us);
-                            }
-                        }
-                    }
-                }
+            // Capture Green Power device key from GP_SEC_RSP (subsys=Gp 0x15, cmd1=0x02).
+            if frame.subsys == MtSubsys::Gp && frame.cmd1 == gp_cmd::SEC_RSP {
+                self.handle_mt_gp_sec_rsp(frame.payload, now_us);
             }
 
             // Guard against FC nonce reuse before secured AF/ZDO TX: retry NV persist once if
@@ -1441,21 +1368,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 self.push_spinel_set(SpinelProp::PhyTxPower, &[dbm as u8]);
             }
             DeferredServerAction::InterPanCtl { cmd, channel } => {
-                match InterPanCtlCmd::from_u8(cmd) {
-                    Some(InterPanCtlCmd::Set) => {
-                        if self.host.is_some() {
-                            if let Some(ch) = channel {
-                                self.push_spinel_set(SpinelProp::PhyChan, &[ch]);
-                            }
-                        }
-                    }
-                    Some(InterPanCtlCmd::Clr) => {
-                        if let Some(ch) = self.host.as_ref().map(|h| h.config().channel) {
-                            self.push_spinel_set(SpinelProp::PhyChan, &[ch]);
-                        }
-                    }
-                    Some(InterPanCtlCmd::Reg | InterPanCtlCmd::Chk) | None => {}
-                }
+                self.handle_interpan_ctl(cmd, channel);
             }
             DeferredServerAction::SoftReset {
                 clear_config,
@@ -2047,46 +1960,6 @@ impl<N: NvStore> ZigbeeNcp<N> {
     // HostEvent -> ZNP AREQ translation
     // -----------------------------------------------------------------------
 
-    #[allow(clippy::too_many_arguments)]
-    fn emit_af_incoming(
-        &mut self,
-        src_addr: u16,
-        src_ep: u8,
-        cluster_id: u16,
-        data: &[u8],
-        link_quality: u8,
-        now_us: u64,
-        aps_meta: Option<&RxApsMeta>,
-    ) {
-        let (dst_endpoint, group_id, was_broadcast) = match aps_meta {
-            Some(m) => (m.dst_endpoint, m.group_id, u8::from(m.was_broadcast)),
-            None => (1, 0x0000, 0),
-        };
-        let tsn = data.get(1).copied().unwrap_or(0);
-        let msg = AfIncomingMsgRef {
-            group_id,
-            cluster_id,
-            src_addr,
-            src_endpoint: src_ep,
-            dst_endpoint,
-            was_broadcast,
-            link_quality,
-            security_use: 1,
-            timestamp: (now_us / 1_000) as u32,
-            trans_seq_num: tsn,
-            data,
-            mac_src_addr: Some(src_addr),
-            msg_result_radius: Some(30),
-        };
-        self.push_znp_frame_with(
-            MtCmdType::Areq,
-            MtSubsys::Af,
-            af_cmd::INCOMING_MSG,
-            MAX_PAYLOAD_LEN,
-            |buf| msg.encode_payload_into(buf).ok(),
-        );
-    }
-
     fn handle_host_event(
         &mut self,
         event: &HostEvent,
@@ -2182,96 +2055,21 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 }
             }
             HostEvent::DeviceAnnounced(annce) => {
-                self.push_zdo_end_device_annce_ind(
-                    annce.nwk_addr,
-                    annce.nwk_addr,
-                    annce.ieee_addr.to_le_bytes(),
-                    annce.capability,
-                );
-
-                // Also emit ZDO_MSG_CB_INCOMING if the host registered for 0x0013.
-                if self.server.has_zdo_callback(ZDO_DEVICE_ANNCE_CLUSTER) {
-                    let mut zdo_data = [0u8; 11];
-                    zdo_data[0..2].copy_from_slice(&annce.nwk_addr.to_le_bytes());
-                    zdo_data[2..10].copy_from_slice(&annce.ieee_addr.to_le_bytes());
-                    zdo_data[10] = annce.capability;
-                    let cb = ZdoMsgCbIncomingRef {
-                        src_addr: annce.nwk_addr,
-                        was_broadcast: 1,
-                        cluster_id: ZDO_DEVICE_ANNCE_CLUSTER,
-                        security_use: 1,
-                        seq_num: annce.tsn,
-                        mac_dst_addr: MAC_BROADCAST_ADDR,
-                        data: &zdo_data,
-                    };
-                    let mut buf = [0u8; 20];
-                    if let Ok(len) = cb.encode_payload_into(&mut buf) {
-                        self.push_znp_frame_ref(MtFrameRef::areq(
-                            MtSubsys::Zdo,
-                            zdo_cmd::MSG_CB_INCOMING,
-                            &buf[..len],
-                        ));
-                    }
-                }
-                if self
-                    .host
-                    .as_deref_mut()
-                    .is_some_and(ZigbeeHost::take_addr_table_dirty)
-                {
-                    self.save_snapshot_now(now_us);
-                }
+                self.emit_zdo_device_announced(annce, now_us);
             }
             HostEvent::DeviceLeft {
                 short_addr,
                 ieee,
                 rejoin,
             } => {
-                if !*rejoin {
-                    self.remove_from_all_groups(*short_addr);
-                }
-                let ind = self.server.build_zdo_leave_ind(&ZdoLeaveInd {
-                    src_addr: *short_addr,
-                    ext_addr: ieee.to_le_bytes(),
-                    request: 0,
-                    remove: 0,
-                    rejoin: u8::from(*rejoin),
-                });
-                self.push_znp_frame(&ind);
-                if let Some(host) = self.host.as_mut() {
-                    let _ = host.take_addr_table_dirty();
-                }
-                self.save_snapshot_now(now_us);
+                self.emit_zdo_leave_ind(*short_addr, *ieee, *rejoin, now_us);
             }
             HostEvent::TclkVerified { .. } => {
                 self.save_snapshot_now(now_us);
             }
             HostEvent::NwkCommand { src_addr, cmd_id } => {
                 if *cmd_id == NWK_CMD_ROUTE_RECORD {
-                    if let Some(sub) = self
-                        .host
-                        .as_ref()
-                        .and_then(|h| h.source_routes().build_subframe(*src_addr))
-                    {
-                        let count = sub.relays.len().min((MAX_PAYLOAD_LEN - 3) / 2);
-                        let src = *src_addr;
-                        let relays = sub.relays;
-                        self.push_znp_frame_with(
-                            MtCmdType::Areq,
-                            MtSubsys::Zdo,
-                            zdo_cmd::SRC_RTG_IND,
-                            3 + count * 2,
-                            |buf| {
-                                buf[0..2].copy_from_slice(&src.to_le_bytes());
-                                buf[2] = count as u8;
-                                let mut pos = 3;
-                                for &hop in &relays[..count] {
-                                    buf[pos..pos + 2].copy_from_slice(&hop.to_le_bytes());
-                                    pos += 2;
-                                }
-                                Some(pos)
-                            },
-                        );
-                    }
+                    self.emit_zdo_src_rtg_ind(*src_addr);
                 }
             }
             HostEvent::ZclFrame {
@@ -2281,81 +2079,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 payload,
             } => {
                 if *src_ep == 0 {
-                    // 1. Emit typed MT ZDO response AREQ (0x4580..=0x45B8) for remote
-                    //    0x80xx ZDO responses. `zigbee-herdsman`'s `zStackAdapter.sendZdo()`
-                    //    waits on these typed AREQs rather than `ZDO_MSG_CB_INCOMING`.
-                    if payload.len() >= 2 {
-                        if let Some(cmd1) = zdo_rsp_cluster_to_mt_cmd1(*cluster_id) {
-                            let zdo_body = &payload[1..];
-                            let src = *src_addr;
-                            if matches!(cmd1, zdo_cmd::NWK_ADDR_RSP | zdo_cmd::IEEE_ADDR_RSP) {
-                                // TI Z-Stack MT omits leading SrcAddr for NWK/IEEE_ADDR_RSP
-                                // and places `startindex` before `numassocdev` (bytes 11 & 12
-                                // swapped relative to OTA ZDO).
-                                self.push_znp_frame_with(
-                                    MtCmdType::Areq,
-                                    MtSubsys::Zdo,
-                                    cmd1,
-                                    zdo_body.len(),
-                                    |buf| {
-                                        if zdo_body.len() > buf.len() {
-                                            return None;
-                                        }
-                                        buf[..zdo_body.len()].copy_from_slice(zdo_body);
-                                        if zdo_body.len() >= 13 {
-                                            buf.swap(11, 12);
-                                        }
-                                        Some(zdo_body.len())
-                                    },
-                                );
-                            } else {
-                                let total = 2 + zdo_body.len();
-                                self.push_znp_frame_with(
-                                    MtCmdType::Areq,
-                                    MtSubsys::Zdo,
-                                    cmd1,
-                                    total,
-                                    |buf| {
-                                        if total > buf.len() {
-                                            return None;
-                                        }
-                                        buf[0..2].copy_from_slice(&src.to_le_bytes());
-                                        buf[2..total].copy_from_slice(zdo_body);
-                                        Some(total)
-                                    },
-                                );
-                            }
-                        }
-                    }
-
-                    // 2. Also emit ZDO_MSG_CB_INCOMING (0x45FF) when the host registered
-                    //    a callback for this cluster (matching TI Z-Stack behavior).
-                    if self.server.has_zdo_callback(*cluster_id) {
-                        let (seq_num, data): (u8, &[u8]) =
-                            if let Some((&seq, rest)) = payload.split_first() {
-                                (seq, rest)
-                            } else {
-                                (0, &[])
-                            };
-                        let was_broadcast =
-                            aps_meta.as_ref().map_or(0, |m| u8::from(m.was_broadcast));
-                        let cb = ZdoMsgCbIncomingRef {
-                            src_addr: *src_addr,
-                            was_broadcast,
-                            cluster_id: *cluster_id,
-                            security_use: 1,
-                            seq_num,
-                            mac_dst_addr: COORD_SHORT_ADDR,
-                            data,
-                        };
-                        self.push_znp_frame_with(
-                            MtCmdType::Areq,
-                            MtSubsys::Zdo,
-                            zdo_cmd::MSG_CB_INCOMING,
-                            MAX_PAYLOAD_LEN,
-                            |buf| cb.encode_payload_into(buf).ok(),
-                        );
-                    }
+                    self.emit_zdo_incoming_rsp(*src_addr, *cluster_id, payload, aps_meta.as_ref());
                 } else {
                     self.emit_af_incoming(
                         *src_addr,
@@ -2404,37 +2128,16 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 was_broadcast,
                 payload,
             } => {
-                let (src_addr_mode, src_addr) = if let Some(ieee) = src_ieee {
-                    (0x03, ieee.to_le_bytes())
-                } else if let Some(short) = src_short {
-                    let mut buf = [0u8; 8];
-                    buf[..2].copy_from_slice(&short.to_le_bytes());
-                    (0x02, buf)
-                } else {
-                    (0x00, [0u8; 8])
-                };
-                let tsn = payload.get(1).copied().unwrap_or(0);
-                let msg = AfIncomingMsgExtRef {
-                    group_id: group_id.unwrap_or(0),
-                    cluster_id: *cluster_id,
-                    src_addr_mode,
-                    src_addr,
-                    src_endpoint: 0xFE,
-                    src_pan_id: *src_pan_id,
-                    dst_endpoint: self.server.interpan_endpoint().unwrap_or(12),
-                    was_broadcast: u8::from(*was_broadcast),
+                self.emit_af_interpan_incoming(
+                    *src_pan_id,
+                    *src_ieee,
+                    *src_short,
+                    *cluster_id,
+                    *group_id,
+                    *was_broadcast,
+                    payload,
                     link_quality,
-                    security_use: 0,
-                    timestamp: (now_us / 1_000) as u32,
-                    trans_seq_num: tsn,
-                    data: payload,
-                };
-                self.push_znp_frame_with(
-                    MtCmdType::Areq,
-                    MtSubsys::Af,
-                    af_cmd::INCOMING_MSG_EXT,
-                    MAX_PAYLOAD_LEN,
-                    |buf| msg.encode_payload_into(buf).ok(),
+                    now_us,
                 );
             }
             HostEvent::GreenPowerFrame {
@@ -2444,192 +2147,14 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 gp_mpdu,
                 ..
             } => {
-                let mac_src_ieee = if *src_addr_mode == 0x03 {
-                    Some(u64::from_le_bytes(*src_addr))
-                } else {
-                    None
-                };
-                let Ok(gp) = parse_gp_frame(gp_mpdu, mac_src_ieee) else {
-                    return;
-                };
-                if gp.direction != GpDirection::FromZgpd {
-                    return;
-                }
-
-                let mut plain_buf = Zeroizing::new([0u8; 128]);
-                let (effective_cmd_id, effective_payload, sec_processing_failed, append_mic): (
-                    u8,
-                    &[u8],
-                    bool,
-                    Option<[u8; 4]>,
-                ) = match gp.security_level {
-                    GpSecurityLevel::NoSecurity => (gp.command_id, gp.command_payload, false, None),
-                    GpSecurityLevel::Full4ByteFc4ByteMic
-                    | GpSecurityLevel::Encrypted4ByteFc4ByteMic => {
-                        let key_id = match gp.app_id {
-                            GpAppId::SrcId => gp.src_id.map(GpKeyId::SrcId),
-                            GpAppId::Ieee => gp.src_ieee.map(GpKeyId::Ieee),
-                        };
-                        let explicit_key = key_id.and_then(|kid| {
-                            self.gp_keys
-                                .iter()
-                                .find(|(id, _)| *id == kid)
-                                .map(|(_, k)| Zeroizing::new(**k))
-                        });
-                        let fallback_nwk_key = if explicit_key.is_none() && !gp.security_key {
-                            // ZGP 14-0563 §A.1.4.1.3: SecurityKey == 0 uses the shared
-                            // Zigbee NWK key when no explicit per-GPD key is provisioned.
-                            self.host
-                                .as_ref()
-                                .map(|h| Zeroizing::new(h.config().network_key))
-                        } else {
-                            None
-                        };
-                        if let Some(key) = explicit_key {
-                            let Ok(plain_len) =
-                                decrypt_gp_frame_into(gp_mpdu, &gp, &key, &mut plain_buf[..])
-                            else {
-                                // CCM* MIC verification failed against explicit key -> drop
-                                // frame without advancing replay state.
-                                return;
-                            };
-                            if plain_len == 0 {
-                                return;
-                            }
-                            let gp_replay = self
-                                .gp_replay
-                                .get_or_insert_with(|| Box::new(GpReplayTable::new()));
-                            if gp_replay.check_frame(&gp).is_err() {
-                                return;
-                            }
-                            self.rx_fc_snapshot_dirty = true;
-                            (plain_buf[0], &plain_buf[1..plain_len], false, None)
-                        } else if let Some(plain_len) = fallback_nwk_key.and_then(|key| {
-                            decrypt_gp_frame_into(gp_mpdu, &gp, &key, &mut plain_buf[..])
-                                .ok()
-                                .filter(|&len| len > 0)
-                        }) {
-                            let gp_replay = self
-                                .gp_replay
-                                .get_or_insert_with(|| Box::new(GpReplayTable::new()));
-                            if gp_replay.check_frame(&gp).is_err() {
-                                return;
-                            }
-                            self.rx_fc_snapshot_dirty = true;
-                            (plain_buf[0], &plain_buf[1..plain_len], false, None)
-                        } else {
-                            // No matching provisioned or shared NWK key: NEVER strip MIC or emit
-                            // GP Notification (0x00). Forward as GP Commissioning Notification
-                            // (0x04) with SecurityProcessingFailed = 1 (bit 9) + 4-byte
-                            // SecurityMIC so Z2M's GP sink can decrypt and verify it.
-                            (
-                                gp.command_id,
-                                gp.command_payload,
-                                true,
-                                Some(gp.mic.unwrap_or([0u8; 4])),
-                            )
-                        }
-                    }
-                };
-
-                let is_commissioning = sec_processing_failed
-                    || gp.auto_commissioning
-                    || gp.frame_type == GpFrameType::Maintenance
-                    || matches!(effective_cmd_id, 0xE0 | 0xE2 | 0xE3 | 0xE4);
-                let zcl_cmd = if is_commissioning { 0x04u8 } else { 0x00u8 };
-                let sec_level = (gp.security_level as u16) & 0x03;
-                let sec_key_type: u16 = match gp.security_level {
-                    GpSecurityLevel::NoSecurity => 0,
-                    GpSecurityLevel::Full4ByteFc4ByteMic
-                    | GpSecurityLevel::Encrypted4ByteFc4ByteMic => {
-                        if gp.security_key {
-                            4
-                        } else {
-                            1
-                        }
-                    }
-                };
-                // ZGP 14-0563 §A.3.3.4.1 (GP Notification 0x00, Table 23) &
-                // §A.3.3.4.3 (GP Commissioning Notification 0x04, Table 25).
-                let options: u16 = if is_commissioning {
-                    ((gp.app_id as u16) & 0x07)
-                        | (u16::from(gp.rx_after_tx) << 3)
-                        | (sec_level << 4)
-                        | (sec_key_type << 6)
-                        | (u16::from(sec_processing_failed) << 9) // SecurityProcessingFailed
-                        | (1u16 << 11) // ProxyInfoPresent
-                } else {
-                    ((gp.app_id as u16) & 0x07)
-                        | (sec_level << 6)
-                        | (sec_key_type << 8)
-                        | (u16::from(gp.rx_after_tx) << 11)
-                        | (1u16 << 14) // ProxyInfoPresent
-                };
-                let gpp_distance = if rx_rssi == 0 {
-                    0xFF
-                } else {
-                    let rssi_6bit = (((i16::from(rx_rssi)).clamp(-110, 16) + 110) / 2) as u8 & 0x3F;
-                    let lqi_2bit = (link_quality >> 6) & 0x03;
-                    (lqi_2bit << 6) | rssi_6bit
-                };
-                let sec_fc = gp.sec_frame_counter.unwrap_or(u32::from(*seq_num));
-
-                let mut zcl_buf = [0u8; 128];
-                zcl_buf[0] = 0x01; // ZCL cluster-specific, client-to-server
-                zcl_buf[1] = *seq_num;
-                zcl_buf[2] = zcl_cmd;
-                zcl_buf[3..5].copy_from_slice(&options.to_le_bytes());
-                let mut pos = 5;
-                match gp.app_id {
-                    GpAppId::SrcId => {
-                        zcl_buf[pos..pos + 4]
-                            .copy_from_slice(&gp.src_id.unwrap_or(0).to_le_bytes());
-                        pos += 4;
-                    }
-                    GpAppId::Ieee => {
-                        zcl_buf[pos..pos + 8]
-                            .copy_from_slice(&gp.src_ieee.unwrap_or(0).to_le_bytes());
-                        pos += 8;
-                        zcl_buf[pos] = gp.endpoint.unwrap_or(0);
-                        pos += 1;
-                    }
-                }
-                zcl_buf[pos..pos + 4].copy_from_slice(&sec_fc.to_le_bytes());
-                pos += 4;
-                zcl_buf[pos] = effective_cmd_id;
-                pos += 1;
-                let payload_len = effective_payload.len();
-                let mic_extra = if append_mic.is_some() { 4 } else { 0 };
-                if pos + 1 + payload_len + 3 + mic_extra > zcl_buf.len() {
-                    return;
-                }
-                zcl_buf[pos] = payload_len as u8;
-                pos += 1;
-                zcl_buf[pos..pos + payload_len].copy_from_slice(effective_payload);
-                pos += payload_len;
-                zcl_buf[pos..pos + 2].copy_from_slice(&COORD_SHORT_ADDR.to_le_bytes());
-                pos += 2;
-                zcl_buf[pos] = gpp_distance;
-                pos += 1;
-                if let Some(mic) = append_mic {
-                    zcl_buf[pos..pos + 4].copy_from_slice(&mic);
-                    pos += 4;
-                }
-
-                let gp_meta = RxApsMeta {
-                    dst_endpoint: ENDPOINT_GREEN_POWER,
-                    group_id: 0x0000,
-                    was_broadcast: false,
-                    raw_zcl: Vec::new(),
-                };
-                self.emit_af_incoming(
-                    COORD_SHORT_ADDR,
-                    ENDPOINT_GREEN_POWER,
-                    CLUSTER_GREEN_POWER,
-                    &zcl_buf[..pos],
+                self.handle_green_power_rx_event(
+                    *seq_num,
+                    *src_addr_mode,
+                    *src_addr,
+                    gp_mpdu,
                     link_quality,
+                    rx_rssi,
                     now_us,
-                    Some(&gp_meta),
                 );
             }
             HostEvent::SpinelControl { .. } | HostEvent::IgnoredMacFrame(_) => {}
@@ -2641,7 +2166,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
     // Internal Spinel, Persistence & ZNP helpers
     // -----------------------------------------------------------------------
 
-    fn save_snapshot_now(&mut self, now_us: u64) {
+    pub(crate) fn save_snapshot_now(&mut self, now_us: u64) {
         if let Some(host) = self.host.as_ref() {
             let mut snap = host.export_snapshot();
             snap.gp_keys = self
@@ -2820,15 +2345,15 @@ impl<N: NvStore> ZigbeeNcp<N> {
         );
     }
 
-    fn push_znp_frame(&mut self, frame: &MtFrame) {
+    pub(crate) fn push_znp_frame(&mut self, frame: &MtFrame) {
         self.push_znp_frame_ref(frame.as_ref());
     }
 
-    fn push_znp_frame_ref(&mut self, frame: MtFrameRef<'_>) {
+    pub(crate) fn push_znp_frame_ref(&mut self, frame: MtFrameRef<'_>) {
         push_znp_frame_ref_into(&mut self.znp_tx, frame);
     }
 
-    fn push_znp_frame_with(
+    pub(crate) fn push_znp_frame_with(
         &mut self,
         cmd_type: MtCmdType,
         subsys: MtSubsys,
@@ -2856,34 +2381,6 @@ impl<N: NvStore> ZigbeeNcp<N> {
         });
     }
 
-    fn push_af_data_confirm(&mut self, status: u8, endpoint: u8, trans_id: u8) {
-        let payload = [status, endpoint, trans_id];
-        self.push_znp_frame_ref(MtFrameRef::areq(
-            MtSubsys::Af,
-            af_cmd::DATA_CONFIRM,
-            &payload,
-        ));
-    }
-
-    fn push_zdo_permit_join_ind(&mut self, duration: u8) {
-        let payload = [duration];
-        self.push_znp_frame_ref(MtFrameRef::areq(
-            MtSubsys::Zdo,
-            zdo_cmd::PERMIT_JOIN_IND,
-            &payload,
-        ));
-    }
-
-    fn push_zdo_mgmt_permit_join_rsp(&mut self, src_addr: u16, status: u8) {
-        let s = src_addr.to_le_bytes();
-        let payload = [s[0], s[1], status];
-        self.push_znp_frame_ref(MtFrameRef::areq(
-            MtSubsys::Zdo,
-            zdo_cmd::MGMT_PERMIT_JOIN_RSP,
-            &payload,
-        ));
-    }
-
     fn push_bdb_commissioning_notification(
         &mut self,
         status: u8,
@@ -2898,7 +2395,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
         ));
     }
 
-    fn register_device_addr_synced(&mut self, ext_addr: [u8; 8], short_addr: u16) {
+    pub(crate) fn register_device_addr_synced(&mut self, ext_addr: [u8; 8], short_addr: u16) {
         if let Some(host) = self.host.as_ref() {
             while let Some(stale) = self
                 .server
@@ -2913,39 +2410,6 @@ impl<N: NvStore> ZigbeeNcp<N> {
         self.server.register_device_addr(ext_addr, short_addr);
     }
 
-    fn push_zdo_tc_dev_ind(&mut self, src_nwk_addr: u16, ext_addr: [u8; 8], parent_addr: u16) {
-        self.register_device_addr_synced(ext_addr, src_nwk_addr);
-        let mut payload = [0u8; 12];
-        payload[0..2].copy_from_slice(&src_nwk_addr.to_le_bytes());
-        payload[2..10].copy_from_slice(&ext_addr);
-        payload[10..12].copy_from_slice(&parent_addr.to_le_bytes());
-        self.push_znp_frame_ref(MtFrameRef::areq(
-            MtSubsys::Zdo,
-            zdo_cmd::TC_DEV_IND,
-            &payload,
-        ));
-    }
-
-    fn push_zdo_end_device_annce_ind(
-        &mut self,
-        src_addr: u16,
-        nwk_addr: u16,
-        ieee_addr: [u8; 8],
-        capabilities: u8,
-    ) {
-        self.register_device_addr_synced(ieee_addr, nwk_addr);
-        let mut payload = [0u8; 13];
-        payload[0..2].copy_from_slice(&src_addr.to_le_bytes());
-        payload[2..4].copy_from_slice(&nwk_addr.to_le_bytes());
-        payload[4..12].copy_from_slice(&ieee_addr);
-        payload[12] = capabilities;
-        self.push_znp_frame_ref(MtFrameRef::areq(
-            MtSubsys::Zdo,
-            zdo_cmd::END_DEVICE_ANNCE_IND,
-            &payload,
-        ));
-    }
-
     fn alloc_spinel_tid(&mut self) -> u8 {
         let tid = self.spinel_tid;
         self.spinel_tid = if tid >= 15 { 1 } else { tid + 1 };
@@ -2958,7 +2422,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
         self.host.as_mut()?.next_aps_frame_counter().ok()
     }
 
-    fn push_spinel_set(&mut self, prop: SpinelProp, payload: &[u8]) {
+    pub(crate) fn push_spinel_set(&mut self, prop: SpinelProp, payload: &[u8]) {
         let tid = self.alloc_spinel_tid();
         let frame = SpinelFrame {
             header: SpinelHeader::new(Iid::Zigbee, tid),
@@ -3039,7 +2503,7 @@ fn push_spinel_tx_into(spinel_tx: &mut FrameQueue, use_ot_stream_raw_meta: bool,
     push_spinel_tx_with_channel_into(spinel_tx, use_ot_stream_raw_meta, 0, frame);
 }
 
-fn push_spinel_tx_with_channel_into(
+pub(crate) fn push_spinel_tx_with_channel_into(
     spinel_tx: &mut FrameQueue,
     use_ot_stream_raw_meta: bool,
     channel: u8,
@@ -3088,7 +2552,7 @@ fn push_spinel_tx_with_channel_into(
     spinel_tx.push_slice(frame);
 }
 
-fn flush_host_spinel_into(
+pub(crate) fn flush_host_spinel_into(
     host: Option<&mut ZigbeeHost>,
     spinel_tx: &mut FrameQueue,
     use_ot_stream_raw_meta: bool,
@@ -3102,7 +2566,7 @@ fn flush_host_spinel_into(
     });
 }
 
-fn register_group_in(
+pub(crate) fn register_group_in(
     group_members: &mut BTreeMap<u16, Vec<u16>>,
     host: Option<&mut ZigbeeHost>,
     group_id: u16,
@@ -3122,7 +2586,7 @@ fn register_group_in(
     }
 }
 
-fn remove_from_group_in(
+pub(crate) fn remove_from_group_in(
     group_members: &mut BTreeMap<u16, Vec<u16>>,
     host: Option<&mut ZigbeeHost>,
     group_id: u16,
@@ -3143,7 +2607,7 @@ fn remove_from_group_in(
     }
 }
 
-fn remove_from_all_groups_in(
+pub(crate) fn remove_from_all_groups_in(
     group_members: &mut BTreeMap<u16, Vec<u16>>,
     host: Option<&mut ZigbeeHost>,
     member: u16,
@@ -3164,376 +2628,13 @@ fn remove_from_all_groups_in(
     }
 }
 
-fn is_in_registered_group(group_members: &BTreeMap<u16, Vec<u16>>, short_addr: u16) -> bool {
+pub(crate) fn is_in_registered_group(
+    group_members: &BTreeMap<u16, Vec<u16>>,
+    short_addr: u16,
+) -> bool {
     group_members
         .values()
         .any(|members| members.contains(&short_addr))
-}
-
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn handle_send_af_data(
-    host: Option<&mut ZigbeeHost>,
-    group_members: &mut BTreeMap<u16, Vec<u16>>,
-    gp_keys: &mut Vec<(GpKeyId, Zeroizing<[u8; 16]>)>,
-    gp_replay: &mut Option<Box<GpReplayTable>>,
-    spinel_tx: &mut FrameQueue,
-    use_ot_stream_raw_meta: bool,
-    interpan_channel: Option<u8>,
-    fc_persist_blocked: bool,
-    last_tick_us: u64,
-    registered_profile_id: Option<u16>,
-    req: AfSendRequestRef<'_>,
-    now_us: u64,
-) -> (u8, bool) {
-    let interpan_active = interpan_channel.is_some();
-    let Some(host) = host else {
-        return (ZnpStatus::Failure.as_u8(), false);
-    };
-
-    // Inter-PAN / Touchlink TX (13-0402 §10.2.1): matches TI Z-Stack's
-    // `StubAPS_InterPan(panId, endPoint)` rule so normal intra-PAN ZLL traffic
-    // from an endpoint registered via `AF_INTER_PAN_CTL(Reg)` is never hijacked.
-    let is_interpan =
-        req.dst_endpoint == 0xFE || (req.dst_pan_id != 0 && req.dst_pan_id != host.config().pan_id);
-    if is_interpan {
-        let dst_pan_id = if req.dst_pan_id == 0 {
-            MAC_BROADCAST_ADDR
-        } else {
-            req.dst_pan_id
-        };
-        let profile_id = if req.cluster_id == CLUSTER_TOUCHLINK {
-            PROFILE_ZLL
-        } else {
-            registered_profile_id.unwrap_or(PROFILE_HA)
-        };
-        let mut spinel_buf = [0u8; MAX_PSDU_LEN + 3];
-        let status = match host.build_interpan_spinel_into(
-            dst_pan_id,
-            req.dst_addr_mode,
-            req.dst_addr,
-            req.cluster_id,
-            profile_id,
-            req.data,
-            &mut spinel_buf,
-        ) {
-            Ok(len) => {
-                push_spinel_tx_with_channel_into(
-                    spinel_tx,
-                    use_ot_stream_raw_meta,
-                    interpan_channel.unwrap_or(0),
-                    &spinel_buf[..len],
-                );
-                ZnpStatus::Success.as_u8()
-            }
-            Err(_) => ZnpStatus::BufferFull.as_u8(),
-        };
-        return (status, false);
-    }
-
-    if fc_persist_blocked {
-        return (ZnpStatus::Failure.as_u8(), false);
-    }
-
-    // Green Power (14-0563 §A.1.1): EP 242 / cluster 0x0021 frames MUST be sent
-    // with `profile_id = PROFILE_GP (0xA1E0)` and `src_endpoint = 242` even when
-    // the host (e.g. zigbee-herdsman) submits `AF_DATA_REQUEST` from EP 1
-    // (registered as `PROFILE_HA = 0x0104`). The caller still emits
-    // `AF_DATA_CONFIRM` with `req.src_endpoint` so Z2M matches its pending TX.
-    let is_green_power = req.dst_endpoint == ENDPOINT_GREEN_POWER
-        || req.src_endpoint == ENDPOINT_GREEN_POWER
-        || req.cluster_id == CLUSTER_GREEN_POWER;
-    let gp_keys_mutated = if is_green_power {
-        sniff_zcl_gp_pairing(gp_keys, gp_replay, req.data)
-    } else {
-        false
-    };
-    let (profile_id, effective_src_ep) = if is_green_power {
-        (PROFILE_GP, ENDPOINT_GREEN_POWER)
-    } else {
-        (
-            registered_profile_id.unwrap_or(PROFILE_HA),
-            req.src_endpoint,
-        )
-    };
-
-    let dst_short = if req.dst_addr_mode == 0x03 {
-        let dst_ieee = u64::from_le_bytes(req.dst_addr);
-        match host.ieee_to_short(dst_ieee) {
-            Some(short) => short,
-            None => return (ZnpStatus::Failure.as_u8(), gp_keys_mutated),
-        }
-    } else {
-        req.dst_short_addr()
-    };
-
-    let tx_ok = match req.dst_addr_mode {
-        // Groupcast
-        0x01 => {
-            let aps_counter = host.alloc_aps_counter();
-            let mut aps =
-                ApsHeader::groupcast_ha(dst_short, effective_src_ep, req.cluster_id, aps_counter);
-            aps.profile_id = Some(profile_id);
-            let mut aps_buf = [0u8; MAX_PSDU_LEN];
-            let hdr_len = aps.encode_into(&mut aps_buf);
-            let total = hdr_len + req.data.len();
-            if total <= MAX_PSDU_LEN {
-                aps_buf[hdr_len..total].copy_from_slice(req.data);
-                let ok = host.enqueue_aps_broadcast(
-                    NWK_BROADCAST_RX_ON_IDLE,
-                    req.radius,
-                    aps_buf[..total].to_vec(),
-                );
-                if !interpan_active {
-                    flush_host_spinel_into(Some(host), spinel_tx, use_ot_stream_raw_meta, now_us);
-                }
-                ok
-            } else {
-                false
-            }
-        }
-        // Broadcast
-        0x0F => {
-            let nwk_dst = if dst_short >= 0xFFF8 {
-                dst_short
-            } else {
-                NWK_BROADCAST_RX_ON_IDLE
-            };
-            let aps_counter = host.alloc_aps_counter();
-            let aps = ApsHeader {
-                frame_type: ApsFrameType::Data,
-                delivery_mode: ApsDeliveryMode::Broadcast,
-                ack_format: false,
-                security: false,
-                ack_request: false,
-                extended_header: false,
-                dst_endpoint: Some(req.dst_endpoint),
-                group_id: None,
-                cluster_id: Some(req.cluster_id),
-                profile_id: Some(profile_id),
-                src_endpoint: Some(effective_src_ep),
-                aps_counter,
-            };
-            let mut aps_buf = [0u8; MAX_PSDU_LEN];
-            let hdr_len = aps.encode_into(&mut aps_buf);
-            let total = hdr_len + req.data.len();
-            if total <= MAX_PSDU_LEN {
-                aps_buf[hdr_len..total].copy_from_slice(req.data);
-                let ok = host.enqueue_aps_broadcast(nwk_dst, req.radius, aps_buf[..total].to_vec());
-                if !interpan_active {
-                    flush_host_spinel_into(Some(host), spinel_tx, use_ot_stream_raw_meta, now_us);
-                }
-                ok
-            } else {
-                false
-            }
-        }
-        // Short unicast (or broadcast if dst_short >= 0xFFF8) or IEEE unicast (0x03)
-        _ => {
-            if dst_short >= 0xFFF8 && req.dst_addr_mode == 0x02 {
-                let aps_counter = host.alloc_aps_counter();
-                let aps = ApsHeader {
-                    frame_type: ApsFrameType::Data,
-                    delivery_mode: ApsDeliveryMode::Broadcast,
-                    ack_format: false,
-                    security: false,
-                    ack_request: false,
-                    extended_header: false,
-                    dst_endpoint: Some(req.dst_endpoint),
-                    group_id: None,
-                    cluster_id: Some(req.cluster_id),
-                    profile_id: Some(profile_id),
-                    src_endpoint: Some(effective_src_ep),
-                    aps_counter,
-                };
-                let mut aps_buf = [0u8; MAX_PSDU_LEN];
-                let hdr_len = aps.encode_into(&mut aps_buf);
-                let total = hdr_len + req.data.len();
-                if total <= MAX_PSDU_LEN {
-                    aps_buf[hdr_len..total].copy_from_slice(req.data);
-                    let ok = host.enqueue_aps_broadcast(
-                        dst_short,
-                        req.radius,
-                        aps_buf[..total].to_vec(),
-                    );
-                    if !interpan_active {
-                        flush_host_spinel_into(
-                            Some(host),
-                            spinel_tx,
-                            use_ot_stream_raw_meta,
-                            now_us,
-                        );
-                    }
-                    ok
-                } else {
-                    false
-                }
-            } else {
-                // Sniff ZCL Groups commands (cluster 0x0004: AddGroup 0x00, RemoveGroup 0x03,
-                // RemoveAllGroups 0x04) to keep group_members and StormShaper in sync.
-                if req.cluster_id == CLUSTER_GROUPS {
-                    if let Some(group_id) = parse_zcl_add_group_id(req.data) {
-                        register_group_in(group_members, Some(host), group_id, [dst_short]);
-                    } else if let Some(group_id) = parse_zcl_remove_group_id(req.data) {
-                        remove_from_group_in(group_members, Some(host), group_id, dst_short);
-                    } else if is_zcl_remove_all_groups(req.data) {
-                        remove_from_all_groups_in(group_members, Some(host), dst_short);
-                    }
-                }
-
-                // Seed any caller-provided source route (AF_DATA_REQUEST_SRC_RTG) into
-                // ZigbeeHost's source route cache and fall through into StormShaper so
-                // multi-hop devices get full coalescing and 20 ms MultiPAN pacing.
-                if !req.relay_list.is_empty() {
-                    host.seed_source_route(dst_short, req.relay_list, last_tick_us);
-                }
-
-                let ok = if req.dst_endpoint == 1
-                    && is_in_registered_group(group_members, dst_short)
-                {
-                    if req.cluster_id == CLUSTER_ON_OFF {
-                        if let Some(on) = parse_zcl_on_off_state(req.data) {
-                            // `false` from `command_light_on_off` means state-deduped (not full).
-                            let _ = host.command_light_on_off(dst_short, on, now_us);
-                            true
-                        } else {
-                            host.enqueue_unicast(
-                                dst_short,
-                                req.dst_endpoint,
-                                effective_src_ep,
-                                req.cluster_id,
-                                profile_id,
-                                req.data.to_vec(),
-                            )
-                        }
-                    } else if let Some(cmd) = parse_coalesced_light_zcl(req.cluster_id, req.data) {
-                        host.command_light_zcl(dst_short, effective_src_ep, cmd, now_us)
-                    } else {
-                        host.enqueue_unicast(
-                            dst_short,
-                            req.dst_endpoint,
-                            effective_src_ep,
-                            req.cluster_id,
-                            profile_id,
-                            req.data.to_vec(),
-                        )
-                    }
-                } else {
-                    host.enqueue_unicast(
-                        dst_short,
-                        req.dst_endpoint,
-                        effective_src_ep,
-                        req.cluster_id,
-                        profile_id,
-                        req.data.to_vec(),
-                    )
-                };
-                if !interpan_active {
-                    flush_host_spinel_into(Some(host), spinel_tx, use_ot_stream_raw_meta, now_us);
-                }
-                ok
-            }
-        }
-    };
-
-    let status = if tx_ok {
-        ZnpStatus::Success.as_u8()
-    } else {
-        ZnpStatus::BufferFull.as_u8()
-    };
-    (status, gp_keys_mutated)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn handle_send_zdo(
-    host: Option<&mut ZigbeeHost>,
-    spinel_tx: &mut FrameQueue,
-    use_ot_stream_raw_meta: bool,
-    interpan_active: bool,
-    fc_persist_blocked: bool,
-    zdo_tsn: &mut u8,
-    cluster_id: u16,
-    payload: &[u8],
-    now_us: u64,
-) {
-    let Some(host) = host else {
-        return;
-    };
-    if fc_persist_blocked {
-        return;
-    }
-    let mut leave_body = [0u8; 9];
-    let (dst_short, body): (u16, &[u8]) = match cluster_id {
-        // ZDO_NWK_ADDR_REQ (0x0000): MT payload is [IEEE(8), ReqType(1), StartIndex(1)]
-        // with no leading DstAddr; broadcast to all rx-on-when-idle devices (0xFFFD).
-        0x0000 => (NWK_BROADCAST_RX_ON_IDLE, payload),
-        // ZDO_IEEE_ADDR_REQ (0x0001): MT payload starts with ShortAddr(2) which is
-        // both the destination address and the first field of the OTA ZDO body.
-        0x0001 => {
-            if payload.len() < 2 {
-                return;
-            }
-            (u16::from_le_bytes([payload[0], payload[1]]), payload)
-        }
-        // ZDO_BIND_REQ (0x0021) / ZDO_UNBIND_REQ (0x0022): ZNP MT pads DstAddress to
-        // 8 B + DstEndpoint (1 B), whereas Zigbee PRO §2.4.3.2.2 group mode
-        // (DstAddrMode == 0x01 at body[11]) carries only 2-byte GroupId (14 B total).
-        0x0021 | 0x0022 => {
-            if payload.len() >= 2 {
-                let dst = u16::from_le_bytes([payload[0], payload[1]]);
-                let mut body = &payload[2..];
-                if body.len() >= 14 && body[11] == 0x01 {
-                    body = &body[..14];
-                }
-                (dst, body)
-            } else {
-                (NWK_BROADCAST_ROUTERS, &[][..])
-            }
-        }
-        // ZDO_MGMT_LEAVE_REQ (0x0034): TI ZNP payload is [DstAddr(2), DeviceAddress(8),
-        // RemoveChildren_Rejoin(1)] where bit 0 = Rejoin and bit 1 = RemoveChildren.
-        // Zigbee PRO §2.4.3.3.4 OTA flags place Rejoin in bit 7 and RemoveChildren in bit 6.
-        0x0034 => {
-            if payload.len() < 11 {
-                return;
-            }
-            let dst = u16::from_le_bytes([payload[0], payload[1]]);
-            leave_body[0..8].copy_from_slice(&payload[2..10]);
-            let raw = payload[10];
-            leave_body[8] = ((raw & 0x01) << 7) | ((raw & 0x02) << 5);
-            (dst, &leave_body[..])
-        }
-        _ => {
-            if payload.len() >= 2 {
-                (u16::from_le_bytes([payload[0], payload[1]]), &payload[2..])
-            } else {
-                (NWK_BROADCAST_ROUTERS, &[][..])
-            }
-        }
-    };
-    let tsn = *zdo_tsn;
-    *zdo_tsn = zdo_tsn.wrapping_add(1);
-
-    if dst_short >= 0xFFF8 {
-        let aps_counter = host.alloc_aps_counter();
-        let aps = ApsHeader::zdo(ApsDeliveryMode::Broadcast, cluster_id, aps_counter, false);
-        let mut aps_buf = [0u8; MAX_PSDU_LEN];
-        let hdr_len = aps.encode_into(&mut aps_buf);
-        let total = hdr_len + 1 + body.len();
-        if total <= MAX_PSDU_LEN {
-            aps_buf[hdr_len] = tsn;
-            aps_buf[hdr_len + 1..total].copy_from_slice(body);
-            let _ = host.enqueue_aps_broadcast(dst_short, 30, aps_buf[..total].to_vec());
-        }
-    } else {
-        let mut ota_zdo = Vec::with_capacity(1 + body.len());
-        ota_zdo.push(tsn);
-        ota_zdo.extend_from_slice(body);
-        let _ = host.enqueue_unicast(dst_short, 0, 0, cluster_id, PROFILE_ZDO, ota_zdo);
-    }
-    if !interpan_active {
-        flush_host_spinel_into(Some(host), spinel_tx, use_ot_stream_raw_meta, now_us);
-    }
 }
 
 /// Capacity of the live `NV_APS_LINK_KEY_TABLE` / `EX_APS_KEY_DATA_TABLE` overlay:
@@ -3573,162 +2674,13 @@ fn build_live_aps_link_key_table(host: &ZigbeeHost) -> Vec<u8> {
     table
 }
 
-/// Sniff outbound ZCL Green Power `GP Pairing` (`cmd 0x01`, ZGP 14-0563 §A.3.3.5.2 Table 31)
-/// on EP 242 / cluster `0x0021` to keep `gp_keys` synchronized with the Z2M/ZHA GP sink.
-/// Returns `true` if `gp_keys` was mutated.
-fn sniff_zcl_gp_pairing(
-    gp_keys: &mut Vec<(GpKeyId, Zeroizing<[u8; 16]>)>,
-    gp_replay: &mut Option<Box<GpReplayTable>>,
-    data: &[u8],
-) -> bool {
-    // ZCL header: FCF(1), TSN(1), CmdId(1) + GP Pairing Options(3) = min 6 bytes.
-    if data.len() < 6 {
-        return false;
-    }
-    let fcf = data[0];
-    // Cluster-specific (bits 0..2 == 1), no manufacturer code (bit 2 == 0),
-    // server-to-client direction (bit 3 == 1), CmdId == 0x01 (GP Pairing).
-    if (fcf & 0x0F) != 0x09 || data[2] != 0x01 {
-        return false;
-    }
-    let p = &data[3..];
-    let opts = u32::from_le_bytes([p[0], p[1], p[2], 0]);
-    let app_id = (opts & 0x07) as u8;
-    let add_sink = (opts & (1 << 3)) != 0;
-    let remove_gpd = (opts & (1 << 4)) != 0;
-    let mut off = 3usize;
-    let key_id = match app_id {
-        0x00 => {
-            if p.len() < off + 4 {
-                return false;
-            }
-            let src_id = u32::from_le_bytes([p[off], p[off + 1], p[off + 2], p[off + 3]]);
-            if src_id == 0 || src_id == u32::MAX {
-                return false;
-            }
-            off += 4;
-            GpKeyId::SrcId(src_id)
-        }
-        0x02 => {
-            if p.len() < off + 9 {
-                return false;
-            }
-            let ieee = u64::from_le_bytes([
-                p[off],
-                p[off + 1],
-                p[off + 2],
-                p[off + 3],
-                p[off + 4],
-                p[off + 5],
-                p[off + 6],
-                p[off + 7],
-            ]);
-            if ieee == 0 || ieee == u64::MAX {
-                return false;
-            }
-            off += 9; // IEEE(8) + Endpoint(1)
-            GpKeyId::Ieee(ieee)
-        }
-        _ => return false,
-    };
-
-    if remove_gpd {
-        let removed_replay = gp_replay.as_deref_mut().is_some_and(|replay| {
-            let (gp_app_id, dev_id) = key_id.to_app_and_device_id();
-            replay.remove(gp_app_id, dev_id)
-        });
-        let removed_key = if let Some(pos) = gp_keys.iter().position(|(id, _)| *id == key_id) {
-            gp_keys.swap_remove(pos);
-            true
-        } else {
-            false
-        };
-        return removed_replay || removed_key;
-    }
-
-    // ZGP 14-0563 Table 31: bit 15 = GPDsecurityKeyPresent, bit 14 = GPDsecurityFrameCounterPresent.
-    let key_present = (opts & (1 << 15)) != 0;
-    if !add_sink || !key_present {
-        return false;
-    }
-
-    let comm_mode = ((opts >> 5) & 0x03) as u8;
-    let sink_addr_len = match comm_mode {
-        0 | 3 => 10, // SinkIEEE(8) + SinkNwkAddress(2)
-        1 | 2 => 2,  // SinkGroupID(2)
-        _ => return false,
-    };
-    off += sink_addr_len;
-    // DeviceID(1) is present whenever AddSink == 1.
-    off += 1;
-    // GPDsecurityFrameCounter(4) is present when bit 14 is set.
-    if (opts & (1 << 14)) != 0 {
-        off += 4;
-    }
-    if p.len() < off + 16 {
-        return false;
-    }
-    let mut key = Zeroizing::new([0u8; 16]);
-    key.copy_from_slice(&p[off..off + 16]);
-    if *key == [0u8; 16] {
-        return false;
-    }
-    if let Some((_, existing)) = gp_keys.iter_mut().find(|(id, _)| *id == key_id) {
-        if !bool::from(existing.ct_eq(&*key)) {
-            *existing = key;
-            if let Some(replay) = gp_replay.as_deref_mut() {
-                let (gp_app_id, dev_id) = key_id.to_app_and_device_id();
-                replay.remove(gp_app_id, dev_id);
-            }
-            return true;
-        }
-        false
-    } else {
-        if gp_keys.len() >= MAX_GP_KEYS {
-            gp_keys.remove(0);
-        }
-        gp_keys.push((key_id, key));
-        true
-    }
-}
-
-/// Map a Zigbee ZDO response cluster ID (`0x80xx`) to its typed TI Z-Stack MT
-/// `ZDO` (`0x45`) AREQ `cmd1`, or `None` if the cluster has no typed MT AREQ.
-const fn zdo_rsp_cluster_to_mt_cmd1(cluster_id: u16) -> Option<u8> {
-    match cluster_id {
-        0x8000 => Some(zdo_cmd::NWK_ADDR_RSP),
-        0x8001 => Some(zdo_cmd::IEEE_ADDR_RSP),
-        0x8002 => Some(zdo_cmd::NODE_DESC_RSP),
-        0x8003 => Some(zdo_cmd::POWER_DESC_RSP),
-        0x8004 => Some(zdo_cmd::SIMPLE_DESC_RSP),
-        0x8005 => Some(zdo_cmd::ACTIVE_EP_RSP),
-        0x8006 => Some(zdo_cmd::MATCH_DESC_RSP),
-        0x8010 => Some(zdo_cmd::COMPLEX_DESC_RSP),
-        0x8011 => Some(zdo_cmd::USER_DESC_RSP),
-        0x8014 => Some(zdo_cmd::USER_DESC_CONF),
-        0x8015 => Some(zdo_cmd::SERVER_DISC_RSP),
-        0x8020 => Some(zdo_cmd::END_DEVICE_BIND_RSP),
-        0x8021 => Some(zdo_cmd::BIND_RSP),
-        0x8022 => Some(zdo_cmd::UNBIND_RSP),
-        0x8030 => Some(zdo_cmd::MGMT_NWK_DISC_RSP),
-        0x8031 => Some(zdo_cmd::MGMT_LQI_RSP),
-        0x8032 => Some(zdo_cmd::MGMT_RTG_RSP),
-        0x8033 => Some(zdo_cmd::MGMT_BIND_RSP),
-        0x8034 => Some(zdo_cmd::MGMT_LEAVE_RSP),
-        0x8035 => Some(zdo_cmd::MGMT_DIRECT_JOIN_RSP),
-        0x8036 => Some(zdo_cmd::MGMT_PERMIT_JOIN_RSP),
-        0x8038 => Some(zdo_cmd::MGMT_NWK_UPDATE_NOTIFY),
-        _ => None,
-    }
-}
-
 /// Extract the lowest IEEE 802.15.4 channel (11..=26) set in `mask`.
 fn first_channel_from_mask(mask: u32) -> Option<u8> {
     (11u8..=26u8).find(|&ch| (mask & (1u32 << ch)) != 0)
 }
 
 /// Parse a ZCL client-to-server cluster-specific On/Off command (`0x00` = Off, `0x01` = On).
-fn parse_zcl_on_off_state(data: &[u8]) -> Option<bool> {
+pub(crate) fn parse_zcl_on_off_state(data: &[u8]) -> Option<bool> {
     if data.len() < 3 {
         return None;
     }
@@ -3746,7 +2698,7 @@ fn parse_zcl_on_off_state(data: &[u8]) -> Option<bool> {
 
 /// Parse a ZCL client-to-server cluster-specific Level Control (`0x0008`) or Color Control
 /// (`0x0300`) command eligible for full-group `StormShaper` coalescing.
-fn parse_coalesced_light_zcl(cluster_id: u16, data: &[u8]) -> Option<CoalescedZclCmd> {
+pub(crate) fn parse_coalesced_light_zcl(cluster_id: u16, data: &[u8]) -> Option<CoalescedZclCmd> {
     if data.len() < 3 || (data[0] & 0x0F) != 0x01 {
         return None;
     }
@@ -3778,7 +2730,7 @@ fn parse_coalesced_light_zcl(cluster_id: u16, data: &[u8]) -> Option<CoalescedZc
 }
 
 /// Parse a ZCL client-to-server Groups::AddGroup (`0x00`) command and return its `group_id`.
-fn parse_zcl_add_group_id(data: &[u8]) -> Option<u16> {
+pub(crate) fn parse_zcl_add_group_id(data: &[u8]) -> Option<u16> {
     if data.len() < 5 {
         return None;
     }
@@ -3793,7 +2745,7 @@ fn parse_zcl_add_group_id(data: &[u8]) -> Option<u16> {
 }
 
 /// Parse a ZCL client-to-server Groups::RemoveGroup (`0x03`) command and return its `group_id`.
-fn parse_zcl_remove_group_id(data: &[u8]) -> Option<u16> {
+pub(crate) fn parse_zcl_remove_group_id(data: &[u8]) -> Option<u16> {
     if data.len() < 5 {
         return None;
     }
@@ -3808,6 +2760,6 @@ fn parse_zcl_remove_group_id(data: &[u8]) -> Option<u16> {
 }
 
 /// Return `true` if `data` is a ZCL client-to-server Groups::RemoveAllGroups (`0x04`) command.
-fn is_zcl_remove_all_groups(data: &[u8]) -> bool {
+pub(crate) fn is_zcl_remove_all_groups(data: &[u8]) -> bool {
     data.len() >= 3 && (data[0] & 0x0F) == 0x01 && data[2] == 0x04
 }

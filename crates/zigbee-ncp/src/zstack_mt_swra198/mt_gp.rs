@@ -1,0 +1,415 @@
+//! TI Z-Stack `MT_GREENPOWER` Subsystem (`SWRA198` §3.14, `specs/INDEX.md` #4) &
+//! Zigbee Green Power Basic Proxy (`14-0563-19` §A.3, `specs/INDEX.md` #3):
+//! - `GP_SEC_RSP` key capture and ZCL `GP Pairing` (`cmd 0x01`) sniffing.
+//! - `GP_NOTIFICATION` (`0x00`) and `GP_COMMISSIONING_NOTIFICATION` (`0x04`) framing on EP 242.
+//! - Per-GPD key table (`MAX_GP_KEYS`) and replay-protection table integration.
+
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
+use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
+use zigbee_host::{
+    decrypt_gp_frame_into, parse_gp_frame, GpAppId, GpDirection, GpFrameType, GpReplayTable,
+    GpSecurityLevel, RxApsMeta, CLUSTER_GREEN_POWER, ENDPOINT_GREEN_POWER,
+};
+use zigbee_znp::NvStore;
+
+use crate::ncp::{ZigbeeNcp, COORD_SHORT_ADDR};
+
+/// Maximum provisioned Green Power device keys cached in RAM.
+pub(crate) const MAX_GP_KEYS: usize = 32;
+
+/// Green Power device key identifier (`ApplicationID` `0x00` = SrcId, `0x02` = IEEE).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GpKeyId {
+    SrcId(u32),
+    Ieee(u64),
+}
+
+impl GpKeyId {
+    pub(crate) fn to_app_and_device_id(self) -> (GpAppId, u64) {
+        match self {
+            Self::SrcId(id) => (GpAppId::SrcId, u64::from(id)),
+            Self::Ieee(ieee) => (GpAppId::Ieee, ieee),
+        }
+    }
+}
+
+impl<N: NvStore> ZigbeeNcp<N> {
+    /// Capture a Green Power device key from `GP_SEC_RSP` (`SWRA198` §3.14.1.2,
+    /// `subsys = Gp (0x15)`, `cmd1 = 0x02`).
+    pub(crate) fn handle_mt_gp_sec_rsp(&mut self, payload: &[u8], now_us: u64) {
+        // [status(1), handle(1), app_id(1), src_id(4), ieee(8), ep(1), sec_lvl(1), key_type(1), key(16), ...]
+        if payload.len() < 34 || payload[0] != 0x00 {
+            return;
+        }
+        let key_id = match payload[2] {
+            0x00 => {
+                let src_id = u32::from_le_bytes([payload[3], payload[4], payload[5], payload[6]]);
+                (src_id != 0).then_some(GpKeyId::SrcId(src_id))
+            }
+            0x02 => {
+                let ieee = u64::from_le_bytes([
+                    payload[7],
+                    payload[8],
+                    payload[9],
+                    payload[10],
+                    payload[11],
+                    payload[12],
+                    payload[13],
+                    payload[14],
+                ]);
+                (ieee != 0).then_some(GpKeyId::Ieee(ieee))
+            }
+            _ => None,
+        };
+        if let Some(key_id) = key_id {
+            let mut key = Zeroizing::new([0u8; 16]);
+            key.copy_from_slice(&payload[18..34]);
+            if *key != [0u8; 16] {
+                let mut mutated = false;
+                if let Some((_, existing)) = self.gp_keys.iter_mut().find(|(id, _)| *id == key_id) {
+                    if !bool::from(existing.ct_eq(&*key)) {
+                        *existing = key;
+                        if let Some(replay) = self.gp_replay.as_deref_mut() {
+                            let (app_id, dev_id) = key_id.to_app_and_device_id();
+                            replay.remove(app_id, dev_id);
+                        }
+                        mutated = true;
+                    }
+                } else {
+                    if self.gp_keys.len() >= MAX_GP_KEYS {
+                        self.gp_keys.remove(0);
+                    }
+                    self.gp_keys.push((key_id, key));
+                    mutated = true;
+                }
+                if mutated {
+                    self.snapshot_dirty = true;
+                    if self.host.is_some() {
+                        self.save_snapshot_now(now_us);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Translate an incoming `HostEvent::GreenPowerFrame` into a ZGP `GP Notification` (`0x00`)
+    /// or `GP Commissioning Notification` (`0x04`) ZCL frame delivered via `AF_INCOMING_MSG` on
+    /// EP 242 / cluster `0x0021` (`14-0563-19` §A.3.3.4.1 / §A.3.3.4.3).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn handle_green_power_rx_event(
+        &mut self,
+        seq_num: u8,
+        src_addr_mode: u8,
+        src_addr: [u8; 8],
+        gp_mpdu: &[u8],
+        link_quality: u8,
+        rx_rssi: i8,
+        now_us: u64,
+    ) {
+        let mac_src_ieee = if src_addr_mode == 0x03 {
+            Some(u64::from_le_bytes(src_addr))
+        } else {
+            None
+        };
+        let Ok(gp) = parse_gp_frame(gp_mpdu, mac_src_ieee) else {
+            return;
+        };
+        if gp.direction != GpDirection::FromZgpd {
+            return;
+        }
+
+        let mut plain_buf = Zeroizing::new([0u8; 128]);
+        let (effective_cmd_id, effective_payload, sec_processing_failed, append_mic): (
+            u8,
+            &[u8],
+            bool,
+            Option<[u8; 4]>,
+        ) = match gp.security_level {
+            GpSecurityLevel::NoSecurity => (gp.command_id, gp.command_payload, false, None),
+            GpSecurityLevel::Full4ByteFc4ByteMic | GpSecurityLevel::Encrypted4ByteFc4ByteMic => {
+                let key_id = match gp.app_id {
+                    GpAppId::SrcId => gp.src_id.map(GpKeyId::SrcId),
+                    GpAppId::Ieee => gp.src_ieee.map(GpKeyId::Ieee),
+                };
+                let explicit_key = key_id.and_then(|kid| {
+                    self.gp_keys
+                        .iter()
+                        .find(|(id, _)| *id == kid)
+                        .map(|(_, k)| Zeroizing::new(**k))
+                });
+                let fallback_nwk_key = if explicit_key.is_none() && !gp.security_key {
+                    // ZGP 14-0563 §A.1.4.1.3: SecurityKey == 0 uses the shared
+                    // Zigbee NWK key when no explicit per-GPD key is provisioned.
+                    self.host
+                        .as_ref()
+                        .map(|h| Zeroizing::new(h.config().network_key))
+                } else {
+                    None
+                };
+                if let Some(key) = explicit_key {
+                    let Ok(plain_len) =
+                        decrypt_gp_frame_into(gp_mpdu, &gp, &key, &mut plain_buf[..])
+                    else {
+                        // CCM* MIC verification failed against explicit key -> drop
+                        // frame without advancing replay state.
+                        return;
+                    };
+                    if plain_len == 0 {
+                        return;
+                    }
+                    let gp_replay = self
+                        .gp_replay
+                        .get_or_insert_with(|| Box::new(GpReplayTable::new()));
+                    if gp_replay.check_frame(&gp).is_err() {
+                        return;
+                    }
+                    self.rx_fc_snapshot_dirty = true;
+                    (plain_buf[0], &plain_buf[1..plain_len], false, None)
+                } else if let Some(plain_len) = fallback_nwk_key.and_then(|key| {
+                    decrypt_gp_frame_into(gp_mpdu, &gp, &key, &mut plain_buf[..])
+                        .ok()
+                        .filter(|&len| len > 0)
+                }) {
+                    let gp_replay = self
+                        .gp_replay
+                        .get_or_insert_with(|| Box::new(GpReplayTable::new()));
+                    if gp_replay.check_frame(&gp).is_err() {
+                        return;
+                    }
+                    self.rx_fc_snapshot_dirty = true;
+                    (plain_buf[0], &plain_buf[1..plain_len], false, None)
+                } else {
+                    // No matching provisioned or shared NWK key: NEVER strip MIC or emit
+                    // GP Notification (0x00). Forward as GP Commissioning Notification
+                    // (0x04) with SecurityProcessingFailed = 1 (bit 9) + 4-byte
+                    // SecurityMIC so Z2M's GP sink can decrypt and verify it.
+                    (
+                        gp.command_id,
+                        gp.command_payload,
+                        true,
+                        Some(gp.mic.unwrap_or([0u8; 4])),
+                    )
+                }
+            }
+        };
+
+        let is_commissioning = sec_processing_failed
+            || gp.auto_commissioning
+            || gp.frame_type == GpFrameType::Maintenance
+            || matches!(effective_cmd_id, 0xE0 | 0xE2 | 0xE3 | 0xE4);
+        let zcl_cmd = if is_commissioning { 0x04u8 } else { 0x00u8 };
+        let sec_level = (gp.security_level as u16) & 0x03;
+        let sec_key_type: u16 = match gp.security_level {
+            GpSecurityLevel::NoSecurity => 0,
+            GpSecurityLevel::Full4ByteFc4ByteMic | GpSecurityLevel::Encrypted4ByteFc4ByteMic => {
+                if gp.security_key {
+                    4
+                } else {
+                    1
+                }
+            }
+        };
+        // ZGP 14-0563 §A.3.3.4.1 (GP Notification 0x00, Table 23) &
+        // §A.3.3.4.3 (GP Commissioning Notification 0x04, Table 25).
+        let options: u16 = if is_commissioning {
+            ((gp.app_id as u16) & 0x07)
+                | (u16::from(gp.rx_after_tx) << 3)
+                | (sec_level << 4)
+                | (sec_key_type << 6)
+                | (u16::from(sec_processing_failed) << 9) // SecurityProcessingFailed
+                | (1u16 << 11) // ProxyInfoPresent
+        } else {
+            ((gp.app_id as u16) & 0x07)
+                | (sec_level << 6)
+                | (sec_key_type << 8)
+                | (u16::from(gp.rx_after_tx) << 11)
+                | (1u16 << 14) // ProxyInfoPresent
+        };
+        let gpp_distance = if rx_rssi == 0 {
+            0xFF
+        } else {
+            let rssi_6bit = (((i16::from(rx_rssi)).clamp(-110, 16) + 110) / 2) as u8 & 0x3F;
+            let lqi_2bit = (link_quality >> 6) & 0x03;
+            (lqi_2bit << 6) | rssi_6bit
+        };
+        let sec_fc = gp.sec_frame_counter.unwrap_or(u32::from(seq_num));
+
+        let mut zcl_buf = [0u8; 128];
+        zcl_buf[0] = 0x01; // ZCL cluster-specific, client-to-server
+        zcl_buf[1] = seq_num;
+        zcl_buf[2] = zcl_cmd;
+        zcl_buf[3..5].copy_from_slice(&options.to_le_bytes());
+        let mut pos = 5;
+        match gp.app_id {
+            GpAppId::SrcId => {
+                zcl_buf[pos..pos + 4].copy_from_slice(&gp.src_id.unwrap_or(0).to_le_bytes());
+                pos += 4;
+            }
+            GpAppId::Ieee => {
+                zcl_buf[pos..pos + 8].copy_from_slice(&gp.src_ieee.unwrap_or(0).to_le_bytes());
+                pos += 8;
+                zcl_buf[pos] = gp.endpoint.unwrap_or(0);
+                pos += 1;
+            }
+        }
+        zcl_buf[pos..pos + 4].copy_from_slice(&sec_fc.to_le_bytes());
+        pos += 4;
+        zcl_buf[pos] = effective_cmd_id;
+        pos += 1;
+        let payload_len = effective_payload.len();
+        let mic_extra = if append_mic.is_some() { 4 } else { 0 };
+        if pos + 1 + payload_len + 3 + mic_extra > zcl_buf.len() {
+            return;
+        }
+        zcl_buf[pos] = payload_len as u8;
+        pos += 1;
+        zcl_buf[pos..pos + payload_len].copy_from_slice(effective_payload);
+        pos += payload_len;
+        zcl_buf[pos..pos + 2].copy_from_slice(&COORD_SHORT_ADDR.to_le_bytes());
+        pos += 2;
+        zcl_buf[pos] = gpp_distance;
+        pos += 1;
+        if let Some(mic) = append_mic {
+            zcl_buf[pos..pos + 4].copy_from_slice(&mic);
+            pos += 4;
+        }
+
+        let gp_meta = RxApsMeta {
+            dst_endpoint: ENDPOINT_GREEN_POWER,
+            group_id: 0x0000,
+            was_broadcast: false,
+            raw_zcl: Vec::new(),
+        };
+        self.emit_af_incoming(
+            COORD_SHORT_ADDR,
+            ENDPOINT_GREEN_POWER,
+            CLUSTER_GREEN_POWER,
+            &zcl_buf[..pos],
+            link_quality,
+            now_us,
+            Some(&gp_meta),
+        );
+    }
+}
+
+/// Sniff outbound ZCL Green Power `GP Pairing` (`cmd 0x01`, ZGP 14-0563 §A.3.3.5.2 Table 31)
+/// on EP 242 / cluster `0x0021` to keep `gp_keys` synchronized with the Z2M/ZHA GP sink.
+/// Returns `true` if `gp_keys` was mutated.
+pub(crate) fn sniff_zcl_gp_pairing(
+    gp_keys: &mut Vec<(GpKeyId, Zeroizing<[u8; 16]>)>,
+    gp_replay: &mut Option<Box<GpReplayTable>>,
+    data: &[u8],
+) -> bool {
+    // ZCL header: FCF(1), TSN(1), CmdId(1) + GP Pairing Options(3) = min 6 bytes.
+    if data.len() < 6 {
+        return false;
+    }
+    let fcf = data[0];
+    // Cluster-specific (bits 0..2 == 1), no manufacturer code (bit 2 == 0),
+    // server-to-client direction (bit 3 == 1), CmdId == 0x01 (GP Pairing).
+    if (fcf & 0x0F) != 0x09 || data[2] != 0x01 {
+        return false;
+    }
+    let p = &data[3..];
+    let opts = u32::from_le_bytes([p[0], p[1], p[2], 0]);
+    let app_id = (opts & 0x07) as u8;
+    let add_sink = (opts & (1 << 3)) != 0;
+    let remove_gpd = (opts & (1 << 4)) != 0;
+    let mut off = 3usize;
+    let key_id = match app_id {
+        0x00 => {
+            if p.len() < off + 4 {
+                return false;
+            }
+            let src_id = u32::from_le_bytes([p[off], p[off + 1], p[off + 2], p[off + 3]]);
+            if src_id == 0 || src_id == u32::MAX {
+                return false;
+            }
+            off += 4;
+            GpKeyId::SrcId(src_id)
+        }
+        0x02 => {
+            if p.len() < off + 9 {
+                return false;
+            }
+            let ieee = u64::from_le_bytes([
+                p[off],
+                p[off + 1],
+                p[off + 2],
+                p[off + 3],
+                p[off + 4],
+                p[off + 5],
+                p[off + 6],
+                p[off + 7],
+            ]);
+            if ieee == 0 || ieee == u64::MAX {
+                return false;
+            }
+            off += 9; // IEEE(8) + Endpoint(1)
+            GpKeyId::Ieee(ieee)
+        }
+        _ => return false,
+    };
+
+    if remove_gpd {
+        let removed_replay = gp_replay.as_deref_mut().is_some_and(|replay| {
+            let (gp_app_id, dev_id) = key_id.to_app_and_device_id();
+            replay.remove(gp_app_id, dev_id)
+        });
+        let removed_key = if let Some(pos) = gp_keys.iter().position(|(id, _)| *id == key_id) {
+            gp_keys.swap_remove(pos);
+            true
+        } else {
+            false
+        };
+        return removed_replay || removed_key;
+    }
+
+    // ZGP 14-0563 Table 31: bit 15 = GPDsecurityKeyPresent, bit 14 = GPDsecurityFrameCounterPresent.
+    let key_present = (opts & (1 << 15)) != 0;
+    if !add_sink || !key_present {
+        return false;
+    }
+
+    let comm_mode = ((opts >> 5) & 0x03) as u8;
+    let sink_addr_len = match comm_mode {
+        0 | 3 => 10, // SinkIEEE(8) + SinkNwkAddress(2)
+        1 | 2 => 2,  // SinkGroupID(2)
+        _ => return false,
+    };
+    off += sink_addr_len;
+    // DeviceID(1) is present whenever AddSink == 1.
+    off += 1;
+    // GPDsecurityFrameCounter(4) is present when bit 14 is set.
+    if (opts & (1 << 14)) != 0 {
+        off += 4;
+    }
+    if p.len() < off + 16 {
+        return false;
+    }
+    let mut key = Zeroizing::new([0u8; 16]);
+    key.copy_from_slice(&p[off..off + 16]);
+    if *key == [0u8; 16] {
+        return false;
+    }
+    if let Some((_, existing)) = gp_keys.iter_mut().find(|(id, _)| *id == key_id) {
+        if !bool::from(existing.ct_eq(&*key)) {
+            *existing = key;
+            if let Some(replay) = gp_replay.as_deref_mut() {
+                let (gp_app_id, dev_id) = key_id.to_app_and_device_id();
+                replay.remove(gp_app_id, dev_id);
+            }
+            return true;
+        }
+        false
+    } else {
+        if gp_keys.len() >= MAX_GP_KEYS {
+            gp_keys.remove(0);
+        }
+        gp_keys.push((key_id, key));
+        true
+    }
+}

@@ -1,4 +1,5 @@
-//! Zigbee Inter-PAN / Touchlink Commissioning (`13-0402-13` §8.7–8.8 & `07-5123` Ch 13):
+//! Zigbee Base Device Behavior (BDB) Touchlink / Inter-PAN Commissioning
+//! (`13-0402-13` §8.7–8.8 & `07-5123-08` Ch 13, `specs/INDEX.md` #2 / #5):
 //! - Unencrypted Inter-PAN stub NWK + APS RX handling.
 //! - Outbound Inter-PAN Spinel `StreamRaw` frame builder.
 
@@ -8,8 +9,8 @@ use ieee802154_core::frame::{
 };
 use ieee802154_core::spinel::{Iid, SpinelCmd, SpinelHeader, SpinelProp};
 
-use super::super::{HostError, HostEvent, RxApsMeta, ZigbeeHost, MAC_BROADCAST_ADDR};
 use crate::aps_zcl::{ApsDeliveryMode, ApsFrameType, ApsHeader, ApsZclError};
+use crate::host::{HostError, HostEvent, RxApsMeta, ZigbeeHost, MAC_BROADCAST_ADDR};
 use crate::nwk::NWK_INTERPAN_FCF;
 
 impl ZigbeeHost {

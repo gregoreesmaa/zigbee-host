@@ -1,4 +1,5 @@
-//! Zigbee Device Profile (ZDP) & Zigbee Device Objects (ZDO) (`05-3474-23` §2.4–2.5):
+//! Zigbee Device Profile (ZDP) & Zigbee Device Objects (ZDO) (`05-3474-23` §2.4–2.5,
+//! `specs/INDEX.md` #1):
 //! - `Device_annce` RX processing and coordinator ZDO server responses (`Node_Desc`, `Active_EP`,
 //!   `Match_Desc`, `NWK_addr`, `IEEE_addr`, `Power_Desc`, `Simple_Desc`, `Mgmt_Lqi`, `Mgmt_Rtg`).
 
@@ -6,10 +7,6 @@ use alloc::vec::Vec;
 
 use ieee802154_core::frame::{Addr, FrameType};
 
-use super::super::ch4_security::DIAG_NODE_DESC_REQ0;
-use super::super::{
-    HostError, HostEvent, RxApsMeta, ZigbeeHost, COORDINATOR_SHORT_ADDR, MAX_LOCAL_ENDPOINTS,
-};
 use crate::aps_zcl::{
     parse_active_ep_req, parse_match_desc_req_header, parse_mgmt_lqi_req, parse_mgmt_rtg_req,
     parse_node_desc_req, parse_power_desc_req, parse_simple_desc_req, ActiveEpRsp, AddrRsp,
@@ -23,6 +20,10 @@ use crate::aps_zcl::{
     ZDO_STATUS_INVALID_EP, ZDO_STATUS_SUCCESS,
 };
 use crate::fxhash::insertion_sort_by_key;
+use crate::host::bdb_13_0402::sec10_tclk::DIAG_NODE_DESC_REQ0;
+use crate::host::{
+    HostError, HostEvent, RxApsMeta, ZigbeeHost, COORDINATOR_SHORT_ADDR, MAX_LOCAL_ENDPOINTS,
+};
 use crate::nwk::{
     DeviceType, NeighborEntry, NwkHeader, NWK_BROADCAST_ALL, NWK_BROADCAST_ROUTERS,
     NWK_BROADCAST_RX_ON_IDLE,

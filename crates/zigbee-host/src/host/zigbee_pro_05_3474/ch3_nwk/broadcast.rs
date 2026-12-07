@@ -1,15 +1,15 @@
-//! Zigbee PRO Network Layer Broadcasts & BTT Helpers (`05-3474-23` §3.6.5):
+//! Zigbee PRO Network Layer Broadcasts & BTT Helpers (`05-3474-23` §3.6.5, `specs/INDEX.md` #1):
 //! - APS broadcast enqueueing, Permit-Join ZDO broadcast, and encrypted NWK broadcast Spinel builder.
 
 use alloc::vec::Vec;
 
 use ieee802154_core::frame::MAX_PSDU_LEN;
 
-use super::super::{HostError, ZigbeeHost, COORDINATOR_SHORT_ADDR, MAC_BROADCAST_ADDR};
 use crate::aps_zcl::{
     build_zdo_mgmt_permit_joining_req, ApsDeliveryMode, ApsHeader,
     ZDO_CLUSTER_MGMT_PERMIT_JOINING_REQ,
 };
+use crate::host::{HostError, ZigbeeHost, COORDINATOR_SHORT_ADDR, MAC_BROADCAST_ADDR};
 use crate::nwk::{
     encrypt_nwk_frame_into, NwkAuxSecHeader, NwkDiscoverRoute, NwkFrameControl, NwkHeader,
     NWK_BROADCAST_ROUTERS,

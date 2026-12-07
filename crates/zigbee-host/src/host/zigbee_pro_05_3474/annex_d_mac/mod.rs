@@ -1,6 +1,6 @@
-//! IEEE 802.15.4 MAC & Zigbee PRO Annex D (`05-3474-23` Annex D):
+//! IEEE 802.15.4 MAC & Zigbee PRO Annex D (`05-3474-23` Annex D, `specs/INDEX.md` #1):
 //! - MAC command RX (`Beacon Request`, `Association Request`, `Data Request`).
-//! - Indirect TX queue (`MAC_TRANSACTION_PERSISTENCE_TIME_US`) and Spinel `SrcMatch` helpers.
+//! - Indirect TX queue (`MAC_TRANSACTION_PERSISTENCE_TIME_US`) and rejoin poll aliases.
 //! - Association Response and Beacon Spinel frame builders.
 
 use alloc::collections::VecDeque;
@@ -15,16 +15,16 @@ use ieee802154_core::spinel::SpinelProp;
 use zeroize::Zeroize;
 
 use super::ch3_nwk::routing::lqi_to_link_cost;
-use super::{
-    HostError, HostEvent, ZigbeeHost, BEACON_COOLDOWN_CLOSED_US, BEACON_COOLDOWN_OPEN_US,
-    COORDINATOR_SHORT_ADDR, DEV_FLAG_HAS_APS_FC, DEV_FLAG_HAS_NWK_FC,
+use crate::fxhash::insertion_sort_by_key;
+use crate::host::{
+    HostError, HostEvent, RxApsMeta, ZigbeeHost, BEACON_COOLDOWN_CLOSED_US,
+    BEACON_COOLDOWN_OPEN_US, COORDINATOR_SHORT_ADDR, DEV_FLAG_HAS_APS_FC, DEV_FLAG_HAS_NWK_FC,
     MAC_ASSOC_STATUS_PAN_ACCESS_DENIED, MAC_ASSOC_STATUS_PAN_AT_CAPACITY, MAC_ASSOC_STATUS_SUCCESS,
     MAC_BROADCAST_ADDR, MAC_CMD_ASSOCIATION_REQUEST, MAC_CMD_ASSOCIATION_RESPONSE,
     MAC_CMD_BEACON_REQUEST, MAC_CMD_DATA_REQUEST, MAC_TRANSACTION_PERSISTENCE_TIME_US,
     MAX_DENIED_ASSOC_INDIRECT_DEVICES, MAX_INDIRECT_TX_DEVICES, MAX_INDIRECT_TX_PER_DEVICE,
     MAX_REJOIN_POLL_ALIASES,
 };
-use crate::fxhash::insertion_sort_by_key;
 use crate::nwk::{encode_zigbee_beacon_payload, DeviceType, NeighborEntry, ZigbeeBeaconPayload};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,7 +44,7 @@ impl ZigbeeHost {
         incoming_cost: u8,
         lqi: u8,
         now_us: u64,
-    ) -> Result<(HostEvent, Option<super::RxApsMeta>), HostError> {
+    ) -> Result<(HostEvent, Option<RxApsMeta>), HostError> {
         if mac.payload.first() == Some(&MAC_CMD_BEACON_REQUEST) {
             // EDGE-CASE: Dual-rate Beacon Request cooldown (50 ms while Permit-Join is open
             // for fast commissioning vs 100 ms when closed) prevents scan-storm radio
@@ -561,37 +561,6 @@ impl ZigbeeHost {
                 self.encode_spinel_remove(SpinelProp::MacSrcMatchShortEntries, &s.to_le_bytes()),
             );
         }
-        frames
-    }
-
-    pub(in crate::host) fn build_src_match_remove_frames(&mut self, dst_ieee: u64) -> Vec<Vec<u8>> {
-        let short_opt = self.ieee_to_short(dst_ieee);
-        let mut frames = Vec::with_capacity(usize::from(short_opt.is_some()) + 1);
-        if let Some(short_addr) = short_opt {
-            frames.push(self.encode_spinel_remove(
-                SpinelProp::MacSrcMatchShortEntries,
-                &short_addr.to_le_bytes(),
-            ));
-        }
-        frames.push(
-            self.encode_spinel_remove(SpinelProp::MacSrcMatchExtEntries, &dst_ieee.to_be_bytes()),
-        );
-        frames.extend(self.remove_rejoin_poll_aliases_for_ieee(dst_ieee));
-        frames
-    }
-
-    pub(in crate::host) fn build_src_match_insert_frames(&mut self, dst_ieee: u64) -> Vec<Vec<u8>> {
-        let short_opt = self.ieee_to_short(dst_ieee);
-        let mut frames = Vec::with_capacity(usize::from(short_opt.is_some()) + 1);
-        if let Some(short_addr) = short_opt {
-            frames.push(self.encode_spinel_insert(
-                SpinelProp::MacSrcMatchShortEntries,
-                &short_addr.to_le_bytes(),
-            ));
-        }
-        frames.push(
-            self.encode_spinel_insert(SpinelProp::MacSrcMatchExtEntries, &dst_ieee.to_be_bytes()),
-        );
         frames
     }
 

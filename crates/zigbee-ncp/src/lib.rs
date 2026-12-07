@@ -15,6 +15,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod ncp;
+pub(crate) mod zstack_mt_swra198;
 
 #[cfg(feature = "ffi")]
 #[allow(unsafe_code)]

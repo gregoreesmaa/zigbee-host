@@ -1,14 +1,14 @@
-//! Zigbee PRO End Device Child Aging (`05-3474-23` §3.6.11):
+//! Zigbee PRO End Device Child Aging (`05-3474-23` §3.6.11, `specs/INDEX.md` #1):
 //! - `End_Device_Timeout_Req` / `End_Device_Timeout_Rsp` negotiation.
 //! - Direct child table tracking, sleepy neighbor flags, and roamed-child cleanup.
 
 use ieee802154_core::frame::Addr;
 
-use super::super::{
+use super::routing::lqi_to_link_cost;
+use crate::host::{
     HostError, HostEvent, RxApsMeta, ZigbeeHost, COORDINATOR_SHORT_ADDR,
     PENDING_REJOIN_SLEEPY_TTL_US,
 };
-use super::routing::lqi_to_link_cost;
 use crate::nwk::{
     build_end_device_timeout_rsp_cmd, end_device_timeout_secs, parse_end_device_timeout_req_cmd,
     DeviceType, EndDeviceTimeoutRspCmd, NeighborEntry, NwkAuxSecHeader, NwkHeader,

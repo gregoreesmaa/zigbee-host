@@ -1,39 +1,32 @@
-//! `ZigbeeHost` Coordinator State Machine, organized to mirror the official Zigbee
-//! specifications (`specs/INDEX.md`):
-//! - `annex_d_mac` — `05-3474-23` Annex D + IEEE 802.15.4 MAC commands & indirect TX queue.
-//! - `ch2_aps` — `05-3474-23` §2.2 APS Data/ACK, §2.4–2.5 ZDP/ZDO (`zdp_zdo`), and
-//!   `13-0402-13` §8.7–8.8 / `07-5123` Ch 13 Inter-PAN Touchlink (`touchlink`).
-//! - `ch3_nwk` — `05-3474-23` §3.2–3.4 NWK framing/leave/rejoin, §3.6.3 `routing`,
-//!   §3.6.5 `broadcast`, and §3.6.11 `child_aging`.
-//! - `ch4_security` — `05-3474-23` §4.3–4.7 & `13-0402-13` §10 Trust Center / TCLK / install codes.
-//! - `zgp_14_0563` — `14-0563-19` Zigbee Green Power GPDF RX.
+//! `ZigbeeHost` Coordinator State Machine, organized into one top-level module per official
+//! specification (`specs/INDEX.md`):
+//! - `zigbee_pro_05_3474` — `05-3474-23` Rev 23.1 (`ch2_aps`, `ch3_nwk`, `ch4_security`,
+//!   `annex_d_mac`).
+//! - `bdb_13_0402` — `13-0402-13` Base Device Behavior (`sec8_touchlink`, `sec10_tclk`).
+//! - `zgp_14_0563` — `14-0563-19` Green Power Basic v1.1.2 (GP stub & proxy integration).
+//! - `zcl_07_5123` — `07-5123-08` Zigbee Cluster Library Rev 8 (Ch 2 / Ch 3–5 helpers).
+//! - `spinel_rcp` — `draft-rquattle-spinel-unified-00` + `openthread-spinel.h` (`IID 1`
+//!   `STREAM_RAW`, `MAC_SRC_MATCH`, Spinel RX/TX framing glue).
 //! - `persist_snapshot` — Coordinator snapshot export/restore & device table persistence.
 
-mod annex_d_mac;
-mod ch2_aps;
-mod ch3_nwk;
-mod ch4_security;
+mod bdb_13_0402;
 mod persist_snapshot;
+mod spinel_rcp;
+mod zcl_07_5123;
 mod zgp_14_0563;
+mod zigbee_pro_05_3474;
 
 use alloc::collections::{BTreeSet, VecDeque};
-use alloc::vec;
 use alloc::vec::Vec;
 
 use ieee802154_core::aes_ccm::Aes128;
-use ieee802154_core::frame::{
-    build_frame, parse_frame, Addr, AddrMode, FrameBuilder, FrameControl, FrameError, FrameType,
-    FrameVersion, MAX_PSDU_LEN,
-};
-use ieee802154_core::spinel::{
-    decode_spinel_frame, encode_spinel_frame, Iid, SpinelCmd, SpinelError, SpinelFrame,
-    SpinelHeader, SpinelProp,
-};
+use ieee802154_core::frame::{parse_frame, FrameError, FrameType, MAX_PSDU_LEN};
+use ieee802154_core::spinel::{Iid, SpinelCmd, SpinelError, SpinelProp};
 use zeroize::Zeroize;
 
-use self::annex_d_mac::IndirectTxEntry;
-use self::ch3_nwk::routing::{lqi_to_link_cost, RouteDiscoveryTable};
-use self::ch4_security::{TclkDiagEvent, TCLK_DIAG_RING_CAP};
+use self::bdb_13_0402::sec10_tclk::{TclkDiagEvent, TCLK_DIAG_RING_CAP};
+use self::zigbee_pro_05_3474::annex_d_mac::IndirectTxEntry;
+use self::zigbee_pro_05_3474::ch3_nwk::routing::{lqi_to_link_cost, RouteDiscoveryTable};
 use crate::aps_zcl::{
     build_zdo_mgmt_permit_joining_req, ApsDeliveryMode, ApsDupTable, ApsHeader, ApsZclError,
     AttributeReport, DeviceAnnce, ReadAttributeStatusRecord, UpdateDeviceCommand, APS_DUP_TTL_US,
@@ -45,9 +38,7 @@ use crate::nwk::{
     is_green_power_nwk_fcf, is_interpan_nwk_fcf, NeighborEntry, NeighborTable, NwkError,
     SourceRouteCache, ZigbeeBeaconPayload, MAX_END_DEVICE_CHILDREN, NWK_BROADCAST_ROUTERS,
 };
-use crate::storm_shaper::{
-    CoalescedZclCmd, HostScheduledTx, StormShaper, StormShaperConfig, StormShaperStats,
-};
+use crate::storm_shaper::{HostScheduledTx, StormShaper, StormShaperConfig, StormShaperStats};
 
 /// IEEE 802.15.4 MAC Command ID for Association Request (`0x01`).
 pub const MAC_CMD_ASSOCIATION_REQUEST: u8 = 0x01;
@@ -988,88 +979,6 @@ impl ZigbeeHost {
         self.shaper.in_flight_count()
     }
 
-    /// Emit Spinel `IID 1` (`Iid::Zigbee`) configuration frames for initializing the RCP:
-    /// `PhyChan`, `Mac154PanId`, `Mac154Saddr`, `Mac154Laddr`, `MaxChildren`, and
-    /// `MacSrcMatchEnabled` (`[1]`).
-    pub fn init_spinel_frames(&mut self) -> Vec<Vec<u8>> {
-        let pan = self.config.pan_id.to_le_bytes();
-        let saddr = COORDINATOR_SHORT_ADDR.to_le_bytes();
-        let laddr = self.config.ext_addr.to_be_bytes();
-        let chan = [self.config.channel];
-        let max_children = [self.config.max_end_device_children];
-        let src_match_enabled = [1u8];
-
-        vec![
-            self.encode_spinel_set(SpinelProp::PhyChan, &chan),
-            self.encode_spinel_set(SpinelProp::Mac154PanId, &pan),
-            self.encode_spinel_set(SpinelProp::Mac154Saddr, &saddr),
-            self.encode_spinel_set(SpinelProp::Mac154Laddr, &laddr),
-            self.encode_spinel_set(SpinelProp::MaxChildren, &max_children),
-            self.encode_spinel_set(SpinelProp::MacSrcMatchEnabled, &src_match_enabled),
-        ]
-    }
-
-    /// Register a Zigbee Group and its member short addresses for automatic burst coalescing.
-    pub fn register_group(&mut self, group_id: u16, members: impl IntoIterator<Item = u16>) {
-        self.shaper.register_group(group_id, members);
-    }
-
-    /// Record a light's known On/Off state for redundant command deduplication.
-    pub fn update_light_state(&mut self, short_addr: u16, on: bool) {
-        self.shaper.update_light_state(short_addr, on);
-    }
-
-    /// Record a light's known On/Off state with an explicit timestamp for TTL-bounded dedup.
-    pub fn update_light_state_at(&mut self, short_addr: u16, on: bool, now_us: u64) {
-        self.shaper.update_light_state_at(short_addr, on, now_us);
-    }
-
-    /// Evict a light's cached On/Off state so the next command is never deduplicated.
-    pub fn invalidate_light_state(&mut self, short_addr: u16) {
-        self.shaper.invalidate_light_state(short_addr);
-    }
-
-    /// Configure the deduplication state cache TTL in microseconds (`0` disables dedup).
-    pub fn set_state_ttl_us(&mut self, ttl_us: u64) {
-        self.shaper.set_state_ttl_us(ttl_us);
-    }
-
-    /// Enable or disable the optional post-Groupcast staggered unicast verification sweep.
-    pub fn set_verification_sweep(&mut self, enabled: bool, delay_us: u64, stagger_us: u64) {
-        self.shaper
-            .set_verification_sweep(enabled, delay_us, stagger_us);
-    }
-
-    /// Return the number of unconfirmed post-Groupcast verification probes tracked by the shaper.
-    pub fn pending_verifications(&self) -> usize {
-        self.shaper.pending_verifications()
-    }
-
-    /// Report an observed On/Off state for `short_addr`, resolving any pending Groupcast
-    /// verification (or enqueuing a corrective unicast retry on mismatch).
-    pub fn confirm_light_state(&mut self, short_addr: u16, actual_on: bool, now_us: u64) {
-        self.shaper
-            .confirm_light_state(short_addr, actual_on, now_us);
-    }
-
-    /// High-level API: command a light's `OnOff` state through the storm shaper & coalescer.
-    pub fn command_light_on_off(&mut self, short_addr: u16, on: bool, now_us: u64) -> bool {
-        self.shaper.enqueue_light_on_off(short_addr, on, now_us)
-    }
-
-    /// High-level API: command a light's Level (`0x0008`) or Color (`0x0300`) cluster through
-    /// the StormShaper full-group coalescer.
-    pub fn command_light_zcl(
-        &mut self,
-        short_addr: u16,
-        src_ep: u8,
-        cmd: CoalescedZclCmd,
-        now_us: u64,
-    ) -> bool {
-        self.shaper
-            .enqueue_light_zcl(short_addr, src_ep, cmd, now_us)
-    }
-
     /// Advance the host state machine to `now_us` and emit all ready Spinel `IID 1` frames
     /// to `emit`, using a stack `[u8; 3 + MAX_PSDU_LEN]` buffer to avoid per-frame heap
     /// allocations on scheduled TX paths.
@@ -1184,27 +1093,6 @@ impl ZigbeeHost {
         let mut frames = Vec::new();
         self.tick_with(now_us, |frame| frames.push(frame.to_vec()));
         frames
-    }
-
-    /// Ingest an incoming Spinel `IID 1` frame from the RCP / bridge.
-    pub fn handle_spinel_rx(
-        &mut self,
-        raw_spinel: &[u8],
-        now_us: u64,
-    ) -> Result<HostEvent, HostError> {
-        self.last_tick_us = self.last_tick_us.max(now_us);
-        let sp = decode_spinel_frame(raw_spinel)?;
-        if sp.header.iid != Iid::Zigbee {
-            return Err(HostError::WrongIid(sp.header.iid));
-        }
-        if sp.prop != Some(SpinelProp::StreamRaw) {
-            return Ok(HostEvent::SpinelControl {
-                cmd: sp.cmd,
-                prop: sp.prop,
-            });
-        }
-        self.handle_mac_psdu_rx_inner(sp.payload, None, now_us, false, false)
-            .map(|(ev, _)| ev)
     }
 
     /// Ingest an incoming IEEE 802.15.4 MAC PSDU (with optional radio `rx_lqi`) in a single
@@ -1348,113 +1236,6 @@ impl ZigbeeHost {
             }
         }
         None
-    }
-
-    /// Encode an IEEE 802.15.4 Data frame directly into a Spinel `IID 1` `PropValueSet(StreamRaw)`
-    /// slice `out`, returning the total Spinel frame length written without heap allocation.
-    fn wrap_mac_data_spinel_into(
-        &mut self,
-        mac_dst: u16,
-        ack_request: bool,
-        nwk_frame: &[u8],
-        out: &mut [u8],
-    ) -> Result<usize, HostError> {
-        // MAC header (FCF 2 + seq 1 + dst_pan 2 + dst_short 2 + src_short 2 = 9) + FCS (2) = 11.
-        let psdu_cap = nwk_frame.len() + 11;
-        if psdu_cap > MAX_PSDU_LEN || out.len() < 3 + psdu_cap {
-            return Err(HostError::Frame(FrameError::BufferTooSmall));
-        }
-        let ack_request = ack_request && mac_dst < 0xFFF8;
-        let tid = self.alloc_spinel_tid();
-        let mac_seq = self.alloc_mac_seq();
-        let frame_pending = self
-            .short_to_ieee
-            .get(&mac_dst)
-            .or_else(|| self.rejoin_poll_aliases.get(&mac_dst))
-            .is_some_and(|ieee| self.indirect_tx_len(*ieee) > 0);
-        let builder = FrameBuilder {
-            fcf: FrameControl {
-                frame_type: FrameType::Data,
-                security_enabled: false,
-                frame_pending,
-                ack_request,
-                pan_id_compression: true,
-                seq_num_suppression: false,
-                ie_present: false,
-                dst_addr_mode: AddrMode::Short,
-                frame_version: FrameVersion::Ieee2003,
-                src_addr_mode: AddrMode::Short,
-            },
-            seq_num: Some(mac_seq),
-            dst_pan_id: Some(self.config.pan_id),
-            dst_addr: Addr::Short(mac_dst),
-            src_pan_id: None,
-            src_addr: Addr::Short(COORDINATOR_SHORT_ADDR),
-            aux_security: None,
-            header_ies: &[],
-            payload: nwk_frame,
-        };
-        // Spinel header (1B) + PropValueSet (1B: 3) + StreamRaw (1B: 113) = 3B prefix.
-        out[0] = SpinelHeader::new(Iid::Zigbee, tid).to_byte();
-        out[1] = SpinelCmd::PropValueSet as u8;
-        out[2] = SpinelProp::StreamRaw.to_u32() as u8;
-        let psdu_len = build_frame(&builder, &mut out[3..])?;
-        Ok(3 + psdu_len)
-    }
-
-    /// Encode an IEEE 802.15.4 Data frame directly into a Spinel `IID 1` `PropValueSet(StreamRaw)`
-    /// `Vec<u8>`, avoiding an intermediate `psdu` stack buffer and copy.
-    fn wrap_mac_data_spinel(
-        &mut self,
-        mac_dst: u16,
-        ack_request: bool,
-        nwk_frame: &[u8],
-    ) -> Result<Vec<u8>, HostError> {
-        let psdu_cap = nwk_frame.len() + 11;
-        if psdu_cap > MAX_PSDU_LEN {
-            return Err(HostError::Frame(FrameError::BufferTooSmall));
-        }
-        let mut out = vec![0u8; 3 + psdu_cap];
-        let len = self.wrap_mac_data_spinel_into(mac_dst, ack_request, nwk_frame, &mut out)?;
-        out.truncate(len);
-        Ok(out)
-    }
-
-    fn encode_spinel_cmd(&mut self, cmd: SpinelCmd, prop: SpinelProp, payload: &[u8]) -> Vec<u8> {
-        let tid = self.alloc_spinel_tid();
-        let frame = SpinelFrame {
-            header: SpinelHeader::new(Iid::Zigbee, tid),
-            cmd,
-            prop: Some(prop),
-            payload,
-        };
-        let mut out = vec![0u8; payload.len() + 16];
-        let Ok(len) = encode_spinel_frame(&frame, &mut out) else {
-            panic!("spinel buffer sized");
-        };
-        out.truncate(len);
-        out
-    }
-
-    #[inline]
-    fn encode_spinel_set(&mut self, prop: SpinelProp, payload: &[u8]) -> Vec<u8> {
-        self.encode_spinel_cmd(SpinelCmd::PropValueSet, prop, payload)
-    }
-
-    #[inline]
-    fn encode_spinel_insert(&mut self, prop: SpinelProp, payload: &[u8]) -> Vec<u8> {
-        self.encode_spinel_cmd(SpinelCmd::PropValueInsert, prop, payload)
-    }
-
-    #[inline]
-    fn encode_spinel_remove(&mut self, prop: SpinelProp, payload: &[u8]) -> Vec<u8> {
-        self.encode_spinel_cmd(SpinelCmd::PropValueRemove, prop, payload)
-    }
-
-    fn alloc_spinel_tid(&mut self) -> u8 {
-        let t = self.spinel_tid;
-        self.spinel_tid = (self.spinel_tid % 15) + 1;
-        t
     }
 
     fn alloc_mac_seq(&mut self) -> u8 {
