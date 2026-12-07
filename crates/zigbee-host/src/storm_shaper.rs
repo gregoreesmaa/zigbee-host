@@ -103,6 +103,8 @@ pub struct UnicastTx {
     pub cluster_id: u16,
     pub profile_id: u16,
     pub aps_counter: u8,
+    pub ack_request: bool,
+    pub radius: u8,
     pub payload: Vec<u8>,
     pub retries: u8,
     pub last_tx_us: u64,
@@ -173,9 +175,15 @@ pub(crate) enum HostScheduledTx {
         dst_addr: u16,
         aps_counter: u8,
     },
+    UnicastNoAck(UnicastTx),
     Broadcast(BroadcastTx),
     /// Trigger source-route failover for `dst_addr` (on APS retry >= 2 or TX exhaustion).
     RouteFailover(u16),
+    /// Unicast exhausted all APS ACK retries (`ZApsNoAck`).
+    ApsTxFailed {
+        dst_addr: u16,
+        aps_counter: u8,
+    },
 }
 
 trait ScheduledSink {
@@ -183,7 +191,9 @@ trait ScheduledSink {
     fn push_groupcast_zcl(&mut self, group_id: u16, src_ep: u8, cmd: CoalescedZclCmd);
     fn push_broadcast(&mut self, tx: BroadcastTx);
     fn push_unicast_retry(&mut self, tx: &UnicastTx);
+    fn push_unicast_no_ack(&mut self, tx: UnicastTx);
     fn on_route_failover(&mut self, dst_addr: u16);
+    fn on_aps_tx_failed(&mut self, dst_addr: u16, aps_counter: u8);
     fn insert_and_push_unicast(
         &mut self,
         in_flight: &mut FxHashMap<(u16, u8), UnicastTx>,
@@ -217,7 +227,15 @@ impl ScheduledSink for Vec<ScheduledTx> {
     }
 
     #[inline]
+    fn push_unicast_no_ack(&mut self, tx: UnicastTx) {
+        self.push(ScheduledTx::Unicast(tx));
+    }
+
+    #[inline]
     fn on_route_failover(&mut self, _dst_addr: u16) {}
+
+    #[inline]
+    fn on_aps_tx_failed(&mut self, _dst_addr: u16, _aps_counter: u8) {}
 
     #[inline]
     fn insert_and_push_unicast(
@@ -259,8 +277,21 @@ impl ScheduledSink for Vec<HostScheduledTx> {
     }
 
     #[inline]
+    fn push_unicast_no_ack(&mut self, tx: UnicastTx) {
+        self.push(HostScheduledTx::UnicastNoAck(tx));
+    }
+
+    #[inline]
     fn on_route_failover(&mut self, dst_addr: u16) {
         self.push(HostScheduledTx::RouteFailover(dst_addr));
+    }
+
+    #[inline]
+    fn on_aps_tx_failed(&mut self, dst_addr: u16, aps_counter: u8) {
+        self.push(HostScheduledTx::ApsTxFailed {
+            dst_addr,
+            aps_counter,
+        });
     }
 
     #[inline]
@@ -1352,6 +1383,27 @@ impl StormShaper {
         profile_id: u16,
         payload: Vec<u8>,
     ) -> bool {
+        self.enqueue_unicast_with_options(
+            dst_addr, dst_ep, src_ep, cluster_id, profile_id, true, 30, payload,
+        )
+        .is_some()
+    }
+
+    /// Enqueue an APS unicast frame with explicit `ack_request` and NWK `radius` options,
+    /// returning the assigned `aps_counter` on success or `None` on queue-full backpressure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_unicast_with_options(
+        &mut self,
+        dst_addr: u16,
+        dst_ep: u8,
+        src_ep: u8,
+        cluster_id: u16,
+        profile_id: u16,
+        ack_request: bool,
+        radius: u8,
+        payload: Vec<u8>,
+    ) -> Option<u8> {
+        let effective_radius = if radius == 0 { 30 } else { radius };
         let is_zdo = profile_id == PROFILE_ZDO || dst_ep == 0;
         let can_supersede = !is_zdo && Self::is_coalesceable_actuator_zcl(cluster_id, &payload);
         if can_supersede {
@@ -1364,7 +1416,7 @@ impl StormShaper {
                     && Self::is_coalesceable_actuator_zcl(u.cluster_id, &u.payload)
             });
             if existing_idx.is_none() && self.unicast_queue.len() >= self.config.max_unicast_queue {
-                return false;
+                return None;
             }
             // Supersede any un-ACKed in-flight actuator command to the same tuple so stale
             // retries cannot rubber-band sliders or reverse newer commands.
@@ -1388,13 +1440,15 @@ impl StormShaper {
             // Deduplicate against queued (untransmitted) actuator unicast to the same tuple.
             if let Some(idx) = existing_idx {
                 self.unicast_queue[idx].payload = payload;
+                self.unicast_queue[idx].ack_request = ack_request;
+                self.unicast_queue[idx].radius = effective_radius;
                 self.stats.deduped_commands += 1;
-                return true;
+                return Some(self.unicast_queue[idx].aps_counter);
             }
         }
 
         if self.unicast_queue.len() >= self.config.max_unicast_queue {
-            return false;
+            return None;
         }
         let aps_counter = self.alloc_aps_counter();
         self.unicast_queue.push_back(UnicastTx {
@@ -1404,11 +1458,13 @@ impl StormShaper {
             cluster_id,
             profile_id,
             aps_counter,
+            ack_request,
+            radius: effective_radius,
             payload,
             retries: 0,
             last_tx_us: 0,
         });
-        true
+        Some(aps_counter)
     }
 
     #[inline]
@@ -2154,6 +2210,7 @@ impl StormShaper {
                     } else {
                         stats.aps_tx_failures += 1;
                         out.on_route_failover(tx.dst_addr);
+                        out.on_aps_tx_failed(tx.dst_addr, tx.aps_counter);
                         if tx.cluster_id == CLUSTER_ON_OFF
                             && tx.dst_ep == 1
                             && !pending_verifications.is_empty()
@@ -2280,10 +2337,14 @@ impl StormShaper {
                 tx.last_tx_us = now_us;
                 self.last_unicast_tx_us = Some(now_us);
                 self.stats.unicasts_sent += 1;
-                self.next_in_flight_timeout_us = self
-                    .next_in_flight_timeout_us
-                    .min(now_us.saturating_add(self.config.aps_ack_timeout_us));
-                out.insert_and_push_unicast(&mut self.in_flight, tx);
+                if tx.ack_request {
+                    self.next_in_flight_timeout_us = self
+                        .next_in_flight_timeout_us
+                        .min(now_us.saturating_add(self.config.aps_ack_timeout_us));
+                    out.insert_and_push_unicast(&mut self.in_flight, tx);
+                } else {
+                    out.push_unicast_no_ack(tx);
+                }
             } else if has_due_verification {
                 let mut best_idx: Option<usize> = None;
                 for (i, v) in self.pending_verifications.iter().enumerate() {
@@ -2318,6 +2379,8 @@ impl StormShaper {
                         cluster_id: CLUSTER_ON_OFF,
                         profile_id: PROFILE_HA,
                         aps_counter,
+                        ack_request: true,
+                        radius: 30,
                         payload,
                         retries: 0,
                         last_tx_us: now_us,

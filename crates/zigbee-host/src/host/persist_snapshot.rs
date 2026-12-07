@@ -81,6 +81,26 @@ impl ZigbeeHost {
             .map(|(&ieee, rec)| (rec.short_addr, ieee, rec.link_key.as_ref()))
     }
 
+    /// Export the `index`-th live direct end-device child `(short_addr, addr_mgr_idx, rx_on_when_idle)`
+    /// for Z-Stack `EX_DEVICE_LIST` (`0x0003`) backup export, where `addr_mgr_idx` matches the
+    /// device's position in [`Self::export_device_entries`].
+    pub fn export_direct_end_device_entry(&self, index: usize) -> Option<(u16, u16, bool)> {
+        self.export_device_entries()
+            .enumerate()
+            .filter_map(|(ami_idx, (short_addr, ieee, _))| {
+                if short_addr != COORDINATOR_SHORT_ADDR
+                    && short_addr < 0xFFF8
+                    && self.end_device_children.contains(&ieee)
+                {
+                    let rx_on_when_idle = !self.sleepy_neighbors.contains(&short_addr);
+                    Some((short_addr, ami_idx as u16, rx_on_when_idle))
+                } else {
+                    None
+                }
+            })
+            .nth(index)
+    }
+
     /// Export all per-device incoming NWK security frame counters `(source_ieee, frame_counter)`
     /// for NV persistence across coordinator restarts (sorted by IEEE address).
     pub fn export_incoming_frame_counters(&self) -> Vec<(u64, u32)> {

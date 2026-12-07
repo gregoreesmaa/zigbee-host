@@ -281,6 +281,10 @@ impl<N: NvStore> ZigbeeNcp<N> {
             dst_endpoint: ENDPOINT_GREEN_POWER,
             group_id: 0x0000,
             was_broadcast: false,
+            aps_counter: zcl_buf[1],
+            radius: 30,
+            security_use: false,
+            mac_src_addr: COORD_SHORT_ADDR,
             raw_zcl: Vec::new(),
         };
         self.emit_af_incoming(

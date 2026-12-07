@@ -35,6 +35,7 @@ pub enum ZnpStatus {
     MemError = 0x10,
     BufferFull = 0x11,
     UnsupportedMode = 0x12,
+    ApsNoAck = 0xB7,
     DuplicateEntry = 0xB8,
     NwkNoRoute = 0xCD,
     MacNoAck = 0xE9,
@@ -125,8 +126,10 @@ pub mod zdo_cmd {
     pub const NWK_ADDR_REQ: u8 = 0x00;
     pub const IEEE_ADDR_REQ: u8 = 0x01;
     pub const NODE_DESC_REQ: u8 = 0x02;
+    pub const POWER_DESC_REQ: u8 = 0x03;
     pub const SIMPLE_DESC_REQ: u8 = 0x04;
     pub const ACTIVE_EP_REQ: u8 = 0x05;
+    pub const MATCH_DESC_REQ: u8 = 0x06;
     pub const BIND_REQ: u8 = 0x21;
     pub const UNBIND_REQ: u8 = 0x22;
     pub const MGMT_LQI_REQ: u8 = 0x31;
@@ -134,7 +137,9 @@ pub mod zdo_cmd {
     pub const MGMT_BIND_REQ: u8 = 0x33;
     pub const MGMT_LEAVE_REQ: u8 = 0x34;
     pub const MGMT_PERMIT_JOIN_REQ: u8 = 0x36;
+    pub const MGMT_NWK_UPDATE_REQ: u8 = 0x37;
     pub const MSG_CB_REGISTER: u8 = 0x3E;
+    pub const MSG_CB_REMOVE: u8 = 0x3F;
     pub const STARTUP_FROM_APP: u8 = 0x40;
     pub const EXT_ROUTE_DISC: u8 = 0x45;
     pub const EXT_ROUTE_CHECK: u8 = 0x46;

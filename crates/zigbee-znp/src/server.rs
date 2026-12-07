@@ -1778,6 +1778,146 @@ impl<N: NvStore> ZnpServer<N> {
                     });
                 }
             }
+            zdo_cmd::POWER_DESC_REQ => {
+                if frame.payload.len() < 4 {
+                    emit_status_srsp(
+                        MtSubsys::Zdo,
+                        zdo_cmd::POWER_DESC_REQ,
+                        ZnpStatus::InvalidParam.as_u8(),
+                        on_response,
+                    );
+                    return;
+                }
+                emit_status_srsp(
+                    MtSubsys::Zdo,
+                    zdo_cmd::POWER_DESC_REQ,
+                    ZnpStatus::Success.as_u8(),
+                    on_response,
+                );
+                let dst_addr = u16::from_le_bytes([frame.payload[0], frame.payload[1]]);
+                if dst_addr == self.short_addr {
+                    // SWRA198 §3.12.2.4: [SrcAddr(2), Status(1), NwkAddr(2), PowerDesc(2)]
+                    // PowerDesc = 0xC110 (constant mains power, receiver on when idle, full level).
+                    let mut p = [0u8; 7];
+                    p[0..2].copy_from_slice(&self.short_addr.to_le_bytes());
+                    p[2] = ZnpStatus::Success.as_u8();
+                    p[3..5].copy_from_slice(&self.short_addr.to_le_bytes());
+                    p[5..7].copy_from_slice(&0xC110u16.to_le_bytes());
+                    on_response(MtFrameRef::areq(MtSubsys::Zdo, zdo_cmd::POWER_DESC_RSP, &p));
+                } else {
+                    on_action(ZnpActionRef::SendZdo {
+                        cluster_id: u16::from(frame.cmd1),
+                        payload: frame.payload,
+                    });
+                }
+            }
+            zdo_cmd::MATCH_DESC_REQ => {
+                if frame.payload.len() < 8 {
+                    emit_status_srsp(
+                        MtSubsys::Zdo,
+                        zdo_cmd::MATCH_DESC_REQ,
+                        ZnpStatus::InvalidParam.as_u8(),
+                        on_response,
+                    );
+                    return;
+                }
+                let num_in = usize::from(frame.payload[6]);
+                let out_cnt_off = 7 + num_in * 2;
+                let Some(&num_out_u8) = frame.payload.get(out_cnt_off) else {
+                    emit_status_srsp(
+                        MtSubsys::Zdo,
+                        zdo_cmd::MATCH_DESC_REQ,
+                        ZnpStatus::InvalidParam.as_u8(),
+                        on_response,
+                    );
+                    return;
+                };
+                let num_out = usize::from(num_out_u8);
+                let total_req_len = out_cnt_off + 1 + num_out * 2;
+                if frame.payload.len() < total_req_len {
+                    emit_status_srsp(
+                        MtSubsys::Zdo,
+                        zdo_cmd::MATCH_DESC_REQ,
+                        ZnpStatus::InvalidParam.as_u8(),
+                        on_response,
+                    );
+                    return;
+                }
+                emit_status_srsp(
+                    MtSubsys::Zdo,
+                    zdo_cmd::MATCH_DESC_REQ,
+                    ZnpStatus::Success.as_u8(),
+                    on_response,
+                );
+                let dst_addr = u16::from_le_bytes([frame.payload[0], frame.payload[1]]);
+                if dst_addr == self.short_addr {
+                    let profile_id = u16::from_le_bytes([frame.payload[4], frame.payload[5]]);
+                    let in_bytes = &frame.payload[7..out_cnt_off];
+                    let out_bytes = &frame.payload[out_cnt_off + 1..total_req_len];
+                    let mut p = [0u8; MAX_PAYLOAD_LEN];
+                    p[0..2].copy_from_slice(&self.short_addr.to_le_bytes());
+                    p[2] = ZnpStatus::Success.as_u8();
+                    p[3..5].copy_from_slice(&self.short_addr.to_le_bytes());
+                    let mut count = 0usize;
+                    let max_eps = MAX_PAYLOAD_LEN - 6;
+                    for ep in self.endpoints.values() {
+                        if count >= max_eps {
+                            break;
+                        }
+                        if ep.app_prof_id != profile_id && profile_id != 0xFFFF {
+                            continue;
+                        }
+                        let in_match = in_bytes
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .any(|&c| ep.in_clusters.contains(&u16::from_le_bytes(c)));
+                        let out_match = out_bytes
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .any(|&c| ep.out_clusters.contains(&u16::from_le_bytes(c)));
+                        if in_match || out_match {
+                            p[6 + count] = ep.endpoint;
+                            count += 1;
+                        }
+                    }
+                    p[5] = count as u8;
+                    on_response(MtFrameRef::areq(
+                        MtSubsys::Zdo,
+                        zdo_cmd::MATCH_DESC_RSP,
+                        &p[..6 + count],
+                    ));
+                } else {
+                    on_action(ZnpActionRef::SendZdo {
+                        cluster_id: u16::from(frame.cmd1),
+                        payload: frame.payload,
+                    });
+                }
+            }
+            zdo_cmd::MGMT_NWK_UPDATE_REQ => {
+                // SWRA198 §3.12.1.23 (pp. 140–141): 11-byte payload maps to Zigbee PRO
+                // §2.4.3.3.9 OTA cluster 0x0038 (`Mgmt_NWK_Update_req`), NOT 0x0037.
+                if frame.payload.len() < 11 {
+                    emit_status_srsp(
+                        MtSubsys::Zdo,
+                        zdo_cmd::MGMT_NWK_UPDATE_REQ,
+                        ZnpStatus::InvalidParam.as_u8(),
+                        on_response,
+                    );
+                    return;
+                }
+                emit_status_srsp(
+                    MtSubsys::Zdo,
+                    zdo_cmd::MGMT_NWK_UPDATE_REQ,
+                    ZnpStatus::Success.as_u8(),
+                    on_response,
+                );
+                on_action(ZnpActionRef::SendZdo {
+                    cluster_id: 0x0038,
+                    payload: frame.payload,
+                });
+            }
             zdo_cmd::NWK_ADDR_REQ
             | zdo_cmd::IEEE_ADDR_REQ
             | zdo_cmd::BIND_REQ
@@ -1929,6 +2069,24 @@ impl<N: NvStore> ZnpServer<N> {
                     emit_status_srsp(
                         MtSubsys::Zdo,
                         zdo_cmd::MSG_CB_REGISTER,
+                        ZnpStatus::InvalidParam.as_u8(),
+                        on_response,
+                    );
+                }
+            },
+            zdo_cmd::MSG_CB_REMOVE => match ZdoMsgCbRegisterReq::decode(frame.payload) {
+                Ok(req) => {
+                    let status = if self.zdo_callbacks.remove(&req.cluster_id) {
+                        ZnpStatus::Success.as_u8()
+                    } else {
+                        ZnpStatus::Failure.as_u8()
+                    };
+                    emit_status_srsp(MtSubsys::Zdo, zdo_cmd::MSG_CB_REMOVE, status, on_response);
+                }
+                Err(_) => {
+                    emit_status_srsp(
+                        MtSubsys::Zdo,
+                        zdo_cmd::MSG_CB_REMOVE,
                         ZnpStatus::InvalidParam.as_u8(),
                         on_response,
                     );

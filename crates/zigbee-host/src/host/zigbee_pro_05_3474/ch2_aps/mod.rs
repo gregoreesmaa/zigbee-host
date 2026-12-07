@@ -181,6 +181,32 @@ impl ZigbeeHost {
             .enqueue_unicast(dst_addr, dst_ep, src_ep, cluster_id, profile_id, payload)
     }
 
+    /// Enqueue an APS unicast frame with explicit `ack_request` and NWK `radius` options,
+    /// returning `Some(aps_counter)` on success or `None` when the unicast queue is full.
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_unicast_with_options(
+        &mut self,
+        dst_addr: u16,
+        dst_ep: u8,
+        src_ep: u8,
+        cluster_id: u16,
+        profile_id: u16,
+        ack_request: bool,
+        radius: u8,
+        payload: Vec<u8>,
+    ) -> Option<u8> {
+        self.shaper.enqueue_unicast_with_options(
+            dst_addr,
+            dst_ep,
+            src_ep,
+            cluster_id,
+            profile_id,
+            ack_request,
+            radius,
+            payload,
+        )
+    }
+
     /// Enqueue an arbitrary ZCL unicast command through the paced unicast queue.
     pub fn command_unicast_zcl(
         &mut self,
@@ -271,15 +297,26 @@ impl ZigbeeHost {
 
     #[inline]
     pub(in crate::host) fn build_rx_aps_meta(
+        &self,
         nwk_header: &NwkHeader,
+        mac_src: Addr,
         aps: &ApsHeader,
         raw_zcl: Vec<u8>,
     ) -> RxApsMeta {
+        let mac_src_addr = match mac_src {
+            Addr::Short(s) => s,
+            Addr::Extended(e) => self.ieee_to_short(e).unwrap_or(nwk_header.src_addr),
+            Addr::None => nwk_header.src_addr,
+        };
         RxApsMeta {
             dst_endpoint: aps.dst_endpoint.unwrap_or(1),
             group_id: aps.group_id.unwrap_or(0x0000),
             was_broadcast: nwk_header.dst_addr >= 0xFFF8
                 || aps.delivery_mode == ApsDeliveryMode::Broadcast,
+            aps_counter: aps.aps_counter,
+            radius: nwk_header.radius,
+            security_use: aps.security,
+            mac_src_addr,
             raw_zcl,
         }
     }
@@ -343,7 +380,12 @@ impl ZigbeeHost {
                                     });
                                 }
                                 let meta = capture_meta.then(|| {
-                                    Self::build_rx_aps_meta(nwk_header, aps, aps_payload.to_vec())
+                                    self.build_rx_aps_meta(
+                                        nwk_header,
+                                        mac_src,
+                                        aps,
+                                        aps_payload.to_vec(),
+                                    )
                                 });
                                 return Ok((
                                     HostEvent::AttributeReports {
@@ -379,7 +421,12 @@ impl ZigbeeHost {
                                     });
                                 }
                                 let meta = capture_meta.then(|| {
-                                    Self::build_rx_aps_meta(nwk_header, aps, aps_payload.to_vec())
+                                    self.build_rx_aps_meta(
+                                        nwk_header,
+                                        mac_src,
+                                        aps,
+                                        aps_payload.to_vec(),
+                                    )
                                 });
                                 return Ok((
                                     HostEvent::ReadAttributesResponse {
@@ -408,7 +455,8 @@ impl ZigbeeHost {
             }
         }
 
-        let meta = capture_meta.then(|| Self::build_rx_aps_meta(nwk_header, aps, Vec::new()));
+        let meta =
+            capture_meta.then(|| self.build_rx_aps_meta(nwk_header, mac_src, aps, Vec::new()));
         Ok((
             HostEvent::ZclFrame {
                 src_addr,
@@ -507,11 +555,26 @@ impl ZigbeeHost {
         aps_counter: u8,
         out: &mut [u8],
     ) -> Result<usize, HostError> {
-        let Some(tx) = self.shaper.get_in_flight(dst_addr, aps_counter) else {
+        let Some(tx) = self.shaper.get_in_flight(dst_addr, aps_counter).cloned() else {
             return Err(HostError::Frame(FrameError::TooShort));
         };
-        let mut aps_hdr =
-            ApsHeader::unicast_ha(tx.dst_ep, tx.src_ep, tx.cluster_id, tx.aps_counter, true);
+        self.build_unicast_tx_spinel_into(&tx, out)
+    }
+
+    #[inline(never)]
+    pub(in crate::host) fn build_unicast_tx_spinel_into(
+        &mut self,
+        tx: &crate::storm_shaper::UnicastTx,
+        out: &mut [u8],
+    ) -> Result<usize, HostError> {
+        let dst_addr = tx.dst_addr;
+        let mut aps_hdr = ApsHeader::unicast_ha(
+            tx.dst_ep,
+            tx.src_ep,
+            tx.cluster_id,
+            tx.aps_counter,
+            tx.ack_request,
+        );
         aps_hdr.profile_id = Some(tx.profile_id);
         let mut aps_hdr_buf = [0u8; 9];
         let aps_len = aps_hdr.try_encode_into(&mut aps_hdr_buf)?;
@@ -542,7 +605,7 @@ impl ZigbeeHost {
             frame_ctrl: nwk_fcf,
             dst_addr,
             src_addr: COORDINATOR_SHORT_ADDR,
-            radius: 30,
+            radius: if tx.radius == 0 { 30 } else { tx.radius },
             seq_num: nwk_seq,
             dst_ieee: None,
             src_ieee: None,

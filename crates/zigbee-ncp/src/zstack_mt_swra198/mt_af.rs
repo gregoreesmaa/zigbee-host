@@ -43,11 +43,34 @@ impl<N: NvStore> ZigbeeNcp<N> {
         now_us: u64,
         aps_meta: Option<&RxApsMeta>,
     ) {
-        let (dst_endpoint, group_id, was_broadcast) = match aps_meta {
-            Some(m) => (m.dst_endpoint, m.group_id, u8::from(m.was_broadcast)),
-            None => (1, 0x0000, 0),
+        let (
+            dst_endpoint,
+            group_id,
+            was_broadcast,
+            trans_seq_num,
+            security_use,
+            mac_src_addr,
+            msg_result_radius,
+        ) = match aps_meta {
+            Some(m) => (
+                m.dst_endpoint,
+                m.group_id,
+                u8::from(m.was_broadcast),
+                m.aps_counter,
+                u8::from(m.security_use),
+                m.mac_src_addr,
+                m.radius,
+            ),
+            None => (
+                1,
+                0x0000,
+                0,
+                data.get(1).copied().unwrap_or(0),
+                1,
+                src_addr,
+                30,
+            ),
         };
-        let tsn = data.get(1).copied().unwrap_or(0);
         let msg = AfIncomingMsgRef {
             group_id,
             cluster_id,
@@ -56,12 +79,12 @@ impl<N: NvStore> ZigbeeNcp<N> {
             dst_endpoint,
             was_broadcast,
             link_quality,
-            security_use: 1,
+            security_use,
             timestamp: (now_us / 1_000) as u32,
-            trans_seq_num: tsn,
+            trans_seq_num,
             data,
-            mac_src_addr: Some(src_addr),
-            msg_result_radius: Some(30),
+            mac_src_addr: Some(mac_src_addr),
+            msg_result_radius: Some(msg_result_radius),
         };
         self.push_znp_frame_with(
             MtCmdType::Areq,
@@ -169,10 +192,11 @@ pub(crate) fn handle_send_af_data(
     registered_profile_id: Option<u16>,
     req: AfSendRequestRef<'_>,
     now_us: u64,
-) -> (u8, bool) {
+) -> (u8, bool, Option<(u16, u8)>) {
+    const AF_OPT_ACK_REQUEST: u8 = 0x10;
     let interpan_active = interpan_channel.is_some();
     let Some(host) = host else {
-        return (ZnpStatus::Failure.as_u8(), false);
+        return (ZnpStatus::Failure.as_u8(), false, None);
     };
 
     // Inter-PAN / Touchlink TX (13-0402 §10.2.1): matches TI Z-Stack's
@@ -212,11 +236,11 @@ pub(crate) fn handle_send_af_data(
             }
             Err(_) => ZnpStatus::BufferFull.as_u8(),
         };
-        return (status, false);
+        return (status, false, None);
     }
 
     if fc_persist_blocked {
-        return (ZnpStatus::Failure.as_u8(), false);
+        return (ZnpStatus::Failure.as_u8(), false, None);
     }
 
     // Green Power (14-0563 §A.1.1): EP 242 / cluster 0x0021 frames MUST be sent
@@ -245,12 +269,13 @@ pub(crate) fn handle_send_af_data(
         let dst_ieee = u64::from_le_bytes(req.dst_addr);
         match host.ieee_to_short(dst_ieee) {
             Some(short) => short,
-            None => return (ZnpStatus::Failure.as_u8(), gp_keys_mutated),
+            None => return (ZnpStatus::Failure.as_u8(), gp_keys_mutated, None),
         }
     } else {
         req.dst_short_addr()
     };
 
+    let mut async_confirm: Option<(u16, u8)> = None;
     let tx_ok = match req.dst_addr_mode {
         // Groupcast
         0x01 => {
@@ -372,6 +397,7 @@ pub(crate) fn handle_send_af_data(
                     host.seed_source_route(dst_short, req.relay_list, last_tick_us);
                 }
 
+                let ack_req = (req.options & AF_OPT_ACK_REQUEST) != 0;
                 let ok = if req.dst_endpoint == 1
                     && is_in_registered_group(group_members, dst_short)
                 {
@@ -380,37 +406,58 @@ pub(crate) fn handle_send_af_data(
                             // `false` from `command_light_on_off` means state-deduped (not full).
                             let _ = host.command_light_on_off(dst_short, on, now_us);
                             true
-                        } else {
-                            host.enqueue_unicast(
-                                dst_short,
-                                req.dst_endpoint,
-                                effective_src_ep,
-                                req.cluster_id,
-                                profile_id,
-                                req.data.to_vec(),
-                            )
-                        }
-                    } else if let Some(cmd) = parse_coalesced_light_zcl(req.cluster_id, req.data) {
-                        host.command_light_zcl(dst_short, effective_src_ep, cmd, now_us)
-                    } else {
-                        host.enqueue_unicast(
+                        } else if let Some(aps_cnt) = host.enqueue_unicast_with_options(
                             dst_short,
                             req.dst_endpoint,
                             effective_src_ep,
                             req.cluster_id,
                             profile_id,
+                            ack_req,
+                            req.radius,
                             req.data.to_vec(),
-                        )
-                    }
-                } else {
-                    host.enqueue_unicast(
+                        ) {
+                            if ack_req {
+                                async_confirm = Some((dst_short, aps_cnt));
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    } else if let Some(cmd) = parse_coalesced_light_zcl(req.cluster_id, req.data) {
+                        host.command_light_zcl(dst_short, effective_src_ep, cmd, now_us)
+                    } else if let Some(aps_cnt) = host.enqueue_unicast_with_options(
                         dst_short,
                         req.dst_endpoint,
                         effective_src_ep,
                         req.cluster_id,
                         profile_id,
+                        ack_req,
+                        req.radius,
                         req.data.to_vec(),
-                    )
+                    ) {
+                        if ack_req {
+                            async_confirm = Some((dst_short, aps_cnt));
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                } else if let Some(aps_cnt) = host.enqueue_unicast_with_options(
+                    dst_short,
+                    req.dst_endpoint,
+                    effective_src_ep,
+                    req.cluster_id,
+                    profile_id,
+                    ack_req,
+                    req.radius,
+                    req.data.to_vec(),
+                ) {
+                    if ack_req {
+                        async_confirm = Some((dst_short, aps_cnt));
+                    }
+                    true
+                } else {
+                    false
                 };
                 if !interpan_active {
                     flush_host_spinel_into(Some(host), spinel_tx, use_ot_stream_raw_meta, now_us);
@@ -425,5 +472,5 @@ pub(crate) fn handle_send_af_data(
     } else {
         ZnpStatus::BufferFull.as_u8()
     };
-    (status, gp_keys_mutated)
+    (status, gp_keys_mutated, async_confirm)
 }

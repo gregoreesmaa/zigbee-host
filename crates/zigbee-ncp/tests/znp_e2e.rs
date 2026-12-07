@@ -541,7 +541,7 @@ fn af_data_request_ext_on_off_emits_encrypted_spinel_and_confirm() {
         src_endpoint: 1,
         cluster_id: CLUSTER_ON_OFF,
         trans_id: 42,
-        options: 0x30,
+        options: 0x20, // discover route (no AF_ACK_REQUEST -> immediate confirm)
         radius: 30,
         data: zcl_on.clone(),
     };
