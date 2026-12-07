@@ -317,7 +317,7 @@ fn remote_nwk_and_ieee_addr_rsp_omit_src_addr_and_swap_numassocdev_startindex() 
     assert_eq!(ieee_rsp.payload, expected_mt_ext);
 
     // Single-device response (zdo_body.len() == 11, no NumAssocDev/StartIndex):
-    // must emit without leading SrcAddr and without panicking.
+    // SWRA198 §3.12.2.1 mandates a 13-byte minimum payload (padded with startindex=0, numassocdev=0).
     let mut ota_single = vec![0x22, 0x00]; // TSN=0x22, Status=0x00
     ota_single.extend_from_slice(&DEVICE_IEEE.to_le_bytes());
     ota_single.extend_from_slice(&DEVICE_SHORT.to_le_bytes());
@@ -330,7 +330,9 @@ fn remote_nwk_and_ieee_addr_rsp_omit_src_addr_and_swap_numassocdev_startindex() 
                 && f.cmd1 == zdo_cmd::NWK_ADDR_RSP
         })
         .expect("expected single-device ZDO_NWK_ADDR_RSP (0x4580)");
-    assert_eq!(nwk_single.payload, ota_single[1..]);
+    let mut expected_single = ota_single[1..].to_vec();
+    expected_single.extend_from_slice(&[0x00, 0x00]);
+    assert_eq!(nwk_single.payload, expected_single);
 }
 
 #[test]

@@ -35,12 +35,13 @@ use zigbee_znp::nv::{
 use zigbee_znp::{
     af_cmd, app_cnf_cmd, bdb_mode, gp_cmd, sys_cmd, zdo_cmd, MtCmdType, MtFrame, MtFrameDecoder,
     MtFrameRef, MtSubsys, NvStore, SysNvKeyReq, SysNvReadReq, SysOsalNvLengthReq,
-    SysOsalNvReadExtReq, SysOsalNvReadReq, ZnpActionRef, ZnpServer, ZnpStatus, MAX_PAYLOAD_LEN,
+    SysOsalNvReadExtReq, SysOsalNvReadReq, UtilAssocFindDeviceRsp, ZnpActionRef, ZnpServer,
+    ZnpStatus, MAX_PAYLOAD_LEN,
 };
 
 use crate::zstack_mt_swra198::mt_af::handle_send_af_data;
 use crate::zstack_mt_swra198::mt_gp::{sniff_zcl_gp_commissioning_mode, GpKeyId, MAX_GP_KEYS};
-use crate::zstack_mt_swra198::mt_zdo::handle_send_zdo;
+use crate::zstack_mt_swra198::mt_zdo::{handle_send_zdo, SendZdoOutcome};
 
 /// Default fallback 128-bit Zigbee network key when the host forms a network
 /// without first writing `NV_PRECFGKEY` and no `tclk_seed` was supplied.
@@ -220,12 +221,27 @@ impl Drop for ZeroizedBytes {
     }
 }
 
+/// Pending async `AF_DATA_CONFIRM` (`SWRA198` §3.2.2.1) for a unicast `AF_DATA_REQUEST*`
+/// with `AF_ACK_REQUEST (0x10)` set, resolved on APS ACK (`0x00`) or retry exhaustion (`0xB7`).
+#[derive(Clone, Copy)]
+struct PendingAfConfirm {
+    dst_addr: u16,
+    aps_counter: u8,
+    src_endpoint: u8,
+    trans_id: u8,
+}
+
 /// Authoritative live NV `SYS_NV_READ` / `SYS_OSAL_NV_READ*` overlay result when `self.host.is_some()`.
 enum LiveNvReadOverlay {
     AddrMgr {
         offset: u16,
         max_len: u8,
         rec: [u8; 11],
+    },
+    DeviceList {
+        offset: u16,
+        max_len: u8,
+        rec: [u8; UtilAssocFindDeviceRsp::WIRE_LEN],
     },
     TclkEntry {
         offset: u16,
@@ -280,6 +296,7 @@ pub struct ZigbeeNcp<N: NvStore> {
     pub(crate) gp_replay: Option<Box<GpReplayTable>>,
     pub(crate) gp_keys: Vec<(GpKeyId, Zeroizing<[u8; 16]>)>,
     pub(crate) gp_commissioning_until_us: Option<u64>,
+    pending_af_confirms: Vec<PendingAfConfirm>,
 }
 
 impl<N: NvStore> Drop for ZigbeeNcp<N> {
@@ -323,6 +340,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
             gp_replay: None,
             gp_keys: Vec::new(),
             gp_commissioning_until_us: None,
+            pending_af_confirms: Vec::new(),
         }
     }
 
@@ -546,6 +564,40 @@ impl<N: NvStore> ZigbeeNcp<N> {
                                 return Some(LiveNvReadOverlay::NotFound);
                             }
                         }
+                        if req.sys_id == NV_SYS_ID_ZSTACK && req.item_id == EX_DEVICE_LIST {
+                            if let Some((short_addr, addr_idx, rx_on_when_idle)) =
+                                host.export_direct_end_device_entry(usize::from(req.sub_id))
+                            {
+                                let rx_lqi =
+                                    host.neighbors().get(short_addr).map_or(255, |n| n.lqi);
+                                let rec = UtilAssocFindDeviceRsp {
+                                    short_addr,
+                                    addr_idx,
+                                    node_relation: if rx_on_when_idle { 0x02 } else { 0x01 },
+                                    dev_status: 0,
+                                    assoc_cnt: 0,
+                                    age: 0,
+                                    tx_counter: 0,
+                                    tx_cost: 1,
+                                    rx_lqi,
+                                    in_key_seq_num: host.config().network_key_seq_num,
+                                    in_frm_cntr: 0,
+                                    tx_failure: 0,
+                                    end_dev_cfg: 0,
+                                    device_timeout: 0,
+                                    timeout_counter: 0,
+                                    keepalive_rcv: 0,
+                                }
+                                .to_payload();
+                                return Some(LiveNvReadOverlay::DeviceList {
+                                    offset: req.offset,
+                                    max_len: req.len,
+                                    rec,
+                                });
+                            } else {
+                                return Some(LiveNvReadOverlay::NotFound);
+                            }
+                        }
                         if req.sys_id == NV_SYS_ID_ZSTACK && req.item_id == EX_TCLK_TABLE {
                             if req.sub_id < 64 {
                                 return Some(LiveNvReadOverlay::TclkEntry {
@@ -639,6 +691,16 @@ impl<N: NvStore> ZigbeeNcp<N> {
                                 0
                             };
                             Some(LiveNvLenOverlay::U32(len))
+                        } else if req.sys_id == NV_SYS_ID_ZSTACK && req.item_id == EX_DEVICE_LIST {
+                            let len = if host
+                                .export_direct_end_device_entry(usize::from(req.sub_id))
+                                .is_some()
+                            {
+                                UtilAssocFindDeviceRsp::WIRE_LEN as u32
+                            } else {
+                                0
+                            };
+                            Some(LiveNvLenOverlay::U32(len))
                         } else if req.sys_id == NV_SYS_ID_ZSTACK && req.item_id == EX_TCLK_TABLE {
                             Some(LiveNvLenOverlay::U32(if req.sub_id < 64 { 19 } else { 0 }))
                         } else if req.sys_id == NV_SYS_ID_ZSTACK
@@ -695,8 +757,11 @@ impl<N: NvStore> ZigbeeNcp<N> {
             let mut deferred = [None; 2];
             let mut deferred_len = 0usize;
             let mut pending_af_confirm: Option<(u8, u8, u8)> = None;
+            let mut async_af_confirm: Option<PendingAfConfirm> = None;
+            let mut local_zdo_rsp: Option<(u8, Vec<u8>)> = None;
             let mut sent_spinel = false;
             let mut gp_keys_mutated = false;
+            let coord_ieee = self.coordinator_ieee;
 
             {
                 let server = &mut self.server;
@@ -724,6 +789,31 @@ impl<N: NvStore> ZigbeeNcp<N> {
                                 let avail = rec.len() - off;
                                 let take = usize::from(*max_len).min(avail);
                                 let mut out = [0u8; 2 + 11];
+                                out[0] = ZnpStatus::Success.as_u8();
+                                out[1] = take as u8;
+                                out[2..2 + take].copy_from_slice(&rec[off..off + take]);
+                                push_znp_frame_ref_into(
+                                    znp_tx,
+                                    MtFrameRef::srsp(MtSubsys::Sys, frame.cmd1, &out[..2 + take]),
+                                );
+                            } else {
+                                let out = [ZnpStatus::InvalidParam.as_u8(), 0];
+                                push_znp_frame_ref_into(
+                                    znp_tx,
+                                    MtFrameRef::srsp(MtSubsys::Sys, frame.cmd1, &out),
+                                );
+                            }
+                        }
+                        LiveNvReadOverlay::DeviceList {
+                            offset,
+                            max_len,
+                            rec,
+                        } => {
+                            let off = usize::from(*offset);
+                            if off <= rec.len() {
+                                let avail = rec.len() - off;
+                                let take = usize::from(*max_len).min(avail);
+                                let mut out = [0u8; 2 + UtilAssocFindDeviceRsp::WIRE_LEN];
                                 out[0] = ZnpStatus::Success.as_u8();
                                 out[1] = take as u8;
                                 out[2..2 + take].copy_from_slice(&rec[off..off + take]);
@@ -964,7 +1054,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                                 }
                             }
                             ZnpActionRef::SendAfData(req) => {
-                                let (status, gp_mutated) = handle_send_af_data(
+                                let (status, gp_mutated, deferred_ack) = handle_send_af_data(
                                     host.as_deref_mut(),
                                     group_members,
                                     gp_keys,
@@ -982,25 +1072,43 @@ impl<N: NvStore> ZigbeeNcp<N> {
                                 if gp_mutated {
                                     gp_keys_mutated = true;
                                 }
-                                pending_af_confirm = Some((status, req.src_endpoint, req.trans_id));
+                                if let Some((dst_addr, aps_counter)) = deferred_ack {
+                                    async_af_confirm = Some(PendingAfConfirm {
+                                        dst_addr,
+                                        aps_counter,
+                                        src_endpoint: req.src_endpoint,
+                                        trans_id: req.trans_id,
+                                    });
+                                } else {
+                                    pending_af_confirm =
+                                        Some((status, req.src_endpoint, req.trans_id));
+                                }
                                 sent_spinel = true;
                             }
                             ZnpActionRef::SendZdo {
                                 cluster_id,
                                 payload,
                             } => {
-                                handle_send_zdo(
+                                match handle_send_zdo(
                                     host.as_deref_mut(),
                                     spinel_tx,
                                     use_ot_meta,
                                     interpan_active,
                                     fc_persist_blocked,
+                                    coord_ieee,
                                     zdo_tsn,
                                     cluster_id,
                                     payload,
                                     now_us,
-                                );
-                                sent_spinel = true;
+                                ) {
+                                    SendZdoOutcome::LocalRsp(cmd1, rsp_payload) => {
+                                        local_zdo_rsp = Some((cmd1, rsp_payload));
+                                    }
+                                    SendZdoOutcome::SentRf => {
+                                        sent_spinel = true;
+                                    }
+                                    SendZdoOutcome::None => {}
+                                }
                             }
                             ZnpActionRef::InterPanCtl {
                                 cmd,
@@ -1049,9 +1157,22 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 }
             }
 
+            if let Some(entry) = async_af_confirm {
+                if self.pending_af_confirms.len() >= 64 {
+                    self.pending_af_confirms.remove(0);
+                }
+                self.pending_af_confirms.push(entry);
+            }
+
             if let Some((status, endpoint, trans_id)) = pending_af_confirm {
                 self.push_af_data_confirm(status, endpoint, trans_id);
             }
+
+            if let Some((cmd1, rsp_payload)) = local_zdo_rsp {
+                self.push_znp_frame_ref(MtFrameRef::areq(MtSubsys::Zdo, cmd1, &rsp_payload));
+            }
+
+            self.drain_aps_tx_failures_to_af_confirms();
 
             for act in deferred.into_iter().take(deferred_len).flatten() {
                 self.execute_deferred_action(act, now_us);
@@ -1408,6 +1529,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 self.gp_replay = None;
                 self.gp_keys.clear();
                 self.gp_commissioning_until_us = None;
+                self.pending_af_confirms.clear();
                 self.push_spinel_soft_reset_iid();
             }
         }
@@ -2067,6 +2189,17 @@ impl<N: NvStore> ZigbeeNcp<N> {
                     }
                 }
             }
+            HostEvent::ApsAck {
+                src_addr,
+                aps_counter,
+                ..
+            } => {
+                self.resolve_pending_af_confirms(
+                    *src_addr,
+                    *aps_counter,
+                    ZnpStatus::Success.as_u8(),
+                );
+            }
             HostEvent::DeviceAnnounced(annce) => {
                 self.emit_zdo_device_announced(annce, now_us);
             }
@@ -2367,6 +2500,30 @@ impl<N: NvStore> ZigbeeNcp<N> {
             self.use_ot_stream_raw_meta,
             now_us,
         );
+        self.drain_aps_tx_failures_to_af_confirms();
+    }
+
+    fn resolve_pending_af_confirms(&mut self, dst_addr: u16, aps_counter: u8, status: u8) {
+        let mut i = 0;
+        while i < self.pending_af_confirms.len() {
+            let entry = self.pending_af_confirms[i];
+            if entry.dst_addr == dst_addr && entry.aps_counter == aps_counter {
+                self.pending_af_confirms.swap_remove(i);
+                self.push_af_data_confirm(status, entry.src_endpoint, entry.trans_id);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn drain_aps_tx_failures_to_af_confirms(&mut self) {
+        let failures = match self.host.as_mut() {
+            Some(host) => host.drain_aps_tx_failures(),
+            None => return,
+        };
+        for (dst_addr, aps_counter) in failures {
+            self.resolve_pending_af_confirms(dst_addr, aps_counter, ZnpStatus::ApsNoAck.as_u8());
+        }
     }
 
     pub(crate) fn push_znp_frame(&mut self, frame: &MtFrame) {
@@ -2486,7 +2643,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
 // Free helpers (split-borrow friendly & stack-isolated)
 // ---------------------------------------------------------------------------
 
-fn push_znp_frame_ref_into(znp_tx: &mut FrameQueue, frame: MtFrameRef<'_>) {
+pub(crate) fn push_znp_frame_ref_into(znp_tx: &mut FrameQueue, frame: MtFrameRef<'_>) {
     let clamped = if frame.payload.len() > MAX_PAYLOAD_LEN {
         MtFrameRef::new(
             frame.cmd_type,

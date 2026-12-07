@@ -157,6 +157,10 @@ pub struct RxApsMeta {
     pub dst_endpoint: u8,
     pub group_id: u16,
     pub was_broadcast: bool,
+    pub aps_counter: u8,
+    pub radius: u8,
+    pub security_use: bool,
+    pub mac_src_addr: u16,
     pub raw_zcl: Vec<u8>,
 }
 
@@ -577,6 +581,7 @@ pub struct ZigbeeHost {
     last_tick_us: u64,
     immediate_tx: VecDeque<Vec<u8>>,
     scheduled_scratch: Vec<HostScheduledTx>,
+    aps_tx_failures: Vec<(u16, u8)>,
     tclk_diag_ring: [TclkDiagEvent; TCLK_DIAG_RING_CAP],
     tclk_diag_head: u8,
     tclk_diag_count: u8,
@@ -670,6 +675,7 @@ impl ZigbeeHost {
             last_tick_us: 0,
             immediate_tx: VecDeque::new(),
             scheduled_scratch: Vec::new(),
+            aps_tx_failures: Vec::new(),
             tclk_diag_ring: [TclkDiagEvent::default(); TCLK_DIAG_RING_CAP],
             tclk_diag_head: 0,
             tclk_diag_count: 0,
@@ -1027,6 +1033,12 @@ impl ZigbeeHost {
         self.shaper.in_flight_count()
     }
 
+    /// Drain `(dst_addr, aps_counter)` pairs for unicasts whose APS ACK retries were exhausted
+    /// during [`Self::tick_with`] (`ZApsNoAck`).
+    pub fn drain_aps_tx_failures(&mut self) -> Vec<(u16, u8)> {
+        core::mem::take(&mut self.aps_tx_failures)
+    }
+
     /// Advance the host state machine to `now_us` and emit all ready Spinel `IID 1` frames
     /// to `emit`, using a stack `[u8; 3 + MAX_PSDU_LEN]` buffer to avoid per-frame heap
     /// allocations on scheduled TX paths.
@@ -1108,6 +1120,41 @@ impl ZigbeeHost {
                         &mut spinel_buf,
                     ) {
                         // Automatic indirect routing ONLY for direct neighbors with !rx_on_when_idle.
+                        if let Some(dst_ieee) = sleepy_ieee {
+                            if len > 3 {
+                                let was_empty = self.indirect_tx_len(dst_ieee) == 0;
+                                if self.enqueue_indirect_tx_inner(
+                                    dst_ieee,
+                                    spinel_buf[3..len].to_vec(),
+                                    now_us,
+                                    Some(aps_counter),
+                                ) && was_empty
+                                {
+                                    for frame in self.build_src_match_insert_frames(dst_ieee) {
+                                        emit(&frame);
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                        emit(&spinel_buf[..len]);
+                    }
+                }
+                HostScheduledTx::ApsTxFailed {
+                    dst_addr,
+                    aps_counter,
+                } => {
+                    self.aps_tx_failures.push((dst_addr, aps_counter));
+                }
+                HostScheduledTx::UnicastNoAck(tx) => {
+                    let dst_addr = tx.dst_addr;
+                    let aps_counter = tx.aps_counter;
+                    let sleepy_ieee = if self.is_sleepy_direct_neighbor(dst_addr) {
+                        self.short_to_ieee.get(&dst_addr).copied()
+                    } else {
+                        None
+                    };
+                    if let Ok(len) = self.build_unicast_tx_spinel_into(&tx, &mut spinel_buf) {
                         if let Some(dst_ieee) = sleepy_ieee {
                             if len > 3 {
                                 let was_empty = self.indirect_tx_len(dst_ieee) == 0;
