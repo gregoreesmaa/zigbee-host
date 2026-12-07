@@ -42,8 +42,6 @@ pub enum SpinelError {
     InvalidUint21,
     /// Unrecognized Spinel command ID.
     UnknownCmd(u32),
-    /// Unrecognized Spinel property ID.
-    UnknownProp(u32),
     /// HDLC frame exceeded decoder capacity.
     FrameTooLong,
     /// HDLC-Lite PPP FCS-16 verification failed.
@@ -60,7 +58,6 @@ impl core::fmt::Display for SpinelError {
             Self::InvalidHeader => f.write_str("invalid Spinel header flags"),
             Self::InvalidUint21 => f.write_str("invalid Spinel packed uint21"),
             Self::UnknownCmd(id) => write!(f, "unknown Spinel command ID {id:#x}"),
-            Self::UnknownProp(id) => write!(f, "unknown Spinel property ID {id:#x}"),
             Self::FrameTooLong => f.write_str("HDLC frame exceeds decoder capacity"),
             Self::InvalidFcs => f.write_str("HDLC-Lite FCS-16 mismatch"),
             Self::InvalidEscape => f.write_str("invalid HDLC escape sequence"),
@@ -125,6 +122,7 @@ impl SpinelHeader {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum SpinelCmd {
+    Noop = 0,
     Reset = 1,
     PropValueGet = 2,
     PropValueSet = 3,
@@ -140,6 +138,7 @@ pub enum SpinelCmd {
 impl SpinelCmd {
     pub const fn from_u32(v: u32) -> Result<Self, SpinelError> {
         match v {
+            0 => Ok(Self::Noop),
             1 => Ok(Self::Reset),
             2 => Ok(Self::PropValueGet),
             3 => Ok(Self::PropValueSet),
@@ -1712,10 +1711,15 @@ mod tests {
             );
         }
 
-        // 3. Unknown cmd ID
+        // 3. Noop cmd ID (0) and unknown cmd IDs
         assert_eq!(
             decode_spinel_frame(&[0x80, 0x00]),
-            Err(SpinelError::UnknownCmd(0))
+            Ok(SpinelFrame {
+                header: SpinelHeader::new(Iid::Thread, 0),
+                cmd: SpinelCmd::Noop,
+                prop: None,
+                payload: &[],
+            })
         );
         assert_eq!(
             decode_spinel_frame(&[0x81, 0x09]),

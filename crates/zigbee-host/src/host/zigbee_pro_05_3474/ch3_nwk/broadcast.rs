@@ -13,10 +13,13 @@ use crate::aps_zcl::{
     build_zdo_mgmt_permit_joining_req, ApsDeliveryMode, ApsHeader,
     ZDO_CLUSTER_MGMT_PERMIT_JOINING_REQ,
 };
-use crate::host::{HostError, ZigbeeHost, COORDINATOR_SHORT_ADDR, MAC_BROADCAST_ADDR};
+use crate::host::{
+    HostError, ZigbeeHost, COORDINATOR_SHORT_ADDR, MAC_BROADCAST_ADDR, MAX_INDIRECT_TX_DEVICES,
+};
 use crate::nwk::{
     encrypt_nwk_frame_into, NwkAuxSecHeader, NwkDiscoverRoute, NwkFrameControl, NwkHeader,
-    NWK_BROADCAST_ALL, NWK_BROADCAST_ROUTERS, NWK_BROADCAST_RX_ON_IDLE,
+    NWK_BROADCAST_ALL, NWK_BROADCAST_ROUTERS, NWK_BROADCAST_RX_ON_IDLE, NWK_CMD_LINK_STATUS,
+    NWK_CMD_ROUTE_REQUEST,
 };
 use crate::storm_shaper::{BroadcastTx, BTT_WINDOW_US};
 
@@ -129,21 +132,19 @@ impl ZigbeeHost {
         if self.sleepy_neighbors.is_empty() {
             return;
         }
-        let targets: Vec<(u16, u64)> = self
-            .sleepy_neighbors
-            .iter()
-            .copied()
-            .filter(|&short_addr| {
-                short_addr != nwk_src && self.is_sleepy_direct_neighbor(short_addr)
-            })
-            .filter_map(|short_addr| {
-                self.short_to_ieee
-                    .get(&short_addr)
-                    .copied()
-                    .map(|ieee| (short_addr, ieee))
-            })
-            .collect();
-        for (child_short, child_ieee) in targets {
+        let mut targets = [(0u16, 0u64); MAX_INDIRECT_TX_DEVICES];
+        let mut count = 0usize;
+        for &short_addr in &self.sleepy_neighbors {
+            if short_addr != nwk_src && self.is_sleepy_direct_neighbor(short_addr) {
+                if let Some(&ieee) = self.short_to_ieee.get(&short_addr) {
+                    if count < targets.len() {
+                        targets[count] = (short_addr, ieee);
+                        count += 1;
+                    }
+                }
+            }
+        }
+        for &(child_short, child_ieee) in &targets[..count] {
             if let Ok(frame) = self.wrap_mac_data_spinel(child_short, true, encrypted_nwk_bytes) {
                 self.enqueue_indirect_spinel_for_ieee(child_ieee, frame, now_us);
             }
@@ -212,12 +213,15 @@ impl ZigbeeHost {
         now_us: u64,
         out: &mut [u8],
     ) -> Result<usize, HostError> {
+        let is_route_req =
+            bcast.is_nwk_command && bcast.payload.first() == Some(&NWK_CMD_ROUTE_REQUEST);
         let mut nwk_fcf = if bcast.is_nwk_command {
             NwkFrameControl::command_secured()
         } else {
             NwkFrameControl::data_secured()
         };
         nwk_fcf.discover_route = NwkDiscoverRoute::Suppress;
+        nwk_fcf.src_ieee = is_route_req;
         let nwk_hdr = NwkHeader {
             frame_ctrl: nwk_fcf,
             dst_addr: bcast.dst_addr,
@@ -225,7 +229,7 @@ impl ZigbeeHost {
             radius: if bcast.radius == 0 { 30 } else { bcast.radius },
             seq_num: self.alloc_nwk_seq(),
             dst_ieee: None,
-            src_ieee: None,
+            src_ieee: is_route_req.then_some(self.config.ext_addr),
             multicast_ctrl: None,
             source_route: None,
         };
@@ -251,7 +255,16 @@ impl ZigbeeHost {
         }
         let spinel_len =
             self.wrap_mac_data_spinel_into(MAC_BROADCAST_ADDR, false, &nwk_buf[..nwk_len], out)?;
-        if self.config.passive_ack_retries > 0 && bcast.dst_addr >= 0xFFF8 {
+        let is_dedicated_nwk_cmd = bcast.is_nwk_command
+            && matches!(
+                bcast.payload.first(),
+                Some(&NWK_CMD_LINK_STATUS | &NWK_CMD_ROUTE_REQUEST)
+            );
+        if self.config.passive_ack_retries > 0
+            && bcast.dst_addr >= 0xFFF8
+            && nwk_hdr.radius > 1
+            && !is_dedicated_nwk_cmd
+        {
             if self.pending_passive_acks.len() >= crate::storm_shaper::BTT_MAX_ACTIVE {
                 self.pending_passive_acks.remove(0);
             }

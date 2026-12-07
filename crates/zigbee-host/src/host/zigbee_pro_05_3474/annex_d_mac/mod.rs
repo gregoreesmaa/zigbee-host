@@ -25,6 +25,7 @@ use crate::host::{
     MAC_CMD_DISASSOCIATION_NOTIFICATION, MAC_CMD_ORPHAN_NOTIFICATION,
     MAC_TRANSACTION_PERSISTENCE_TIME_US, MAX_DENIED_ASSOC_INDIRECT_DEVICES,
     MAX_INDIRECT_TX_DEVICES, MAX_INDIRECT_TX_PER_DEVICE, MAX_REJOIN_POLL_ALIASES,
+    PENDING_REJOIN_SLEEPY_TTL_US,
 };
 use crate::nwk::{encode_zigbee_beacon_payload, DeviceType, NeighborEntry, ZigbeeBeaconPayload};
 
@@ -36,6 +37,17 @@ pub(in crate::host) struct IndirectTxEntry {
 }
 
 impl ZigbeeHost {
+    /// Return `true` iff `mac` is addressed to the coordinator, including Annex D Table D-1
+    /// omitted `DstPANId`/`DstAddr` (`Addr::None` + `src_pan_id == Some(pan_id)`).
+    #[inline]
+    fn is_addressed_to_coord(&self, mac: &ParsedFrame<'_>) -> bool {
+        (mac.prefix.dst_pan_id == Some(self.config.pan_id)
+            && (matches!(mac.prefix.dst_addr, Addr::Short(COORDINATOR_SHORT_ADDR))
+                || mac.prefix.dst_addr == Addr::Extended(self.config.ext_addr)))
+            || (matches!(mac.prefix.dst_addr, Addr::None)
+                && mac.prefix.src_pan_id == Some(self.config.pan_id))
+    }
+
     /// Handle an incoming IEEE 802.15.4 MAC Command frame (`Beacon Request`,
     /// `Association Request`, or `Data Request`) per IEEE 802.15.4 & `05-3474-23` Annex D.
     pub(in crate::host) fn handle_mac_command_rx(
@@ -73,9 +85,7 @@ impl ZigbeeHost {
         }
         if mac.payload.first() == Some(&MAC_CMD_ASSOCIATION_REQUEST)
             && mac.payload.len() >= 2
-            && mac.prefix.dst_pan_id == Some(self.config.pan_id)
-            && (matches!(mac.prefix.dst_addr, Addr::Short(COORDINATOR_SHORT_ADDR))
-                || mac.prefix.dst_addr == Addr::Extended(self.config.ext_addr))
+            && self.is_addressed_to_coord(mac)
         {
             if let Addr::Extended(device_ieee) = mac.prefix.src_addr {
                 if device_ieee == self.config.ext_addr
@@ -187,13 +197,11 @@ impl ZigbeeHost {
                                 < MAX_DENIED_ASSOC_INDIRECT_DEVICES)
                 };
                 if should_enqueue {
-                    let rsp_spinel = self.build_association_response_spinel(
-                        device_ieee,
-                        assigned_short,
-                        status,
-                    )?;
+                    let rsp_psdu =
+                        self.build_association_response_psdu(device_ieee, assigned_short, status)?;
                     if status == MAC_ASSOC_STATUS_SUCCESS {
                         self.mark_sent_ext_nonce_ieee(device_ieee);
+                        self.pending_rejoin_sleepy.remove(&device_ieee);
                         if self.indirect_tx_queue.remove(&device_ieee).is_some()
                             && self.indirect_tx_queue.is_empty()
                         {
@@ -203,18 +211,12 @@ impl ZigbeeHost {
                             self.immediate_tx.push_back(frame);
                         }
                     }
-                    if rsp_spinel.len() > 3 {
-                        let was_empty = self.indirect_tx_len(device_ieee) == 0;
-                        if self.enqueue_indirect_tx_inner(
-                            device_ieee,
-                            rsp_spinel[3..].to_vec(),
-                            now_us,
-                            None,
-                        ) && was_empty
-                        {
-                            for frame in self.build_src_match_insert_frames(device_ieee) {
-                                self.immediate_tx.push_back(frame);
-                            }
+                    let was_empty = self.indirect_tx_len(device_ieee) == 0;
+                    if self.enqueue_indirect_tx_inner(device_ieee, rsp_psdu, now_us, None)
+                        && was_empty
+                    {
+                        for frame in self.build_src_match_insert_frames(device_ieee) {
+                            self.immediate_tx.push_back(frame);
                         }
                     }
                 }
@@ -228,12 +230,7 @@ impl ZigbeeHost {
                 ));
             }
         }
-        let is_coord_data_req = (mac.prefix.dst_pan_id == Some(self.config.pan_id)
-            && (matches!(mac.prefix.dst_addr, Addr::Short(COORDINATOR_SHORT_ADDR))
-                || mac.prefix.dst_addr == Addr::Extended(self.config.ext_addr)))
-            || (matches!(mac.prefix.dst_addr, Addr::None)
-                && mac.prefix.src_pan_id == Some(self.config.pan_id));
-        if mac.payload.first() == Some(&MAC_CMD_DATA_REQUEST) && is_coord_data_req {
+        if mac.payload.first() == Some(&MAC_CMD_DATA_REQUEST) && self.is_addressed_to_coord(mac) {
             let polling_ieee = match mac.prefix.src_addr {
                 Addr::Extended(ieee) => Some(ieee),
                 Addr::Short(short) => self
@@ -257,7 +254,10 @@ impl ZigbeeHost {
                         );
                     }
                 }
-                let is_sleepy = self.pending_rejoin_sleepy.contains_key(&device_ieee)
+                let is_sleepy = self
+                    .pending_rejoin_sleepy
+                    .get(&device_ieee)
+                    .is_some_and(|&ts| now_us.saturating_sub(ts) <= PENDING_REJOIN_SLEEPY_TTL_US)
                     || self
                         .ieee_to_short(device_ieee)
                         .is_some_and(|s| self.is_sleepy_direct_neighbor(s));
@@ -352,6 +352,9 @@ impl ZigbeeHost {
                 } else {
                     false
                 };
+                if frame_sent && self.is_aged_out_child(device_ieee) {
+                    self.clear_aged_out_child(device_ieee);
+                }
                 if queue_emptied {
                     for frame in self.build_src_match_remove_frames(device_ieee) {
                         self.immediate_tx.push_back(frame);
@@ -417,12 +420,12 @@ impl ZigbeeHost {
                 }
             }
         }
-        // IEEE 802.15.4 Disassociation Notification (0x03): remove direct child state.
-        if mac.payload.first() == Some(&MAC_CMD_DISASSOCIATION_NOTIFICATION)
+        // IEEE 802.15.4 Disassociation Notification (0x03): gated behind opt-in config flag
+        // because MAC Disassociation is unauthenticated on Zigbee PRO networks.
+        if self.config.allow_unauthenticated_mac_disassoc
+            && mac.payload.first() == Some(&MAC_CMD_DISASSOCIATION_NOTIFICATION)
             && mac.payload.len() >= 2
-            && mac.prefix.dst_pan_id == Some(self.config.pan_id)
-            && (matches!(mac.prefix.dst_addr, Addr::Short(COORDINATOR_SHORT_ADDR))
-                || mac.prefix.dst_addr == Addr::Extended(self.config.ext_addr))
+            && self.is_addressed_to_coord(mac)
         {
             let reason = mac.payload[1];
             if reason == 0x01 || reason == 0x02 {
@@ -513,13 +516,13 @@ impl ZigbeeHost {
     pub(in crate::host) fn enqueue_indirect_spinel_for_ieee(
         &mut self,
         device_ieee: u64,
-        spinel_frame: Vec<u8>,
+        mut spinel_frame: Vec<u8>,
         now_us: u64,
     ) {
         if spinel_frame.len() > 3 {
+            spinel_frame.drain(..3);
             let was_empty = self.indirect_tx_len(device_ieee) == 0;
-            if self.enqueue_indirect_tx_inner(device_ieee, spinel_frame[3..].to_vec(), now_us, None)
-                && was_empty
+            if self.enqueue_indirect_tx_inner(device_ieee, spinel_frame, now_us, None) && was_empty
             {
                 for frame in self.build_src_match_insert_frames(device_ieee) {
                     self.immediate_tx.push_back(frame);
@@ -711,7 +714,7 @@ impl ZigbeeHost {
     }
 
     #[inline(never)]
-    pub(in crate::host) fn build_association_response_spinel(
+    pub(in crate::host) fn build_association_response_psdu(
         &mut self,
         dst_ieee: u64,
         assigned_short: u16,
@@ -748,7 +751,7 @@ impl ZigbeeHost {
         };
         let mut psdu = [0u8; MAX_PSDU_LEN];
         let len = build_frame(&builder, &mut psdu)?;
-        Ok(self.encode_spinel_set(SpinelProp::StreamRaw, &psdu[..len]))
+        Ok(psdu[..len].to_vec())
     }
 
     #[inline(never)]
