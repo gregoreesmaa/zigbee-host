@@ -2675,6 +2675,7 @@ impl ZigbeeHost {
                                         rec.flags &= !(DEV_FLAG_HAS_NWK_FC | DEV_FLAG_HAS_APS_FC);
                                     }
                                     self.invalidate_tclk_cipher_cache(device_ieee);
+                                    self.pending_tclk_keys.remove(&device_ieee);
                                     let rx_on_when_idle = (capability & (1 << 3)) != 0;
                                     let mut child_state_changed = false;
                                     if !is_ffd {
@@ -4234,10 +4235,17 @@ impl ZigbeeHost {
                         aps.delivery_mode as u8,
                     )));
                 }
-                if !aps.security {
-                    return Err(HostError::ApsZcl(ApsZclError::SecurityNotEnabled));
-                }
                 let req = RequestKeyCommand::parse(cmd_payload)?;
+                if !aps.security {
+                    let allow_nwk_only_tclk = req.key_type == REQUEST_KEY_TYPE_TC_LINK_KEY
+                        && self
+                            .device_custom_link_key_ref(aps_originator_ieee)
+                            .is_none()
+                        && !self.join_uses_install_code_key;
+                    if !allow_nwk_only_tclk {
+                        return Err(HostError::ApsZcl(ApsZclError::SecurityNotEnabled));
+                    }
+                }
                 if req.key_type == REQUEST_KEY_TYPE_TC_LINK_KEY {
                     if self
                         .device_custom_link_key_ref(aps_originator_ieee)
@@ -5266,6 +5274,7 @@ impl ZigbeeHost {
                         self.devices.remove(&upd.device_ieee);
                     }
                     self.invalidate_tclk_cipher_cache(upd.device_ieee);
+                    self.pending_tclk_keys.remove(&upd.device_ieee);
                     self.aps_dup_table.remove_src(upd.device_short);
                     self.shaper.purge_device(upd.device_short);
                     let aps_fc = self.alloc_aps_frame_counter()?;

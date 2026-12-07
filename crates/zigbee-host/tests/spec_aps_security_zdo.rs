@@ -33,16 +33,16 @@ use zigbee_host::{
     build_mgmt_lqi_req, build_power_desc_req, build_zigbee_nonce, decode_snapshot,
     decrypt_nwk_frame, encode_snapshot, encode_snapshot_into, encrypt_nwk_frame,
     snapshot_encoded_len, AddrRsp, ApsDeliveryMode, ApsDupTable, ApsFrameType, ApsHeader,
-    AttributeReport, ConfirmKeyCommand, CoordinatorSnapshot, DeviceAnnce, DeviceSnapshotEntry,
-    HostEvent, IeeeAddrReq, MemNvStore, MgmtLqiRsp, NvError, NvStore, NwkAddrReq, NwkAuxSecHeader,
-    NwkFrameControl, NwkHeader, PowerDescRsp, RequestKeyCommand, SimpleDescRsp, SimpleDescriptor,
-    VerifyKeyCommand, ZclValue, ZigbeeHost, ZigbeeHostConfig, ZigbeeKeyType, APS_DUP_TTL_US,
-    APS_STATUS_SUCCESS, CLUSTER_ON_OFF, COORDINATOR_POWER_DESC, MAC_ASSOC_STATUS_SUCCESS,
-    MAC_CMD_ASSOCIATION_REQUEST, MAC_CMD_DATA_REQUEST, MAX_INDIRECT_TX_PER_DEVICE,
-    MGMT_LQI_MAX_ENTRIES_PER_RSP, PROFILE_HA, REQUEST_KEY_TYPE_TC_LINK_KEY,
-    SNAPSHOT_FC_SAFETY_JUMP, SNAPSHOT_MAGIC, ZDO_IEEE_ADDR_REQ, ZDO_MGMT_LQI_REQ, ZDO_NWK_ADDR_REQ,
-    ZDO_POWER_DESC_REQ, ZDO_SIMPLE_DESC_REQ, ZDO_STATUS_INVALID_EP, ZDO_STATUS_SUCCESS,
-    ZIGBEE_ALLIANCE_09_KEY,
+    ApsZclError, AttributeReport, ConfirmKeyCommand, CoordinatorSnapshot, DeviceAnnce,
+    DeviceSnapshotEntry, HostError, HostEvent, IeeeAddrReq, MemNvStore, MgmtLqiRsp, NvError,
+    NvStore, NwkAddrReq, NwkAuxSecHeader, NwkFrameControl, NwkHeader, PowerDescRsp,
+    RequestKeyCommand, SimpleDescRsp, SimpleDescriptor, VerifyKeyCommand, ZclValue, ZigbeeHost,
+    ZigbeeHostConfig, ZigbeeKeyType, APS_DUP_TTL_US, APS_STATUS_SUCCESS, CLUSTER_ON_OFF,
+    COORDINATOR_POWER_DESC, MAC_ASSOC_STATUS_SUCCESS, MAC_CMD_ASSOCIATION_REQUEST,
+    MAC_CMD_DATA_REQUEST, MAX_INDIRECT_TX_PER_DEVICE, MGMT_LQI_MAX_ENTRIES_PER_RSP, PROFILE_HA,
+    REQUEST_KEY_TYPE_TC_LINK_KEY, SNAPSHOT_FC_SAFETY_JUMP, SNAPSHOT_MAGIC, ZDO_IEEE_ADDR_REQ,
+    ZDO_MGMT_LQI_REQ, ZDO_NWK_ADDR_REQ, ZDO_POWER_DESC_REQ, ZDO_SIMPLE_DESC_REQ,
+    ZDO_STATUS_INVALID_EP, ZDO_STATUS_SUCCESS, ZIGBEE_ALLIANCE_09_KEY,
 };
 
 const TEST_PAN_ID: u16 = 0x1A62;
@@ -523,6 +523,119 @@ fn bdb_tclk_broadcast_verify_key_is_dropped() {
         host.device_link_key(dev_ieee),
         ZIGBEE_ALLIANCE_09_KEY,
         "pending TCLK must remain unpromoted after dropped broadcast Verify-Key"
+    );
+}
+
+#[test]
+fn bdb_tclk_nwk_only_request_key_allowed_on_initial_join_and_rejected_after_tclk_or_for_non_tclk() {
+    let mut cfg = ZigbeeHostConfig::new(TEST_PAN_ID, COORD_IEEE, TEST_NWK_KEY, TEST_CHANNEL);
+    cfg.tclk_rng_seed = Some([0x5Au8; 32]);
+    let mut host = ZigbeeHost::new(cfg);
+    host.permit_join(60, 0);
+
+    let dev_short = 0x4301u16;
+    let dev_ieee = 0x54EF_4410_014F_615Eu64;
+
+    // 1. Newly joined device sends NWK-only (aps.security = false) Request-Key(0x04).
+    let req_bytes = RequestKeyCommand::trust_center_link_key().encode();
+    let mut nwk_only_req_aps = ApsHeader::command(1, false, false).encode();
+    nwk_only_req_aps.extend_from_slice(&req_bytes);
+    let req_rx = build_device_nwk_data_spinel(
+        dev_short,
+        dev_ieee,
+        COORD_SHORT,
+        COORD_SHORT,
+        1,
+        &nwk_only_req_aps,
+    );
+    assert_eq!(
+        host.handle_spinel_rx(&req_rx, 1_000)
+            .expect("NWK-only Request-Key(TCLK) must succeed for newly joined device"),
+        HostEvent::TclkRequested {
+            src_addr: dev_short,
+            device_ieee: dev_ieee,
+        }
+    );
+
+    let tx = host.tick(1_000);
+    assert_eq!(tx.len(), 1);
+    let (_, tk_nwk_payload) = decode_outgoing_nwk(&tx[0]);
+    let (_, _, tk) =
+        parse_transport_link_key_aps(&tk_nwk_payload, &ZIGBEE_ALLIANCE_09_KEY, Some(COORD_IEEE))
+            .expect("Transport-Key(TCLK) decrypts with ZigBeeAlliance09");
+    assert_eq!(tk.dst_ieee, dev_ieee);
+    assert_eq!(tk.src_ieee, COORD_IEEE);
+    assert_ne!(tk.link_key, ZIGBEE_ALLIANCE_09_KEY);
+    assert_eq!(host.device_link_key(dev_ieee), ZIGBEE_ALLIANCE_09_KEY);
+
+    // 2. Device completes Verify-Key -> Confirm-Key(SUCCESS) & custom TCLK promoted.
+    let verify = VerifyKeyCommand::for_tclk(dev_ieee, &tk.link_key);
+    let mut verify_aps = ApsHeader::command(2, false, false).encode();
+    verify_aps.extend_from_slice(&verify.encode());
+    let verify_rx = build_device_nwk_data_spinel(
+        dev_short,
+        dev_ieee,
+        COORD_SHORT,
+        COORD_SHORT,
+        2,
+        &verify_aps,
+    );
+    assert_eq!(
+        host.handle_spinel_rx(&verify_rx, 2_000)
+            .expect("Verify-Key"),
+        HostEvent::TclkVerified {
+            device_ieee: dev_ieee,
+        }
+    );
+    let confirm_tx = host.tick(2_000);
+    assert_eq!(confirm_tx.len(), 1);
+    let (_, confirm_payload) = decode_outgoing_nwk(&confirm_tx[0]);
+    let (_, confirm_hdr_len) = ApsHeader::parse(&confirm_payload).expect("Confirm-Key APS header");
+    let confirm =
+        ConfirmKeyCommand::parse(&confirm_payload[confirm_hdr_len..]).expect("Confirm-Key payload");
+    assert_eq!(confirm.status, APS_STATUS_SUCCESS);
+    assert_eq!(confirm.key_type, REQUEST_KEY_TYPE_TC_LINK_KEY);
+    assert_eq!(confirm.dst_ieee, dev_ieee);
+    assert_eq!(host.device_link_key(dev_ieee), tk.link_key);
+
+    // 3. Same device (already has a verified custom link key) sending NWK-only Request-Key(0x04)
+    // must be rejected with SecurityNotEnabled.
+    let mut nwk_only_req2_aps = ApsHeader::command(3, false, false).encode();
+    nwk_only_req2_aps.extend_from_slice(&req_bytes);
+    let req2_rx = build_device_nwk_data_spinel(
+        dev_short,
+        dev_ieee,
+        COORD_SHORT,
+        COORD_SHORT,
+        3,
+        &nwk_only_req2_aps,
+    );
+    assert_eq!(
+        host.handle_spinel_rx(&req2_rx, 3_000),
+        Err(HostError::ApsZcl(ApsZclError::SecurityNotEnabled)),
+        "device with verified custom TCLK must use APS security for Request-Key"
+    );
+
+    // 4. Newly joined device sending NWK-only non-TCLK Request-Key (e.g. Application Link Key 0x02)
+    // must still be rejected with SecurityNotEnabled.
+    let dev2_short = 0x4302u16;
+    let dev2_ieee = 0x54EF_4410_014F_615Fu64;
+    let mut non_tclk_req = vec![0x08u8, 0x02u8]; // APS_CMD_REQUEST_KEY, key_type = 0x02 (app link key)
+    non_tclk_req.extend_from_slice(&COORD_IEEE.to_le_bytes()); // partner_addr
+    let mut non_tclk_aps = ApsHeader::command(1, false, false).encode();
+    non_tclk_aps.extend_from_slice(&non_tclk_req);
+    let non_tclk_rx = build_device_nwk_data_spinel(
+        dev2_short,
+        dev2_ieee,
+        COORD_SHORT,
+        COORD_SHORT,
+        1,
+        &non_tclk_aps,
+    );
+    assert_eq!(
+        host.handle_spinel_rx(&non_tclk_rx, 4_000),
+        Err(HostError::ApsZcl(ApsZclError::SecurityNotEnabled)),
+        "NWK-only non-TCLK Request-Key must be rejected"
     );
 }
 

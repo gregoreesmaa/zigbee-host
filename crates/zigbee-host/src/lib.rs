@@ -4921,9 +4921,11 @@ mod tests {
             "tampered APS Command must not emit an APS ACK"
         );
 
-        // 2. Unsecured Request-Key APS Command with ack_request = true -> Err(SecurityNotEnabled) and NO APS ACK queued.
+        // 2. Unsecured non-TCLK Request-Key APS Command with ack_request = true -> Err(SecurityNotEnabled) and NO APS ACK queued.
         let mut unsec_aps = ApsHeader::command(0x12, false, true).encode();
-        unsec_aps.extend_from_slice(&req_key_payload);
+        unsec_aps.push(APS_CMD_REQUEST_KEY);
+        unsec_aps.push(0x02); // Application Link Key (non-TCLK)
+        unsec_aps.extend_from_slice(&COORD_IEEE.to_le_bytes());
         let unsec_frame = wrap_device_spinel_data(
             pan_id,
             dev_short,
