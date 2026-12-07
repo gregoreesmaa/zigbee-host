@@ -7,7 +7,9 @@ mod zdp_zdo;
 
 use alloc::vec::Vec;
 
+use ieee802154_core::aes_ccm::CcmError;
 use ieee802154_core::frame::{Addr, FrameError, MAX_PSDU_LEN};
+use zeroize::Zeroizing;
 
 use crate::aps_zcl::{
     build_aps_ack_into, build_aps_frag_ack_into, parse_zcl_read_attributes_response,
@@ -102,6 +104,13 @@ impl ZigbeeHost {
         } else {
             None
         };
+        if let (Some(&bound_ieee), Some(hdr_ieee)) =
+            (self.short_to_ieee.get(&src_addr), nwk_header.src_ieee)
+        {
+            if hdr_ieee != bound_ieee {
+                return Err(HostError::ApsZcl(ApsZclError::Crypto(CcmError::AuthFailed)));
+            }
+        }
         let aps_originator_ieee = nwk_header
             .src_ieee
             .or_else(|| self.short_to_ieee.get(&src_addr).copied())
@@ -257,12 +266,12 @@ impl ZigbeeHost {
         raw_zcl_only: bool,
     ) -> Result<(HostEvent, Option<RxApsMeta>), HostError> {
         let src_addr = nwk_header.src_addr;
-        let mut aps_dec_buf = [0u8; MAX_PSDU_LEN];
+        let mut aps_dec_buf = Zeroizing::new([0u8; MAX_PSDU_LEN]);
         let (aps_fc, dec_len) = self.decrypt_aps_with_device_key(
             nwk_payload,
             aps_len,
             aps_originator_ieee,
-            &mut aps_dec_buf,
+            aps_dec_buf.as_mut_slice(),
         )?;
         let Some(rec) = self.ensure_device_entry_mut(aps_originator_ieee) else {
             return Err(HostError::ApsZcl(ApsZclError::ReplayDetected));

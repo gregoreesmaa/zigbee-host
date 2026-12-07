@@ -127,9 +127,8 @@ impl ZigbeeHost {
     /// Register a pre-derived 16-byte install-code Trust Center Link Key directly for `device_ieee`
     /// (e.g. ZNP `APP_CNF_BDB_ADD_INSTALLCODE` with `format == 0x02`).
     pub fn register_install_code_key(&mut self, device_ieee: u64, key: [u8; 16]) {
-        if let Some(mut old_key) = self.install_code_keys.insert(device_ieee, key) {
-            old_key.zeroize();
-        }
+        self.install_code_keys
+            .insert(device_ieee, Zeroizing::new(key));
         self.invalidate_tclk_cipher_cache(device_ieee);
     }
 
@@ -147,14 +146,13 @@ impl ZigbeeHost {
         self.join_uses_install_code_key
     }
 
-    pub(in crate::host) fn stage_pending_tclk(&mut self, device_ieee: u64, mut new_tclk: [u8; 16]) {
+    pub(in crate::host) fn stage_pending_tclk(&mut self, device_ieee: u64, new_tclk: [u8; 16]) {
+        let new_tclk = Zeroizing::new(new_tclk);
         self.pending_tclk_seq = self.pending_tclk_seq.wrapping_add(1);
         let seq = self.pending_tclk_seq;
         if let Some((slot_seq, old_key)) = self.pending_tclk_keys.get_mut(&device_ieee) {
-            old_key.zeroize();
             *slot_seq = seq;
             *old_key = new_tclk;
-            new_tclk.zeroize();
             return;
         }
         if self.pending_tclk_keys.len() >= MAX_PENDING_TCLK {
@@ -164,14 +162,10 @@ impl ZigbeeHost {
                 .min_by_key(|(_, (s, _))| *s)
                 .map(|(&k, _)| k)
             {
-                if let Some((_, ref mut old_key)) = self.pending_tclk_keys.get_mut(&oldest_ieee) {
-                    old_key.zeroize();
-                }
                 self.pending_tclk_keys.remove(&oldest_ieee);
             }
         }
         self.pending_tclk_keys.insert(device_ieee, (seq, new_tclk));
-        new_tclk.zeroize();
     }
 
     /// Stage a caller-supplied unique CSPRNG Trust Center Link Key for `device_ieee`.
@@ -210,9 +204,10 @@ impl ZigbeeHost {
 
     #[inline]
     pub(in crate::host) fn invalidate_tclk_cipher_cache(&mut self, device_ieee: u64) {
-        if !self.tclk_cipher_cache.is_empty() {
-            self.tclk_cipher_cache
-                .retain(|(ieee, _)| *ieee != device_ieee);
+        for slot in &mut self.tclk_cipher_cache {
+            if slot.as_ref().is_some_and(|(ieee, _)| *ieee == device_ieee) {
+                *slot = None;
+            }
         }
     }
 
@@ -223,7 +218,7 @@ impl ZigbeeHost {
         self.devices
             .get(&device_ieee)
             .and_then(|d| d.link_key.as_ref())
-            .or_else(|| self.install_code_keys.get(&device_ieee))
+            .or_else(|| self.install_code_keys.get(&device_ieee).map(|k| &**k))
     }
 
     pub(in crate::host) fn device_link_key_ref(&self, device_ieee: u64) -> &[u8; 16] {
@@ -248,27 +243,36 @@ impl ZigbeeHost {
         }
         if let Some(custom_key) = self.device_custom_link_key_ref(device_ieee).copied() {
             let custom_key = Zeroizing::new(custom_key);
-            let idx = if let Some(pos) = self
+            let cipher: &Aes128 = if let Some(pos) = self
                 .tclk_cipher_cache
                 .iter()
-                .position(|(ieee, _)| *ieee == device_ieee)
+                .position(|slot| slot.as_ref().is_some_and(|(ieee, _)| *ieee == device_ieee))
             {
-                if !self.tclk_cipher_cache[pos].1.matches_key(&custom_key) {
-                    self.tclk_cipher_cache[pos].1 = Aes128::new(&custom_key);
+                let (_, ref mut cipher) = self.tclk_cipher_cache[pos]
+                    .as_mut()
+                    .expect("matched cache slot is Some");
+                if !cipher.matches_key(&custom_key) {
+                    *cipher = Aes128::new(&custom_key);
                 }
-                pos
+                &*cipher
             } else {
-                if self.tclk_cipher_cache.len() >= TCLK_CIPHER_CACHE_CAP {
-                    self.tclk_cipher_cache.remove(0);
-                }
-                self.tclk_cipher_cache
-                    .push((device_ieee, Aes128::new(&custom_key)));
-                self.tclk_cipher_cache.len() - 1
+                let slot_idx = self
+                    .tclk_cipher_cache
+                    .iter()
+                    .position(Option::is_none)
+                    .unwrap_or_else(|| {
+                        let idx = usize::from(self.tclk_cipher_cache_next) % TCLK_CIPHER_CACHE_CAP;
+                        self.tclk_cipher_cache_next = ((idx + 1) % TCLK_CIPHER_CACHE_CAP) as u8;
+                        idx
+                    });
+                &self.tclk_cipher_cache[slot_idx]
+                    .insert((device_ieee, Aes128::new(&custom_key)))
+                    .1
             };
             decrypt_aps_command_payload_with_cipher_into(
                 full_aps_frame,
                 aps_hdr_len,
-                &self.tclk_cipher_cache[idx].1,
+                cipher,
                 Some(device_ieee),
                 out_plaintext,
             )
@@ -350,7 +354,7 @@ impl ZigbeeHost {
             REQUEST_KEY_TYPE_TC_LINK_KEY => {
                 let (candidate, is_pending) =
                     if let Some((_, pending)) = self.pending_tclk_keys.get(&cmd.src_ieee) {
-                        (Some(pending), true)
+                        (Some(&**pending), true)
                     } else {
                         (self.device_custom_link_key_ref(cmd.src_ieee), false)
                     };
@@ -375,16 +379,7 @@ impl ZigbeeHost {
         };
 
         if promote_pending {
-            if let Some(promoted) =
-                self.pending_tclk_keys
-                    .get_mut(&cmd.src_ieee)
-                    .map(|(_, slot)| {
-                        let copy = Zeroizing::new(*slot);
-                        slot.zeroize();
-                        copy
-                    })
-            {
-                self.pending_tclk_keys.remove(&cmd.src_ieee);
+            if let Some((_, promoted)) = self.pending_tclk_keys.remove(&cmd.src_ieee) {
                 if let Some(rec) = self.ensure_device_entry_mut(cmd.src_ieee) {
                     if let Some(ref mut old_slot) = rec.link_key {
                         old_slot.zeroize();
@@ -406,33 +401,21 @@ impl ZigbeeHost {
             dst_ieee: cmd.src_ieee,
         };
         let aps_cnt = self.shaper.alloc_aps_counter();
-        let frame = if verified {
-            if let Some(&tclk) = self.device_custom_link_key_ref(cmd.src_ieee) {
-                let tclk = Zeroizing::new(tclk);
-                let aps_fc = self.alloc_aps_frame_counter()?;
-                let aps_bytes =
-                    build_confirm_key_aps(&confirm, aps_cnt, aps_fc, self.config.ext_addr, &tclk)?;
-                self.build_encrypted_nwk_data_spinel_with_ieee(
-                    src_short,
-                    Some(cmd.src_ieee),
-                    Some(self.config.ext_addr),
-                    true,
-                    &aps_bytes,
-                )?
-            } else {
-                let mut aps_buf = [0u8; 16];
-                let hdr_len =
-                    ApsHeader::command(aps_cnt, false, true).try_encode_into(&mut aps_buf)?;
-                let confirm_bytes = confirm.encode();
-                aps_buf[hdr_len..hdr_len + confirm_bytes.len()].copy_from_slice(&confirm_bytes);
-                self.build_encrypted_nwk_data_spinel_with_ieee(
-                    src_short,
-                    Some(cmd.src_ieee),
-                    Some(self.config.ext_addr),
-                    true,
-                    &aps_buf[..hdr_len + confirm_bytes.len()],
-                )?
-            }
+        let frame = if let Some(tclk) = verified
+            .then(|| self.device_custom_link_key_ref(cmd.src_ieee).copied())
+            .flatten()
+        {
+            let tclk = Zeroizing::new(tclk);
+            let aps_fc = self.alloc_aps_frame_counter()?;
+            let aps_bytes =
+                build_confirm_key_aps(&confirm, aps_cnt, aps_fc, self.config.ext_addr, &tclk)?;
+            self.build_encrypted_nwk_data_spinel_with_ieee(
+                src_short,
+                Some(cmd.src_ieee),
+                Some(self.config.ext_addr),
+                true,
+                &aps_bytes,
+            )?
         } else {
             let mut aps_buf = [0u8; 16];
             let hdr_len = ApsHeader::command(aps_cnt, false, true).try_encode_into(&mut aps_buf)?;
@@ -507,8 +490,8 @@ impl ZigbeeHost {
                 .device_custom_link_key_ref(aps_originator_ieee)
                 .is_some();
             let new_tclk = Zeroizing::new(
-                if let Some(&(_, staged)) = self.pending_tclk_keys.get(&aps_originator_ieee) {
-                    staged
+                if let Some((_, staged)) = self.pending_tclk_keys.get(&aps_originator_ieee) {
+                    **staged
                 } else if let Some(generated) = self.generate_tclk(aps_originator_ieee) {
                     generated
                 } else {
@@ -596,7 +579,7 @@ impl ZigbeeHost {
             aps_buf[hdr_len..hdr_len + confirm_bytes.len()].copy_from_slice(&confirm_bytes);
             let confirm_frame = self.build_encrypted_nwk_data_spinel_with_ieee(
                 src_addr,
-                Some(verify.src_ieee),
+                Some(aps_originator_ieee),
                 Some(self.config.ext_addr),
                 true,
                 &aps_buf[..hdr_len + confirm_bytes.len()],

@@ -168,6 +168,57 @@ impl ZigbeeHost {
         Ok(out)
     }
 
+    /// Encode an IEEE 802.15.4 Data frame addressed to an extended 64-bit MAC destination
+    /// (`AddrMode::Extended`) with `dst_pan_id = Some(self.config.pan_id)` and coordinator short
+    /// source address directly into a Spinel `IID 1` `PropValueSet(StreamRaw)` `Vec<u8>`.
+    ///
+    /// Used for direct `Transport-Key(NWK)` so newly associated FFD routers receive the key even
+    /// before programming `macShortAddress` into their radio RX filter.
+    pub(in crate::host) fn wrap_mac_data_ext_dst_spinel(
+        &mut self,
+        dst_ieee: u64,
+        ack_request: bool,
+        nwk_frame: &[u8],
+    ) -> Result<Vec<u8>, HostError> {
+        // MAC header (FCF 2 + seq 1 + dst_pan 2 + dst_ext 8 + src_short 2 = 15) + FCS (2) = 17.
+        let psdu_cap = nwk_frame.len() + 17;
+        if psdu_cap > MAX_PSDU_LEN {
+            return Err(HostError::Frame(FrameError::BufferTooSmall));
+        }
+        let tid = self.alloc_spinel_tid();
+        let mac_seq = self.alloc_mac_seq();
+        let frame_pending = self.indirect_tx_len(dst_ieee) > 0;
+        let builder = FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::Data,
+                security_enabled: false,
+                frame_pending,
+                ack_request,
+                pan_id_compression: true,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::Extended,
+                frame_version: FrameVersion::Ieee2003,
+                src_addr_mode: AddrMode::Short,
+            },
+            seq_num: Some(mac_seq),
+            dst_pan_id: Some(self.config.pan_id),
+            dst_addr: Addr::Extended(dst_ieee),
+            src_pan_id: None,
+            src_addr: Addr::Short(COORDINATOR_SHORT_ADDR),
+            aux_security: None,
+            header_ies: &[],
+            payload: nwk_frame,
+        };
+        let mut out = vec![0u8; 3 + psdu_cap];
+        out[0] = SpinelHeader::new(Iid::Zigbee, tid).to_byte();
+        out[1] = SpinelCmd::PropValueSet as u8;
+        out[2] = SpinelProp::StreamRaw.to_u32() as u8;
+        let psdu_len = build_frame(&builder, &mut out[3..])?;
+        out.truncate(3 + psdu_len);
+        Ok(out)
+    }
+
     pub(in crate::host) fn encode_spinel_cmd(
         &mut self,
         cmd: SpinelCmd,

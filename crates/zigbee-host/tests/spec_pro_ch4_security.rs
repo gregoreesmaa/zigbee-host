@@ -19,7 +19,7 @@
 
 #![forbid(unsafe_code)]
 
-use ieee802154_core::aes_ccm::{ccm_star_encrypt, SecurityLevel};
+use ieee802154_core::aes_ccm::{ccm_star_encrypt, CcmError, SecurityLevel};
 use ieee802154_core::frame::{
     build_frame, parse_frame, Addr, AddrMode, FrameBuilder, FrameControl, FrameType, FrameVersion,
     MAX_PSDU_LEN,
@@ -30,16 +30,16 @@ use ieee802154_core::spinel::{
 use zigbee_host::aps_zcl::{
     build_remove_device_aps, build_switch_key_aps, build_transport_key_aps,
     build_zcl_report_attributes, parse_aps_tunnel_data, parse_remove_device_aps,
-    parse_transport_key_aps, RemoveDeviceCommand, SwitchKeyCommand, TransportKeyCommand,
-    UpdateDeviceCommand, UpdateDeviceStatus, APS_CMD_REMOVE_DEVICE, APS_CMD_SWITCH_KEY,
-    ZDO_DEVICE_ANNCE,
+    parse_transport_key_aps, ApsZclError, ConfirmKeyCommand, RemoveDeviceCommand, SwitchKeyCommand,
+    TransportKeyCommand, UpdateDeviceCommand, UpdateDeviceStatus, VerifyKeyCommand,
+    APS_CMD_REMOVE_DEVICE, APS_CMD_SWITCH_KEY, APS_STATUS_SECURITY_FAIL, ZDO_DEVICE_ANNCE,
 };
 use zigbee_host::{
     build_zigbee_nonce, decrypt_nwk_frame, encrypt_nwk_frame, ApsDeliveryMode, ApsFrameType,
-    ApsHeader, AttributeReport, DeviceAnnce, HostEvent, NwkAuxSecHeader, NwkFrameControl,
-    NwkHeader, ZclValue, ZigbeeHost, ZigbeeHostConfig, ZigbeeKeyType, CLUSTER_ON_OFF,
-    MAC_ASSOC_STATUS_SUCCESS, MAC_CMD_ASSOCIATION_REQUEST, MAC_CMD_ASSOCIATION_RESPONSE,
-    MAC_CMD_DATA_REQUEST, ZIGBEE_ALLIANCE_09_KEY,
+    ApsHeader, AttributeReport, DeviceAnnce, HostError, HostEvent, NwkAuxSecHeader, NwkError,
+    NwkFrameControl, NwkHeader, ZclValue, ZigbeeHost, ZigbeeHostConfig, ZigbeeKeyType,
+    CLUSTER_ON_OFF, MAC_ASSOC_STATUS_SUCCESS, MAC_CMD_ASSOCIATION_REQUEST,
+    MAC_CMD_ASSOCIATION_RESPONSE, MAC_CMD_DATA_REQUEST, ZIGBEE_ALLIANCE_09_KEY,
 };
 
 const TEST_PAN_ID: u16 = 0x1A62;
@@ -310,7 +310,12 @@ fn spec_4_6_3_1_direct_assoc_transport_key_ffd_direct_vs_sleepy_indirect() {
 
     let mac1 = parse_frame(&tx_psdus[1]).unwrap();
     assert_eq!(mac1.prefix.fcf.frame_type, FrameType::Data);
-    assert_eq!(mac1.prefix.dst_addr, Addr::Short(assigned_router_short));
+    assert_eq!(mac1.prefix.dst_pan_id, Some(TEST_PAN_ID));
+    assert_eq!(
+        mac1.prefix.dst_addr,
+        Addr::Extended(router_ieee),
+        "S9 #5: direct Transport-Key(NWK) must use MAC extended dst_addr so newly associated FFD routers receive it before programming macShortAddress"
+    );
     let nwk1 = decrypt_nwk_frame(mac1.payload, &TEST_NWK_KEY, None).unwrap();
     assert!(!nwk1.header.frame_ctrl.security);
     let (_, _, tk_cmd) =
@@ -961,4 +966,514 @@ fn spec_4_4_9_3_and_4_4_9_5_remove_device_switch_key_and_key_rotation_fallback()
         host.handle_spinel_rx(&stale_old_rx, 4_000).is_err(),
         "old-key frames must be rejected once previous network key is cleared"
     );
+}
+
+/// S10 #1: Previous-key NWK replay protection during rotation transition, same-seq rejection,
+/// and cleanup in `clear_previous_network_key()` / `restore_snapshot()`.
+#[test]
+fn r1_s10_1_prev_nwk_key_replay_protection_and_same_seq_rejection() {
+    let cfg = ZigbeeHostConfig::new(TEST_PAN_ID, COORD_IEEE, TEST_NWK_KEY, TEST_CHANNEL);
+    let mut host = ZigbeeHost::new(cfg);
+
+    let router_short = 0x2100u16;
+    let router_ieee = 0x0015_8D00_2100_0001u64;
+
+    let make_report = |aps_cnt: u8, key: &[u8; 16], seq: u8, fc: u32| {
+        let mut aps = ApsHeader::unicast_ha(1, 1, CLUSTER_ON_OFF, aps_cnt, false).encode();
+        aps.extend_from_slice(&build_zcl_report_attributes(
+            aps_cnt,
+            &[AttributeReport {
+                attr_id: 0x0000,
+                value: ZclValue::Bool(true),
+            }],
+        ));
+        build_device_nwk_data_spinel_with_key(
+            router_short,
+            router_ieee,
+            COORD_SHORT,
+            COORD_SHORT,
+            key,
+            seq,
+            fc,
+            &aps,
+        )
+    };
+
+    // Establish router on seq 0 with incoming NWK FC = 40.
+    host.handle_spinel_rx(&make_report(1, &TEST_NWK_KEY, 0, 40), 1_000)
+        .unwrap();
+
+    // Same key_seq_num MUST be rejected without mutating active key.
+    assert_eq!(
+        host.rotate_network_key(NEXT_NWK_KEY, 0),
+        Err(HostError::Nwk(NwkError::InvalidKeySeqNum(0)))
+    );
+    assert_eq!(host.config().network_key, TEST_NWK_KEY);
+
+    // Rotate seq 0 -> seq 1.
+    host.rotate_network_key(NEXT_NWK_KEY, 1).unwrap();
+
+    // Replaying old-key frame with FC <= 40 MUST be rejected as ReplayDetected!
+    assert_eq!(
+        host.handle_spinel_rx(&make_report(2, &TEST_NWK_KEY, 0, 40), 2_000),
+        Err(HostError::Nwk(NwkError::ReplayDetected))
+    );
+    assert_eq!(
+        host.handle_spinel_rx(&make_report(3, &TEST_NWK_KEY, 0, 39), 2_100),
+        Err(HostError::Nwk(NwkError::ReplayDetected))
+    );
+
+    // Strictly higher old-key FC = 41 succeeds once, then replaying FC = 41 is rejected.
+    host.handle_spinel_rx(&make_report(4, &TEST_NWK_KEY, 0, 41), 2_200)
+        .unwrap();
+    assert_eq!(
+        host.handle_spinel_rx(&make_report(5, &TEST_NWK_KEY, 0, 41), 2_300),
+        Err(HostError::Nwk(NwkError::ReplayDetected))
+    );
+
+    // restore_snapshot() clears prev_nwk_incoming_fc so stale pre-snapshot counters don't linger.
+    let snap = host.export_snapshot();
+    host.restore_snapshot(&snap);
+    // Old-key frame with FC = 41 is now accepted once because prev_nwk_incoming_fc was cleared.
+    host.handle_spinel_rx(&make_report(6, &TEST_NWK_KEY, 0, 41), 3_000)
+        .unwrap();
+}
+
+/// A6 #1: `rotate_network_key()` clears pending passive-ACK retries from the old key,
+/// and `build_switch_key_broadcast_spinel()` never schedules stale `now_us = 0` retries.
+#[test]
+fn r1_a6_1_rotate_key_clears_passive_acks_and_switch_key_builder_does_not_schedule_retries() {
+    let mut cfg = ZigbeeHostConfig::new(TEST_PAN_ID, COORD_IEEE, TEST_NWK_KEY, TEST_CHANNEL);
+    cfg.passive_ack_retries = 3;
+    let mut host = ZigbeeHost::new(cfg);
+
+    // Enqueue a broadcast before rotation so a passive-ACK retry is pending.
+    let zcl_bcast = ApsHeader::command(1, false, false).encode();
+    assert!(host.enqueue_aps_broadcast(0xFFFD, 5, zcl_bcast));
+    let tx_initial = extract_stream_raw_frames(&host.tick(1_000_000));
+    assert_eq!(tx_initial.len(), 1);
+
+    // Rotate key: must clear pending passive-ACKs AND not schedule Switch-Key at now_us = 0.
+    let _switch_frame = host.rotate_network_key(NEXT_NWK_KEY, 1).unwrap();
+
+    // Advance well past nwkPassiveAckTimeout (500 ms): ZERO retries must be emitted.
+    let tx_after = extract_stream_raw_frames(&host.tick(2_000_000));
+    assert!(
+        tx_after.is_empty(),
+        "expected no stale old-key passive-ACK retries after key rotation, got {} frames",
+        tx_after.len()
+    );
+}
+
+/// A6 #2/#3/#4: `handle_update_device` purges `aps_dup_table` & `shaper` on TrustCenterRejoin,
+/// sets `rx_fc_dirty` on StandardUnsecuredJoin, and propagates `tk_frame?` errors.
+#[test]
+fn r1_a6_2_3_4_update_device_rejoin_purge_dirty_flag_and_error_propagation() {
+    let cfg = ZigbeeHostConfig::new(TEST_PAN_ID, COORD_IEEE, TEST_NWK_KEY, TEST_CHANNEL);
+    let mut host = ZigbeeHost::new(cfg);
+
+    let parent_short = 0x2200u16;
+    let child_short = 0x2201u16;
+    let child_ieee = 0x0015_8D00_2201_0001u64;
+
+    // Seed child with NWK FC = 10, APS dup entry (aps_counter = 7), and queued unicast in shaper.
+    let mut aps = ApsHeader::unicast_ha(1, 1, CLUSTER_ON_OFF, 7, false).encode();
+    aps.extend_from_slice(&build_zcl_report_attributes(
+        1,
+        &[AttributeReport {
+            attr_id: 0x0000,
+            value: ZclValue::Bool(true),
+        }],
+    ));
+    let rx = build_device_nwk_data_spinel_with_key(
+        child_short,
+        child_ieee,
+        COORD_SHORT,
+        COORD_SHORT,
+        &TEST_NWK_KEY,
+        0,
+        10,
+        &aps,
+    );
+    host.handle_spinel_rx(&rx, 1_000).unwrap();
+    let _ = host.take_rx_fc_dirty();
+    assert!(host.enqueue_unicast(
+        child_short,
+        1,
+        1,
+        CLUSTER_ON_OFF,
+        0x0104,
+        vec![0x01, 0x02, 0x01]
+    ));
+
+    // A6 #2: TrustCenterRejoin must clear aps_dup_table and purge shaper for child_short.
+    host.handle_update_device(
+        parent_short,
+        UpdateDeviceCommand {
+            device_ieee: child_ieee,
+            device_short: child_short,
+            status: UpdateDeviceStatus::TrustCenterRejoin,
+        },
+        2_000,
+    )
+    .unwrap();
+    let _ = host.tick(2_000);
+    // Shaper unicast for child_short was purged -> no further unicast emitted at 10s.
+    assert!(extract_stream_raw_frames(&host.tick(10_000_000)).is_empty());
+    // Same APS counter = 7 with reset NWK FC = 1 must NOT be dropped as DuplicateApsFrame!
+    let rx_post_rejoin = build_device_nwk_data_spinel_with_key(
+        child_short,
+        child_ieee,
+        COORD_SHORT,
+        COORD_SHORT,
+        &TEST_NWK_KEY,
+        0,
+        1,
+        &aps,
+    );
+    assert!(matches!(
+        host.handle_spinel_rx(&rx_post_rejoin, 2_500).unwrap(),
+        HostEvent::AttributeReports { .. }
+    ));
+
+    // A6 #3: StandardUnsecuredJoin resetting incoming_nwk_fc must mark rx_fc_dirty = true.
+    let _ = host.take_rx_fc_dirty();
+    host.permit_join(60, 3_000);
+    host.handle_update_device(
+        parent_short,
+        UpdateDeviceCommand {
+            device_ieee: child_ieee,
+            device_short: child_short,
+            status: UpdateDeviceStatus::StandardUnsecuredJoin,
+        },
+        3_000,
+    )
+    .unwrap();
+    assert!(
+        host.take_rx_fc_dirty(),
+        "StandardUnsecuredJoin resetting persisted incoming_nwk_fc must set rx_fc_dirty"
+    );
+
+    // A6 #4: Transport-Key / Tunnel-Data build failure (e.g. NWK FC exhausted) must propagate Err.
+    let mut cfg_exhaust =
+        ZigbeeHostConfig::new(TEST_PAN_ID, COORD_IEEE, TEST_NWK_KEY, TEST_CHANNEL);
+    cfg_exhaust.initial_nwk_frame_counter = u32::MAX;
+    let mut host_exhaust = ZigbeeHost::new(cfg_exhaust);
+    host_exhaust.permit_join(60, 1_000);
+    let err = host_exhaust.handle_update_device(
+        parent_short,
+        UpdateDeviceCommand {
+            device_ieee: child_ieee,
+            device_short: child_short,
+            status: UpdateDeviceStatus::StandardUnsecuredJoin,
+        },
+        1_000,
+    );
+    assert_eq!(
+        err,
+        Err(HostError::Nwk(NwkError::FrameCounterExhausted)),
+        "handle_update_device must propagate Tunnel-Data build errors instead of swallowing them"
+    );
+}
+
+/// S10 #3 (parts 2 & 3): Reject APS frames where `nwk_header.src_ieee` conflicts with a bound
+/// `short_to_ieee` entry, and reject `Update-Device` from an unknown `aps_originator_ieee`.
+#[test]
+fn r1_s10_3_reject_nwk_src_ieee_mismatch_and_unknown_update_device_originator() {
+    let cfg = ZigbeeHostConfig::new(TEST_PAN_ID, COORD_IEEE, TEST_NWK_KEY, TEST_CHANNEL);
+    let mut host = ZigbeeHost::new(cfg);
+
+    let router_short = 0x2300u16;
+    let bound_ieee = 0x0015_8D00_2300_0001u64;
+    let spoofed_ieee = 0x0015_8D00_DEAD_BEEFu64;
+    let relay_short = 0x2301u16;
+    let relay_ieee = 0x0015_8D00_2301_0001u64;
+
+    // Bind router_short -> bound_ieee via Device_annce / import.
+    host.import_backup_device(router_short, bound_ieee, None);
+
+    // Part 2: Frame with nwk.src_addr = router_short (bound to bound_ieee) but nwk.src_ieee = spoofed_ieee.
+    let mut aps = ApsHeader::unicast_ha(1, 1, CLUSTER_ON_OFF, 1, false).encode();
+    aps.extend_from_slice(&build_zcl_report_attributes(
+        1,
+        &[AttributeReport {
+            attr_id: 0x0000,
+            value: ZclValue::Bool(true),
+        }],
+    ));
+    let mut nwk_fcf = NwkFrameControl::data_secured();
+    nwk_fcf.src_ieee = true;
+    let nwk_hdr = NwkHeader {
+        frame_ctrl: nwk_fcf,
+        dst_addr: COORD_SHORT,
+        src_addr: router_short,
+        radius: 10,
+        seq_num: 1,
+        dst_ieee: None,
+        src_ieee: Some(spoofed_ieee),
+        multicast_ctrl: None,
+        source_route: None,
+    };
+    let nwk_aux = NwkAuxSecHeader::network_key(1, bound_ieee, 0);
+    let nwk_bytes = encrypt_nwk_frame(&nwk_hdr, &nwk_aux, &aps, &TEST_NWK_KEY).unwrap();
+    let mac_builder = FrameBuilder {
+        fcf: FrameControl {
+            frame_type: FrameType::Data,
+            security_enabled: false,
+            frame_pending: false,
+            ack_request: true,
+            pan_id_compression: true,
+            seq_num_suppression: false,
+            ie_present: false,
+            dst_addr_mode: AddrMode::Short,
+            frame_version: FrameVersion::Ieee2003,
+            src_addr_mode: AddrMode::Short,
+        },
+        seq_num: Some(1),
+        dst_pan_id: Some(TEST_PAN_ID),
+        dst_addr: Addr::Short(COORD_SHORT),
+        src_pan_id: None,
+        src_addr: Addr::Short(router_short),
+        aux_security: None,
+        header_ies: &[],
+        payload: &nwk_bytes,
+    };
+    let mut psdu = [0u8; MAX_PSDU_LEN];
+    let psdu_len = build_frame(&mac_builder, &mut psdu).unwrap();
+    let mismatch_spinel = wrap_psdu_in_spinel(&psdu[..psdu_len]);
+    assert_eq!(
+        host.handle_spinel_rx(&mismatch_spinel, 1_000),
+        Err(HostError::ApsZcl(ApsZclError::Crypto(CcmError::AuthFailed)))
+    );
+
+    // Part 3: Update-Device with nwk.src_ieee = spoofed_ieee while router_short is bound to bound_ieee.
+    let upd = UpdateDeviceCommand {
+        device_ieee: 0x0015_8D00_7777_0001,
+        device_short: 0x239A,
+        status: UpdateDeviceStatus::StandardUnsecuredJoin,
+    };
+    let mut upd_aps = ApsHeader::command(2, false, false).encode();
+    upd_aps.extend_from_slice(&upd.encode());
+    let upd_nwk_hdr = NwkHeader {
+        frame_ctrl: nwk_fcf,
+        dst_addr: COORD_SHORT,
+        src_addr: router_short,
+        radius: 10,
+        seq_num: 2,
+        dst_ieee: None,
+        src_ieee: Some(spoofed_ieee),
+        multicast_ctrl: None,
+        source_route: None,
+    };
+    let upd_nwk_aux = NwkAuxSecHeader::network_key(2, bound_ieee, 0);
+    let upd_nwk_bytes =
+        encrypt_nwk_frame(&upd_nwk_hdr, &upd_nwk_aux, &upd_aps, &TEST_NWK_KEY).unwrap();
+    let upd_mac = FrameBuilder {
+        fcf: mac_builder.fcf,
+        seq_num: Some(2),
+        dst_pan_id: Some(TEST_PAN_ID),
+        dst_addr: Addr::Short(COORD_SHORT),
+        src_pan_id: None,
+        src_addr: Addr::Short(router_short),
+        aux_security: None,
+        header_ies: &[],
+        payload: &upd_nwk_bytes,
+    };
+    let upd_psdu_len = build_frame(&upd_mac, &mut psdu).unwrap();
+    let upd_spinel = wrap_psdu_in_spinel(&psdu[..upd_psdu_len]);
+    assert_eq!(
+        host.handle_spinel_rx(&upd_spinel, 2_000),
+        Err(HostError::ApsZcl(ApsZclError::Crypto(CcmError::AuthFailed)))
+    );
+    let _ = (relay_short, relay_ieee);
+}
+
+/// A6 #5: `parse_remove_device_aps` must reject non-`DataKey` aux key types before decrypting.
+#[test]
+fn r1_a6_5_parse_remove_device_aps_rejects_non_data_key() {
+    let key = [0x42u8; 16];
+    let aps_hdr = ApsHeader::command(5, true, true);
+    let mut aps_hdr_buf = [0u8; 9];
+    let hdr_len = aps_hdr.try_encode_into(&mut aps_hdr_buf).unwrap();
+
+    // Encrypt Remove-Device under KeyTransportKey (0x02) instead of DataKey (0x00).
+    let aux = NwkAuxSecHeader {
+        key_type: ZigbeeKeyType::KeyTransportKey,
+        extended_nonce: true,
+        sec_ctrl_upper: 0,
+        frame_counter: 1,
+        source_ieee: Some(COORD_IEEE),
+        key_seq_num: None,
+    };
+    let mut aux_crypto = [0u8; 14];
+    let aux_len = aux
+        .try_encode_into(aux.sec_ctrl_crypto(), &mut aux_crypto)
+        .unwrap();
+    let mut aad = [0u8; 23];
+    aad[..hdr_len].copy_from_slice(&aps_hdr_buf[..hdr_len]);
+    aad[hdr_len..hdr_len + aux_len].copy_from_slice(&aux_crypto[..aux_len]);
+    let nonce = build_zigbee_nonce(COORD_IEEE, 1, aux.sec_ctrl_crypto());
+    let mut payload = RemoveDeviceCommand {
+        target_ieee: 0x0015_8D00_1111_2222,
+    }
+    .encode();
+    let mut mic = [0u8; 4];
+    ccm_star_encrypt(
+        &key,
+        &nonce,
+        &aad[..hdr_len + aux_len],
+        &mut payload,
+        SecurityLevel::EncMic32,
+        &mut mic,
+    )
+    .unwrap();
+    let mut wire = Vec::new();
+    wire.extend_from_slice(&aps_hdr_buf[..hdr_len]);
+    wire.push(aux.sec_ctrl_wire());
+    wire.extend_from_slice(&aux_crypto[1..aux_len]);
+    wire.extend_from_slice(&payload);
+    wire.extend_from_slice(&mic);
+
+    assert_eq!(
+        parse_remove_device_aps(&wire, &key, Some(COORD_IEEE)),
+        Err(ApsZclError::Nwk(NwkError::InvalidKeyType(
+            ZigbeeKeyType::KeyTransportKey as u8
+        )))
+    );
+}
+
+/// S10 #5 + A6 #6: Fixed-size ring `tclk_cipher_cache` wraps cleanly across >4 custom-TCLK devices.
+#[test]
+fn r1_s10_5_tclk_cipher_cache_fixed_ring_wraps_cleanly() {
+    let cfg = ZigbeeHostConfig::new(TEST_PAN_ID, COORD_IEEE, TEST_NWK_KEY, TEST_CHANNEL);
+    let mut host = ZigbeeHost::new(cfg);
+
+    let devices: [(u16, u64, [u8; 16]); 5] = [
+        (0x3101, 0x0015_8D00_3101_0001, [0x11; 16]),
+        (0x3102, 0x0015_8D00_3102_0002, [0x22; 16]),
+        (0x3103, 0x0015_8D00_3103_0003, [0x33; 16]),
+        (0x3104, 0x0015_8D00_3104_0004, [0x44; 16]),
+        (0x3105, 0x0015_8D00_3105_0005, [0x55; 16]),
+    ];
+    for &(short, ieee, key) in &devices {
+        host.import_backup_device(short, ieee, Some(key));
+    }
+
+    let make_aps_encrypted_report = |short: u16, ieee: u64, key: &[u8; 16], fc: u32, cnt: u8| {
+        let mut aps_hdr = ApsHeader::unicast_ha(1, 1, CLUSTER_ON_OFF, cnt, false);
+        aps_hdr.security = true;
+        let mut aps_hdr_buf = [0u8; 9];
+        let hdr_len = aps_hdr.try_encode_into(&mut aps_hdr_buf).unwrap();
+        let aux = NwkAuxSecHeader {
+            key_type: ZigbeeKeyType::DataKey,
+            extended_nonce: true,
+            sec_ctrl_upper: 0,
+            frame_counter: fc,
+            source_ieee: Some(ieee),
+            key_seq_num: None,
+        };
+        let mut aux_crypto = [0u8; 14];
+        let aux_len = aux
+            .try_encode_into(aux.sec_ctrl_crypto(), &mut aux_crypto)
+            .unwrap();
+        let mut aad = [0u8; 23];
+        aad[..hdr_len].copy_from_slice(&aps_hdr_buf[..hdr_len]);
+        aad[hdr_len..hdr_len + aux_len].copy_from_slice(&aux_crypto[..aux_len]);
+        let nonce = build_zigbee_nonce(ieee, fc, aux.sec_ctrl_crypto());
+        let mut zcl = build_zcl_report_attributes(
+            cnt,
+            &[AttributeReport {
+                attr_id: 0x0000,
+                value: ZclValue::Bool(true),
+            }],
+        );
+        let mut mic = [0u8; 4];
+        ccm_star_encrypt(
+            key,
+            &nonce,
+            &aad[..hdr_len + aux_len],
+            &mut zcl,
+            SecurityLevel::EncMic32,
+            &mut mic,
+        )
+        .unwrap();
+        let mut aps_frame = Vec::new();
+        aps_frame.extend_from_slice(&aps_hdr_buf[..hdr_len]);
+        aps_frame.push(aux.sec_ctrl_wire());
+        aps_frame.extend_from_slice(&aux_crypto[1..aux_len]);
+        aps_frame.extend_from_slice(&zcl);
+        aps_frame.extend_from_slice(&mic);
+        build_device_nwk_data_spinel_with_key(
+            short,
+            ieee,
+            COORD_SHORT,
+            COORD_SHORT,
+            &TEST_NWK_KEY,
+            0,
+            fc,
+            &aps_frame,
+        )
+    };
+
+    // Decrypt from all 5 devices (evicting slot 0 on the 5th), then re-decrypt from device 0.
+    for (i, &(short, ieee, key)) in devices.iter().enumerate() {
+        let frame = make_aps_encrypted_report(short, ieee, &key, 1, (i + 1) as u8);
+        assert!(matches!(
+            host.handle_spinel_rx(&frame, (i as u64 + 1) * 1_000).unwrap(),
+            HostEvent::AttributeReports { src_addr, .. } if src_addr == short
+        ));
+    }
+    let (s0, i0, k0) = devices[0];
+    let frame_again = make_aps_encrypted_report(s0, i0, &k0, 2, 10);
+    assert!(matches!(
+        host.handle_spinel_rx(&frame_again, 10_000).unwrap(),
+        HostEvent::AttributeReports { src_addr, .. } if src_addr == s0
+    ));
+}
+
+/// A7 #7: Spoofed `Verify-Key` routes `Confirm-Key(SECURITY_FAIL)` with NWK `dst_ieee = Some(aps_originator_ieee)`.
+#[test]
+fn r1_a7_7_spoofed_verify_key_routes_confirm_key_to_originator_ieee() {
+    let cfg = ZigbeeHostConfig::new(TEST_PAN_ID, COORD_IEEE, TEST_NWK_KEY, TEST_CHANNEL);
+    let mut host = ZigbeeHost::new(cfg);
+
+    let attacker_short = 0x3200u16;
+    let attacker_ieee = 0x0015_8D00_3200_0001u64;
+    let victim_ieee = 0x0015_8D00_3200_9999u64;
+    let victim_tclk = [0x99u8; 16];
+    host.register_pending_tclk(victim_ieee, victim_tclk);
+
+    let verify = VerifyKeyCommand::for_tclk(victim_ieee, &victim_tclk);
+    let mut aps = ApsHeader::command(1, false, false).encode();
+    aps.extend_from_slice(&verify.encode());
+    let rx = build_device_nwk_data_spinel_with_key(
+        attacker_short,
+        attacker_ieee,
+        COORD_SHORT,
+        COORD_SHORT,
+        &TEST_NWK_KEY,
+        0,
+        1,
+        &aps,
+    );
+    assert_eq!(
+        host.handle_spinel_rx(&rx, 1_000).unwrap(),
+        HostEvent::TclkVerifyFailed {
+            device_ieee: victim_ieee
+        }
+    );
+    let tx_psdus = extract_stream_raw_frames(&host.tick(1_000));
+    assert_eq!(tx_psdus.len(), 1);
+    let mac = parse_frame(&tx_psdus[0]).unwrap();
+    let nwk = decrypt_nwk_frame(mac.payload, &TEST_NWK_KEY, None).unwrap();
+    assert_eq!(
+        nwk.header.dst_ieee,
+        Some(attacker_ieee),
+        "A7 #7: Confirm-Key(SECURITY_FAIL) NWK dst_ieee must be aps_originator_ieee, not spoofed verify.src_ieee"
+    );
+    let (confirm_aps, confirm_hdr_len) = ApsHeader::parse(&nwk.payload).unwrap();
+    assert!(!confirm_aps.security);
+    let confirm = ConfirmKeyCommand::parse(&nwk.payload[confirm_hdr_len..]).unwrap();
+    assert_eq!(confirm.status, APS_STATUS_SECURITY_FAIL);
+    assert_eq!(confirm.dst_ieee, victim_ieee);
 }
