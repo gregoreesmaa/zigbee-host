@@ -8,8 +8,8 @@ use alloc::vec::Vec;
 
 use ieee802154_core::crc::ieee802154_fcs;
 use ieee802154_core::frame::{
-    build_frame, Addr, AddrMode, FrameBuilder, FrameControl, FrameType, FrameVersion, ParsedFrame,
-    MAX_PSDU_LEN,
+    build_frame, parse_frame, Addr, AddrMode, FrameBuilder, FrameControl, FrameType, FrameVersion,
+    ParsedFrame, MAX_PSDU_LEN,
 };
 use ieee802154_core::spinel::SpinelProp;
 use zeroize::Zeroize;
@@ -256,8 +256,13 @@ impl ZigbeeHost {
                         );
                     }
                 }
+                let is_sleepy = self.pending_rejoin_sleepy.contains_key(&device_ieee)
+                    || self
+                        .ieee_to_short(device_ieee)
+                        .is_some_and(|s| self.is_sleepy_direct_neighbor(s));
                 let mut queue_emptied = false;
                 let mut more_pending = false;
+                let mut direct_followup: Vec<Vec<u8>> = Vec::new();
                 let next_psdu = match self.indirect_tx_queue.get_mut(&device_ieee) {
                     Some(queue) => {
                         let mut popped = None;
@@ -277,6 +282,26 @@ impl ZigbeeHost {
                                 queue.pop_front();
                             } else {
                                 break;
+                            }
+                        }
+                        let is_assoc_rsp = popped.as_ref().is_some_and(|psdu| {
+                            (psdu.first().copied().unwrap_or(0) & 0x07) == 0x03
+                                && parse_frame(psdu).ok().is_some_and(|f| {
+                                    f.payload.first() == Some(&MAC_CMD_ASSOCIATION_RESPONSE)
+                                })
+                        });
+                        if !is_sleepy && is_assoc_rsp {
+                            // Zigbee PRO `05-3474-23` §4.6.3.1 (pp. 481–483): FFD routers
+                            // (`rx_on_when_idle = true`) send only a single MAC Data Request to
+                            // fetch Association Response and never poll again. Flush any staged
+                            // follow-up frames (e.g. `Transport-Key(NWK)`) directly right after
+                            // Association Response instead of trapping them in `indirect_tx_queue`.
+                            while let Some(entry) = queue.pop_front() {
+                                if now_us.saturating_sub(entry.enqueued_at_us)
+                                    < MAC_TRANSACTION_PERSISTENCE_TIME_US
+                                {
+                                    direct_followup.push(entry.psdu);
+                                }
                             }
                         }
                         if queue.is_empty() {
@@ -308,6 +333,20 @@ impl ZigbeeHost {
                     }
                     let spinel = self.encode_spinel_set(SpinelProp::StreamRaw, &psdu);
                     self.immediate_tx.push_back(spinel);
+                    for mut followup_psdu in direct_followup {
+                        if followup_psdu.len() >= 5
+                            && matches!(followup_psdu[0] & 0x07, 0x01 | 0x03)
+                            && (followup_psdu[0] & (1 << 4)) != 0
+                        {
+                            let body_len = followup_psdu.len() - 2;
+                            followup_psdu[0] &= !(1 << 4);
+                            let fcs = ieee802154_fcs(&followup_psdu[..body_len]);
+                            followup_psdu[body_len..].copy_from_slice(&fcs.to_le_bytes());
+                        }
+                        let followup_spinel =
+                            self.encode_spinel_set(SpinelProp::StreamRaw, &followup_psdu);
+                        self.immediate_tx.push_back(followup_spinel);
+                    }
                     true
                 } else {
                     false

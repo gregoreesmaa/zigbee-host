@@ -716,14 +716,12 @@ fn bdb_join_uses_install_code_key_refuses_unknown_and_accepts_provisioned_device
     ));
     let _ = ncp.drain_spinel_tx();
 
-    // Poll 1 -> Association Response, Poll 2 -> Transport-Key encrypted with install-code key.
+    // Single Data Request from FFD router (0x8E) -> Association Response AND direct Transport-Key
+    // encrypted with install-code key (`05-3474-23` §4.6.3.1).
     ncp.feed_spinel_frame(&build_data_request_spinel(pan_id, allowed_ieee, 3), 35_000)
         .unwrap();
-    let _ = ncp.drain_spinel_tx();
-    ncp.feed_spinel_frame(&build_data_request_spinel(pan_id, allowed_ieee, 4), 40_000)
-        .unwrap();
-    let poll2 = ncp.drain_spinel_tx();
-    let tk_raw = poll2
+    let poll1 = ncp.drain_spinel_tx();
+    let tk_raw = poll1
         .iter()
         .find(|raw| {
             let sp = decode_spinel_frame(raw).unwrap();

@@ -4,12 +4,14 @@
 
 use alloc::vec::Vec;
 
+use ieee802154_core::aes_ccm::Aes128;
 use ieee802154_core::frame::{FrameError, FrameType, MAX_PSDU_LEN};
 use zeroize::Zeroize;
 
 use crate::aps_zcl::{
-    build_aps_tunnel_data, build_transport_key_aps, build_transport_key_aps_with_cipher,
-    decrypt_aps_command_payload_into, ApsDeliveryMode, ApsHeader, ApsZclError, TransportKeyCommand,
+    build_aps_tunnel_data, build_remove_device_aps, build_switch_key_aps, build_transport_key_aps,
+    build_transport_key_aps_with_cipher, decrypt_aps_command_payload_into, ApsDeliveryMode,
+    ApsHeader, ApsZclError, RemoveDeviceCommand, SwitchKeyCommand, TransportKeyCommand,
     UpdateDeviceCommand, UpdateDeviceStatus, APS_CMD_REQUEST_KEY, APS_CMD_UPDATE_DEVICE,
     APS_CMD_VERIFY_KEY,
 };
@@ -18,9 +20,10 @@ use crate::host::bdb_13_0402::sec10_tclk::{
 };
 use crate::host::{
     HostError, HostEvent, RxApsMeta, ZigbeeHost, COORDINATOR_SHORT_ADDR, DEV_FLAG_HAS_APS_FC,
-    DEV_FLAG_SENT_EXT_NONCE,
+    DEV_FLAG_HAS_NWK_FC, DEV_FLAG_SENT_EXT_NONCE,
 };
-use crate::nwk::{NwkFrameControl, NwkHeader};
+use crate::nwk::{NwkFrameControl, NwkHeader, NWK_BROADCAST_RX_ON_IDLE};
+use crate::storm_shaper::BroadcastTx;
 
 impl ZigbeeHost {
     #[inline(never)]
@@ -32,7 +35,9 @@ impl ZigbeeHost {
     ) -> Result<Vec<u8>, HostError> {
         let tunnel_payload = build_aps_tunnel_data(dst_ieee, inner_aps_bytes);
         let outer_aps_cnt = self.shaper.alloc_aps_counter();
-        let mut outer_aps = ApsHeader::command(outer_aps_cnt, false, true).encode();
+        // Zigbee PRO `05-3474-23` §4.4.11 (p. 461) & Table 4-7 (p. 429):
+        // Tunnel-Data outer APS header sets security = false, ack_request = false.
+        let mut outer_aps = ApsHeader::command(outer_aps_cnt, false, false).encode();
         outer_aps.extend_from_slice(&tunnel_payload);
         self.build_encrypted_nwk_data_spinel(router_short, true, &outer_aps)
     }
@@ -416,9 +421,13 @@ impl ZigbeeHost {
                     return Err(HostError::ApsZcl(ApsZclError::SecurityNotEnabled));
                 }
                 let upd = UpdateDeviceCommand::parse(cmd_payload)?;
+                // Zigbee PRO `05-3474-23` §4.4.1.3 Table 4-7 (p. 429) & §4.4.1.4 (p. 430):
+                // Accept APS-encrypted Update-Device from routers using either a unique TCLK
+                // or the well-known `ZigBeeAlliance09` key in mixed Zigbee 3.0 + HA 1.2 meshes;
+                // still require `aps.security == true` for DeviceLeft or children with custom keys.
                 if (upd.status == UpdateDeviceStatus::DeviceLeft
                     || self.device_custom_link_key_ref(upd.device_ieee).is_some())
-                    && !(aps.security && originator_has_unique_key)
+                    && !aps.security
                 {
                     return Err(HostError::ApsZcl(ApsZclError::SecurityNotEnabled));
                 }
@@ -603,8 +612,16 @@ impl ZigbeeHost {
                 })
             }
             UpdateDeviceStatus::TrustCenterRejoin => {
-                let is_known = self.device_custom_link_key_ref(upd.device_ieee).is_some();
-                if is_known
+                // Zigbee PRO `05-3474-23` §4.7.3 Table 4-42 (pp. 511–512) & §4.7.3.2 (p. 516):
+                // Allow TC Rejoin for devices with a unique/install-code key, or for already-joined
+                // HA 1.2 / non-TCLK devices in `self.devices` when `allow_rejoins_with_well_known_key`
+                // is enabled (default `true`, matching EmberZNet/Z-Stack/`zigbee-on-host`).
+                let has_unique_key = self.device_custom_link_key_ref(upd.device_ieee).is_some();
+                let is_known_well_known = self.config.allow_rejoins_with_well_known_key
+                    && !self.join_uses_install_code_key
+                    && self.devices.contains_key(&upd.device_ieee);
+                if has_unique_key
+                    || is_known_well_known
                     || (self.is_permit_join_open(now_us) && !self.join_uses_install_code_key)
                 {
                     self.handle_direct_child_roamed(
@@ -626,7 +643,11 @@ impl ZigbeeHost {
                         );
                     }
                     if let Some(rec) = self.devices.get_mut(&upd.device_ieee) {
-                        rec.flags &= !DEV_FLAG_SENT_EXT_NONCE;
+                        // Authenticated router-mediated Trust Center Rejoin: reset incoming
+                        // NWK frame counter so the rejoined device is not locked out by replay checks.
+                        rec.incoming_nwk_fc = 0;
+                        rec.flags &= !(DEV_FLAG_HAS_NWK_FC | DEV_FLAG_SENT_EXT_NONCE);
+                        self.rx_fc_dirty = true;
                     }
                     let aps_fc = self.alloc_aps_frame_counter()?;
                     let cmd = TransportKeyCommand {
@@ -682,5 +703,126 @@ impl ZigbeeHost {
                 })
             }
         }
+    }
+
+    /// Build a Spinel `IID 1` `StreamRaw` frame carrying an NWK+APS-encrypted APS `Remove-Device`
+    /// (`0x07`) command addressed to `parent_short` requesting removal of `target_ieee`
+    /// (`05-3474-23` §4.4.11.3, pp. 465–466; §4.4.1.3 Table 4-7, p. 429).
+    pub fn build_remove_device_spinel(
+        &mut self,
+        parent_short: u16,
+        parent_ieee: u64,
+        target_ieee: u64,
+    ) -> Result<Vec<u8>, HostError> {
+        let cmd = RemoveDeviceCommand { target_ieee };
+        let aps_cnt = self.shaper.alloc_aps_counter();
+        let aps_fc = self.alloc_aps_frame_counter()?;
+        let mut parent_key = self.device_link_key(parent_ieee);
+        let aps_res =
+            build_remove_device_aps(&cmd, aps_cnt, aps_fc, self.config.ext_addr, &parent_key);
+        parent_key.zeroize();
+        let aps_bytes = aps_res?;
+        self.build_encrypted_nwk_data_spinel(parent_short, true, &aps_bytes)
+    }
+
+    /// Build and enqueue an APS `Remove-Device` (`0x07`) command to `parent_short`.
+    pub fn enqueue_remove_device(
+        &mut self,
+        parent_short: u16,
+        parent_ieee: u64,
+        target_ieee: u64,
+        now_us: u64,
+    ) -> Result<(), HostError> {
+        let frame = self.build_remove_device_spinel(parent_short, parent_ieee, target_ieee)?;
+        self.enqueue_reply_spinel(parent_short, frame, now_us);
+        Ok(())
+    }
+
+    /// Build a Spinel `IID 1` `StreamRaw` frame carrying an NWK-encrypted broadcast (`0xFFFD`)
+    /// APS `Switch-Key` (`0x09`) command announcing `key_seq_num` (`05-3474-23` §4.4.11.5 p. 467,
+    /// §4.4.1.3 Table 4-7 p. 429, §4.7.3.12.5 p. 523).
+    pub fn build_switch_key_broadcast_spinel(
+        &mut self,
+        key_seq_num: u8,
+    ) -> Result<Vec<u8>, HostError> {
+        let aps_cnt = self.shaper.alloc_aps_counter();
+        let aps_bytes = build_switch_key_aps(&SwitchKeyCommand { key_seq_num }, aps_cnt, true);
+        let bcast = BroadcastTx {
+            dst_addr: NWK_BROADCAST_RX_ON_IDLE,
+            is_nwk_command: false,
+            radius: 30,
+            payload: aps_bytes,
+        };
+        let mut out = [0u8; MAX_PSDU_LEN + 8];
+        let len = self.build_broadcast_spinel_into(&bcast, &mut out)?;
+        Ok(out[..len].to_vec())
+    }
+
+    /// Enqueue a rate-limited broadcast (`0xFFFD`) APS `Switch-Key` (`0x09`) command through
+    /// the StormShaper broadcast queue.
+    pub fn enqueue_switch_key_broadcast(&mut self, key_seq_num: u8) -> bool {
+        let aps_cnt = self.shaper.alloc_aps_counter();
+        let aps_bytes = build_switch_key_aps(&SwitchKeyCommand { key_seq_num }, aps_cnt, true);
+        self.enqueue_aps_broadcast(NWK_BROADCAST_RX_ON_IDLE, 30, aps_bytes)
+    }
+
+    /// Rotate the active Zigbee Network Key (`05-3474-23` §4.7.3.12.5–4.7.3.12.6, p. 523):
+    /// 1. Builds and returns a broadcast APS `Switch-Key(new_key_seq_num)` Spinel frame encrypted
+    ///    under the **old** active network key so devices can decrypt it and switch.
+    /// 2. Retains the previous `(seq_num, key, cipher)` for incoming NWK decryption fallback
+    ///    during the transition window (never used for outbound frames).
+    /// 3. Activates `new_key` / `new_key_seq_num`, resets outgoing `nwk_frame_counter = 1`, and
+    ///    resets per-device `incoming_nwk_fc = 0` for the new key space.
+    pub fn rotate_network_key(
+        &mut self,
+        new_key: [u8; 16],
+        new_key_seq_num: u8,
+    ) -> Result<Vec<u8>, HostError> {
+        let switch_frame = self.build_switch_key_broadcast_spinel(new_key_seq_num)?;
+        let old_seq = self.config.network_key_seq_num;
+        let old_key = self.config.network_key;
+        let old_cipher = Aes128::new(&old_key);
+        if let Some((_, ref mut prior_key, _)) = self.prev_network_key {
+            prior_key.zeroize();
+        }
+        self.prev_network_key = Some((old_seq, old_key, old_cipher));
+        self.config.network_key = new_key;
+        self.config.network_key_seq_num = new_key_seq_num;
+        self.nwk_cipher = Aes128::new(&self.config.network_key);
+        self.nwk_frame_counter = 1;
+        for rec in self.devices.values_mut() {
+            rec.incoming_nwk_fc = 0;
+            rec.flags &= !DEV_FLAG_HAS_NWK_FC;
+        }
+        self.rx_fc_dirty = true;
+        Ok(switch_frame)
+    }
+
+    /// Explicitly stage a previous network key for incoming NWK decryption fallback during
+    /// key rotation (`05-3474-23` §4.7.3.12.6, p. 523).
+    pub fn set_previous_network_key(&mut self, prev_key_seq_num: u8, prev_key: [u8; 16]) {
+        if let Some((_, ref mut prior_key, _)) = self.prev_network_key {
+            prior_key.zeroize();
+        }
+        let cipher = Aes128::new(&prev_key);
+        self.prev_network_key = Some((prev_key_seq_num, prev_key, cipher));
+    }
+
+    /// Clear and zeroize the previous network key fallback once the rotation transition window ends.
+    pub fn clear_previous_network_key(&mut self) {
+        if let Some((_, ref mut prior_key, _)) = self.prev_network_key {
+            prior_key.zeroize();
+        }
+        self.prev_network_key = None;
+    }
+
+    /// Return whether `allowRejoinsWithWellKnownKey` (`05-3474-23` §4.7.3) is enabled.
+    pub fn allow_rejoins_with_well_known_key(&self) -> bool {
+        self.config.allow_rejoins_with_well_known_key
+    }
+
+    /// Configure `allowRejoinsWithWellKnownKey` (`05-3474-23` §4.7.3).
+    pub fn set_allow_rejoins_with_well_known_key(&mut self, allow: bool) {
+        self.config.allow_rejoins_with_well_known_key = allow;
     }
 }

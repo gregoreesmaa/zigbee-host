@@ -252,6 +252,10 @@ fn unsecured_nwk_rx_accepts_rejoin_request_for_known_and_install_code_devices() 
         .expect("initial secured frame binds known device");
     assert_eq!(host.short_to_ieee(known_short), Some(known_ieee));
 
+    // Under strict Zigbee 3.0 policy (allow_rejoins_with_well_known_key = false), a device
+    // without a unique link key or install code is denied unsecured TC Rejoin when closed.
+    host.set_allow_rejoins_with_well_known_key(false);
+
     let rejoin_payload = build_rejoin_request_cmd(&RejoinRequestCmd { capability: 0x8E });
     let rejoin_rx = build_unsecured_nwk_spinel(
         known_short,

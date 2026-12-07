@@ -423,7 +423,8 @@ fn permit_join_and_simulated_device_join_emits_tc_dev_ind_and_end_device_annce()
     ncp.feed_spinel_frame(&assoc_req, 30_000).unwrap();
     let _ = ncp.drain_spinel_tx();
 
-    // Poll 1: device retrieves MAC Association Response from indirect TX queue.
+    // Single Data Request from FFD router (0x8E): retrieves MAC Association Response AND
+    // receives APS Transport-Key(NWK) directly right after it (`05-3474-23` §4.6.3.1).
     let poll1 = build_data_request_spinel(pan_id, DEVICE_IEEE, 3);
     ncp.feed_spinel_frame(&poll1, 35_000).unwrap();
     let poll1_spinel = ncp.drain_spinel_tx();
@@ -434,14 +435,9 @@ fn permit_join_and_simulated_device_join_emits_tc_dev_ind_and_end_device_annce()
                 && sp.prop == Some(SpinelProp::StreamRaw)
                 && parse_frame(sp.payload).unwrap().prefix.fcf.frame_type == FrameType::MacCommand
         }),
-        "expected MAC Association Response on first Data Request poll"
+        "expected MAC Association Response on Data Request poll"
     );
-
-    // Poll 2: device retrieves APS Transport-Key queued behind Association Response.
-    let poll2 = build_data_request_spinel(pan_id, DEVICE_IEEE, 4);
-    ncp.feed_spinel_frame(&poll2, 40_000).unwrap();
-    let poll2_spinel = ncp.drain_spinel_tx();
-    let tk_raw = poll2_spinel
+    let tk_raw = poll1_spinel
         .iter()
         .find(|raw| {
             let sp = decode_spinel_frame(raw).unwrap();
@@ -449,7 +445,7 @@ fn permit_join_and_simulated_device_join_emits_tc_dev_ind_and_end_device_annce()
                 && sp.prop == Some(SpinelProp::StreamRaw)
                 && parse_frame(sp.payload).unwrap().prefix.fcf.frame_type == FrameType::Data
         })
-        .expect("expected APS Transport-Key on second Data Request poll");
+        .expect("expected direct APS Transport-Key right after Association Response");
 
     // Verify Transport-Key decrypts with ZIGBEE_ALLIANCE_09_KEY and carries TEST_NWK_KEY
     let tk_sp = decode_spinel_frame(tk_raw).unwrap();

@@ -244,6 +244,11 @@ pub struct ZigbeeHostConfig {
     /// APS `Request-Key(TCLK = 0x04)` arrives without a pre-staged entry in `pending_tclk_keys`.
     /// Default: `None` (caller must stage keys via [`ZigbeeHost::register_pending_tclk`]).
     pub tclk_rng_seed: Option<[u8; 32]>,
+    /// Trust Center policy `allowRejoinsWithWellKnownKey` (`05-3474-23` §4.7.3 Table 4-42,
+    /// pp. 511–512). When `true` (default, matching EmberZNet/Z-Stack/`zigbee-on-host`),
+    /// already-joined HA 1.2 / non-TCLK devices recorded in `self.devices` may complete
+    /// Trust Center Rejoin while Permit-Join is closed.
+    pub allow_rejoins_with_well_known_key: bool,
     pub shaper: StormShaperConfig,
 }
 
@@ -268,6 +273,10 @@ impl core::fmt::Debug for ZigbeeHostConfig {
                 } else {
                     "None"
                 },
+            )
+            .field(
+                "allow_rejoins_with_well_known_key",
+                &self.allow_rejoins_with_well_known_key,
             )
             .field("shaper", &self.shaper)
             .finish()
@@ -299,6 +308,7 @@ impl ZigbeeHostConfig {
             nwk_update_id: 0,
             compact_unicast_nonce: false,
             tclk_rng_seed: None,
+            allow_rejoins_with_well_known_key: true,
             shaper: StormShaperConfig::default(),
         }
     }
@@ -486,6 +496,7 @@ impl DeviceRecord {
 pub struct ZigbeeHost {
     config: ZigbeeHostConfig,
     nwk_cipher: Aes128,
+    prev_network_key: Option<(u8, [u8; 16], Aes128)>,
     well_known_data_cipher: Aes128,
     well_known_ktk_cipher: Aes128,
     well_known_klk_cipher: Aes128,
@@ -555,6 +566,9 @@ impl Drop for ZigbeeHost {
         if let Some(ref mut seed) = self.tclk_rng_seed {
             seed.zeroize();
         }
+        if let Some((_, ref mut prev_key, _)) = self.prev_network_key {
+            prev_key.zeroize();
+        }
     }
 }
 
@@ -571,6 +585,7 @@ impl ZigbeeHost {
         Self {
             config,
             nwk_cipher,
+            prev_network_key: None,
             well_known_data_cipher,
             well_known_ktk_cipher,
             well_known_klk_cipher,
