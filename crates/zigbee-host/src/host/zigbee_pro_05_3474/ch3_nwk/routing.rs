@@ -2,11 +2,8 @@
 //! - `Route Request` / `Route Reply`, `Route Record`, source routing & fallback routes.
 //! - `Network Status` failover, `Link Status` periodic TX/RX, and `MTORR`.
 
-use alloc::vec::Vec;
-
 use ieee802154_core::frame::Addr;
 
-use super::child_aging::DEFAULT_END_DEVICE_TIMEOUT_SECS;
 use crate::host::{HostError, ZigbeeHost, COORDINATOR_SHORT_ADDR, MAC_ASSOC_STATUS_SUCCESS};
 use crate::nwk::{
     build_link_status_cmd, build_mtorr_cmd, build_rejoin_response_cmd, build_route_reply_cmd,
@@ -191,43 +188,7 @@ impl ZigbeeHost {
         }
         // Age out direct end-device children whose last_seen_us exceeded their negotiated
         // End Device Timeout (Zigbee PRO §3.6.11).
-        if !self.end_device_children.is_empty() {
-            let mut expired_children: Vec<(u64, Option<u16>)> = Vec::new();
-            for &child_ieee in &self.end_device_children {
-                let short_opt = self.ieee_to_short(child_ieee);
-                let Some(last_seen_us) = short_opt
-                    .and_then(|s| self.neighbors.get(s))
-                    .map(|n| n.last_seen_us)
-                else {
-                    expired_children.push((child_ieee, short_opt));
-                    continue;
-                };
-                let timeout_secs = short_opt
-                    .and_then(|s| self.end_device_timeout_secs(s))
-                    .unwrap_or(DEFAULT_END_DEVICE_TIMEOUT_SECS);
-                let timeout_us = timeout_secs.saturating_mul(1_000_000);
-                if now_us.saturating_sub(last_seen_us) > timeout_us {
-                    expired_children.push((child_ieee, short_opt));
-                }
-            }
-            for (child_ieee, short_opt) in expired_children {
-                let mut child_state_changed = self.remove_end_device_child(child_ieee);
-                self.record_aged_out_child(child_ieee);
-                self.indirect_tx_queue.remove(&child_ieee);
-                for frame in self.build_src_match_remove_frames(child_ieee) {
-                    self.immediate_tx.push_back(frame);
-                }
-                if let Some(short_addr) = short_opt {
-                    self.neighbors.remove(short_addr);
-                    child_state_changed |= self.sleepy_neighbors.remove(&short_addr);
-                    child_state_changed |= self.end_device_timeouts.remove(&short_addr).is_some();
-                    self.neighbor_link_costs.remove(&short_addr);
-                }
-                if child_state_changed {
-                    self.addr_table_dirty = true;
-                }
-            }
-        }
+        self.tick_child_aging(now_us);
         self.enqueue_link_status()
     }
 
@@ -380,12 +341,13 @@ impl ZigbeeHost {
     /// coordinator (`0x0000`) or one of its direct end-device children (`end_device_children`).
     pub(in crate::host) fn handle_nwk_route_request_rx(
         &mut self,
-        src_addr: u16,
+        nwk_header: &NwkHeader,
         mac_src: Addr,
         nwk_payload: &[u8],
         incoming_cost: u8,
         now_us: u64,
     ) -> Result<(), HostError> {
+        let src_addr = nwk_header.src_addr;
         let req = parse_route_request_cmd(nwk_payload)?;
         let is_many_to_one = (req.options & 0x18) != 0;
         if is_many_to_one {
@@ -408,14 +370,17 @@ impl ZigbeeHost {
                 .route_discovery
                 .should_reply(src_addr, req.route_req_id, total_cost, now_us)
             {
+                let originator_ieee = nwk_header
+                    .src_ieee
+                    .or_else(|| self.short_to_ieee.get(&src_addr).copied());
                 let reply = RouteReplyCmd {
                     options: 0,
                     route_req_id: req.route_req_id,
                     originator_addr: src_addr,
                     responder_addr,
-                    path_cost: 0,
-                    originator_ieee: None,
-                    responder_ieee: req.dst_ieee.map(|_| responder_ieee_val),
+                    path_cost: incoming_cost.max(1),
+                    originator_ieee,
+                    responder_ieee: Some(responder_ieee_val),
                 };
                 let reply_bytes = build_route_reply_cmd(&reply);
                 let mac_dst = match mac_src {
@@ -423,9 +388,19 @@ impl ZigbeeHost {
                     _ => src_addr,
                 };
                 if mac_dst != COORDINATOR_SHORT_ADDR && mac_dst < 0xFFF8 {
-                    if let Ok(frame) =
-                        self.build_encrypted_nwk_command_spinel(mac_dst, mac_dst, &reply_bytes)
-                    {
+                    let dst_ieee = self
+                        .short_to_ieee
+                        .get(&mac_dst)
+                        .copied()
+                        .or_else(|| (mac_dst == src_addr).then_some(originator_ieee).flatten());
+                    if let Ok(frame) = self.build_encrypted_nwk_command_spinel_with_options(
+                        mac_dst,
+                        mac_dst,
+                        dst_ieee,
+                        Some(self.config.ext_addr),
+                        30,
+                        &reply_bytes,
+                    ) {
                         self.enqueue_reply_spinel(mac_dst, frame, now_us);
                     }
                 }

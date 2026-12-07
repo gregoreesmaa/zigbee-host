@@ -9574,7 +9574,11 @@ mod tests {
                 status: MAC_ASSOC_STATUS_SUCCESS,
             }
         );
-        assert_eq!(host.short_to_ieee(0x4444), Some(DEVICE_IEEE));
+        assert_eq!(
+            host.short_to_ieee(0x4444),
+            None,
+            "unauthenticated unsecured TC Rejoin for an install-code device must not bind short_to_ieee before authentication"
+        );
         let tx2 = host.tick(3_000);
         assert_eq!(tx2.len(), 2, "expected RejoinResponse + Transport-Key(NWK)");
         // Frame 0: RejoinResponse(SUCCESS)
@@ -16695,13 +16699,30 @@ mod tests {
                 && d.payload == alias_short.to_le_bytes()
         }));
 
-        // 4. Awake rejoin (rx_on_when_idle = true) while indirect TX is queued removes stale indirect TX
+        // 4. Unauthenticated awake unsecured rejoin for a known device must NOT wipe indirect TX;
+        // a NWK-secured awake rejoin (rx_on_when_idle = true) DOES remove stale indirect TX
         // and emits MacSrcMatch removal frames for sed_ieee / known_short.
         assert!(host.indirect_tx_len(sed_ieee) > 0);
-        let awake_rx = build_unsecured_rejoin(known_short, sed_ieee, 0x8E, 3);
-        host.handle_spinel_rx(&awake_rx, 3_000).unwrap();
+        let awake_unsec_rx = build_unsecured_rejoin(known_short, sed_ieee, 0x8E, 3);
+        host.handle_spinel_rx(&awake_unsec_rx, 3_000).unwrap();
+        assert!(
+            host.indirect_tx_len(sed_ieee) > 0,
+            "unauthenticated unsecured Rejoin must not wipe indirect_tx_queue for a known device"
+        );
+        let _ = host.tick(3_000);
+        let awake_sec_cmd = build_rejoin_request_cmd(&RejoinRequestCmd { capability: 0x8E });
+        let awake_sec_rx = wrap_device_spinel_data(
+            0x1A62,
+            known_short,
+            sed_ieee,
+            &TEST_NWK_KEY,
+            1,
+            NwkFrameType::Command,
+            &awake_sec_cmd,
+        );
+        host.handle_spinel_rx(&awake_sec_rx, 3_500).unwrap();
         assert_eq!(host.indirect_tx_len(sed_ieee), 0);
-        let tx_awake = host.tick(3_000);
+        let tx_awake = host.tick(3_500);
         assert!(tx_awake.iter().any(|f| {
             let d = decode_spinel_frame(f).unwrap();
             d.cmd == SpinelCmd::PropValueRemove
@@ -18617,15 +18638,11 @@ mod tests {
         assert!(!entry.is_end_device);
 
         let tx = host.tick(10_000);
-        let rsp_frame = tx
-            .iter()
-            .find(|f| decode_spinel_frame(f).unwrap().prop == Some(SpinelProp::StreamRaw))
-            .expect("router receives EndDeviceTimeoutRsp(UNSUPPORTED_FEATURE)");
-        let mac = parse_frame(decode_spinel_frame(rsp_frame).unwrap().payload).unwrap();
-        let dec = decrypt_nwk_frame(mac.payload, &TEST_NWK_KEY, None).unwrap();
-        let rsp = parse_end_device_timeout_rsp_cmd(&dec.payload).unwrap();
-        assert_eq!(rsp.status, ED_TIMEOUT_STATUS_UNSUPPORTED_FEATURE);
-        assert_eq!(rsp.parent_info, 0);
+        assert!(
+            !tx.iter()
+                .any(|f| decode_spinel_frame(f).unwrap().prop == Some(SpinelProp::StreamRaw)),
+            "0x0B from a known Router must be dropped silently without emitting a response"
+        );
     }
 
     #[test]
@@ -19189,6 +19206,7 @@ mod tests {
     fn unsecured_rejoin_child_state_transitions_dirty_addr_table() {
         let mut cfg = ZigbeeHostConfig::new(0x1A62, COORD_IEEE, TEST_NWK_KEY, 15);
         cfg.max_end_device_children = 4;
+        cfg.allow_rejoins_with_well_known_key = false;
         let mut host = ZigbeeHost::new(cfg);
 
         // Pre-bind short<->ieee without a custom link key (is_known == false), so bind_short_to_ieee
@@ -19692,6 +19710,9 @@ mod tests {
         assert_eq!(host.end_device_timeout(s2), None);
 
         // 3. Unsecured NWK_CMD_REJOIN_REQUEST (is_ffd = true, permit_open = true, !is_known)
+        //    With allow_rejoins_with_well_known_key = true (default), an already-known device
+        //    is protected against unauthenticated state mutation; with !is_known (e.g. well-known
+        //    key rejoins disabled) while Permit-Join is open, FFD rejoin clears end_device_timeout.
         let (s3, i3) = (0x4643u16, 0x0015_8D00_8C00_0043u64);
         attach_ed(&mut host, s3, i3, 5_000);
         let unsec_hdr = NwkHeader {
@@ -19720,7 +19741,11 @@ mod tests {
         unsec_nwk[uhl..].copy_from_slice(&rejoin_ffd);
         let rx3 = wrap_raw_nwk_spinel(0x1A62, s3, &unsec_nwk);
         host.handle_spinel_rx(&rx3, 6_000).unwrap();
-        assert_eq!(host.end_device_timeout(s3), None);
+        assert_eq!(
+            host.end_device_timeout(s3),
+            Some(5),
+            "already-known device must not have child timeout wiped by unauthenticated unsecured Rejoin"
+        );
 
         // 4. MAC AssociationRequest (is_ffd = true)
         let (s4, i4) = (0x4644u16, 0x0015_8D00_8C00_0044u64);

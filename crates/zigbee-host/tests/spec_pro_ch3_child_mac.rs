@@ -720,7 +720,7 @@ fn end_device_timeout_req_readmits_untracked_sed_as_sleepy_and_rejects_with_0x02
     );
     assert_eq!(rsp_full.parent_info, 0);
 
-    // C. Known Router (non-child) sending 0x0B -> rejected with 0x02 (UNSUPPORTED_FEATURE).
+    // C. Known Router (non-child) sending 0x0B -> dropped silently (no response emitted).
     host.import_backup_device(router_short, router_ieee, None);
     let ls = build_link_status_cmd(&[], true, true);
     let ls_rx = build_secured_nwk_rx(
@@ -747,14 +747,9 @@ fn end_device_timeout_req_readmits_untracked_sed_as_sleepy_and_rejects_with_0x02
     host.handle_spinel_rx(&rx_router, 90_000).unwrap();
     let tx_router = host.tick(90_000);
     let raw_router = extract_stream_raw_payloads(&tx_router);
-    assert_eq!(raw_router.len(), 1);
-    let mac_router = parse_frame(&raw_router[0]).unwrap();
-    let dec_router =
-        decrypt_nwk_frame(mac_router.payload, &TEST_NWK_KEY, Some(COORD_IEEE)).unwrap();
-    let rsp_router = parse_end_device_timeout_rsp_cmd(&dec_router.payload).unwrap();
-    assert_eq!(
-        rsp_router.status, ED_TIMEOUT_STATUS_UNSUPPORTED_FEATURE,
-        "05-3474-23 Table 3-61 (p. 316): non-child Router 0x0B rejection must return 0x02"
+    assert!(
+        raw_router.is_empty(),
+        "0x0B from a known Router must be dropped silently without emitting End_Device_Timeout_Rsp"
     );
 
     // D. Invalid timeout index (> 14) still returns 0x01 (INCORRECT_VALUE).
@@ -798,7 +793,10 @@ fn end_device_timeout_req_readmits_untracked_sed_as_sleepy_and_rejects_with_0x02
 /// `Disassociation Notification` (`0x03`) removes the direct child.
 #[test]
 fn annex_d_orphan_notification_realignment_and_disassociation_notification() {
-    let mut host = new_host(8);
+    let mut cfg = ZigbeeHostConfig::new(TEST_PAN_ID, COORD_IEEE, TEST_NWK_KEY, TEST_CHANNEL);
+    cfg.max_end_device_children = 8;
+    cfg.allow_unauthenticated_mac_disassoc = true;
+    let mut host = ZigbeeHost::new(cfg);
     let sed_ieee = 0x0015_8D00_CC05_0001u64;
     let unknown_ieee = 0x0015_8D00_CC05_9999u64;
     let sed_short = join_direct_sed(&mut host, sed_ieee, 1_000_000);
@@ -895,4 +893,35 @@ fn annex_d_orphan_notification_realignment_and_disassociation_notification() {
             "Disassociation Notification must remove direct child from end_device_children"
         );
     }
+}
+
+/// 6. S10 #2: Unauthenticated MAC `Disassociation Notification` (`0x03`) is ignored by default
+/// (`allow_unauthenticated_mac_disassoc == false`) so zero-key attackers cannot wipe child state.
+#[test]
+fn mac_disassociation_notification_ignored_by_default() {
+    let mut host = new_host(8);
+    assert!(!host.config().allow_unauthenticated_mac_disassoc);
+    let sed_ieee = 0x0015_8D00_CC06_0001u64;
+    let sed_short = join_direct_sed(&mut host, sed_ieee, 1_000_000);
+    assert!(host.is_sleepy_direct_neighbor(sed_short));
+
+    let disassoc = build_mac_cmd_rx(
+        TEST_PAN_ID,
+        Addr::Short(COORD_SHORT),
+        None,
+        Addr::Extended(sed_ieee),
+        true,
+        12,
+        &[MAC_CMD_DISASSOCIATION_NOTIFICATION, 0x02],
+    );
+    let ev = host.handle_spinel_rx(&disassoc, 1_400_000).unwrap();
+    assert_eq!(ev, HostEvent::IgnoredMacFrame(FrameType::MacCommand));
+    assert!(
+        host.neighbors().get(sed_short).is_some(),
+        "default config must ignore unauthenticated MAC Disassociation and keep neighbor"
+    );
+    assert!(
+        host.is_sleepy_direct_neighbor(sed_short),
+        "default config must preserve sleepy child state on unauthenticated MAC Disassociation"
+    );
 }

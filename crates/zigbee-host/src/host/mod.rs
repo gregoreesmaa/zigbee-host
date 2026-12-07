@@ -108,6 +108,15 @@ const MAX_PENDING_REJOIN_SLEEPY: usize = 16;
 /// TTL for pending sleepy-rejoin hints (`30 s`).
 const PENDING_REJOIN_SLEEPY_TTL_US: u64 = 30_000_000;
 
+/// Maximum pending Trust Center rejoin frame-counter re-anchor entries (`device_ieee -> ts_us`).
+const MAX_PENDING_TC_REJOIN_FC_RESET: usize = 32;
+
+/// TTL for pending Trust Center rejoin frame-counter re-anchor window (`30 s`).
+const PENDING_TC_REJOIN_FC_RESET_TTL_US: u64 = 30_000_000;
+
+/// Cadence for checking direct end-device child aging in [`ZigbeeHost::tick_with`] (`1 s`).
+const CHILD_AGING_TICK_INTERVAL_US: u64 = 1_000_000;
+
 /// Maximum aged-out direct end-device IEEE entries retained so a subsequent MAC `Data Request`
 /// poll triggers an NWK `Leave(request=1, rejoin=1)` per `05-3474-23` §3.6.10.4 (p. 402).
 const MAX_AGED_OUT_CHILDREN: usize = 32;
@@ -244,7 +253,7 @@ pub struct ZigbeeHostConfig {
     /// Initial outgoing APS security frame counter (load from NV storage on restart; default `1`).
     pub initial_aps_frame_counter: u32,
     pub channel: u8,
-    /// Maximum direct end-device children (default `0` -> `end_device_capacity = false`).
+    /// Maximum direct end-device children (default [`MAX_END_DEVICE_CHILDREN`]).
     pub max_end_device_children: u8,
     pub nwk_update_id: u8,
     /// When `true`, unicasts to devices whose IEEE address is known omit the 8-byte
@@ -276,6 +285,10 @@ pub struct ZigbeeHostConfig {
     /// BDB `bdbTrustCenterRequireKeyExchange` (`13-0402` §10.2.5 / `SWRA198` §3.13.1.8 p. 210).
     /// Default `true`.
     pub tc_require_key_exchange: bool,
+    /// Allow unauthenticated IEEE 802.15.4 MAC `Disassociation Notification` (`0x03`) frames to
+    /// remove direct child/neighbor/route state. Default `false` so zero-key attackers cannot
+    /// wipe coordinator state on a Zigbee PRO network (Zigbee PRO uses NWK-secured `Leave`).
+    pub allow_unauthenticated_mac_disassoc: bool,
     pub shaper: StormShaperConfig,
 }
 
@@ -308,6 +321,10 @@ impl core::fmt::Debug for ZigbeeHostConfig {
             )
             .field("passive_ack_retries", &self.passive_ack_retries)
             .field("tc_require_key_exchange", &self.tc_require_key_exchange)
+            .field(
+                "allow_unauthenticated_mac_disassoc",
+                &self.allow_unauthenticated_mac_disassoc,
+            )
             .field("shaper", &self.shaper)
             .finish()
     }
@@ -323,7 +340,8 @@ impl Drop for ZigbeeHostConfig {
 }
 
 impl ZigbeeHostConfig {
-    /// Construct a coordinator config with `max_end_device_children = 0` and default storm shaper.
+    /// Construct a coordinator config with `max_end_device_children = MAX_END_DEVICE_CHILDREN`
+    /// and default storm shaper.
     pub fn new(pan_id: u16, ext_addr: u64, network_key: [u8; 16], channel: u8) -> Self {
         Self {
             pan_id,
@@ -342,6 +360,7 @@ impl ZigbeeHostConfig {
             allow_rejoins_with_well_known_key: true,
             passive_ack_retries: 0,
             tc_require_key_exchange: true,
+            allow_unauthenticated_mac_disassoc: false,
             shaper: StormShaperConfig::default(),
         }
     }
@@ -616,7 +635,9 @@ pub struct ZigbeeHost {
     indirect_tx_queue: FxHashMap<u64, VecDeque<IndirectTxEntry>>,
     rejoin_poll_aliases: FxHashMap<u16, u64>,
     pending_rejoin_sleepy: FxHashMap<u64, u64>,
+    pending_tc_rejoin_fc_reset: FxHashMap<u64, u64>,
     next_indirect_tx_expiry_us: u64,
+    next_child_aging_due_us: u64,
     aps_dup_table: ApsDupTable,
     gp_dup: crate::green_power::GpDuplicateTable,
     end_device_timeouts: FxHashMap<u16, u8>,
@@ -704,7 +725,9 @@ impl ZigbeeHost {
             indirect_tx_queue: FxHashMap::default(),
             rejoin_poll_aliases: FxHashMap::default(),
             pending_rejoin_sleepy: FxHashMap::default(),
+            pending_tc_rejoin_fc_reset: FxHashMap::default(),
             next_indirect_tx_expiry_us: u64::MAX,
+            next_child_aging_due_us: 0,
             aps_dup_table: ApsDupTable::new(APS_DUP_TTL_US),
             gp_dup: crate::green_power::GpDuplicateTable::new(),
             end_device_timeouts: FxHashMap::default(),
@@ -1113,6 +1136,9 @@ impl ZigbeeHost {
     pub fn tick_with(&mut self, now_us: u64, mut emit: impl FnMut(&[u8])) {
         self.last_tick_us = self.last_tick_us.max(now_us);
         self.rebase_restored_children(now_us);
+        if !self.end_device_children.is_empty() && now_us >= self.next_child_aging_due_us {
+            self.tick_child_aging(now_us);
+        }
         if self.periodic_link_status_enabled {
             self.tick_link_status(now_us);
         }
@@ -1376,6 +1402,7 @@ impl ZigbeeHost {
             self.immediate_tx.push_back(frame);
         }
         self.pending_rejoin_sleepy.remove(&device_ieee);
+        self.pending_tc_rejoin_fc_reset.remove(&device_ieee);
         self.clear_aged_out_child(device_ieee);
         let mapped_short = self
             .devices
