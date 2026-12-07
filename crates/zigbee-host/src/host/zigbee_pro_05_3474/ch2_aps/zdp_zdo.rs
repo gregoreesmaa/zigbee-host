@@ -58,6 +58,7 @@ impl ZigbeeHost {
         }
     }
 
+    #[inline(never)]
     pub(in crate::host) fn collect_assoc_dev_page(
         &self,
         target_nwk: u16,
@@ -103,80 +104,79 @@ impl ZigbeeHost {
         match aps.cluster_id {
             Some(ZDO_DEVICE_ANNCE) => {
                 let annce = DeviceAnnce::parse(aps_payload)?;
-                if annce.nwk_addr != COORDINATOR_SHORT_ADDR
-                    && annce.nwk_addr < 0xFFF8
-                    && annce.ieee_addr != self.config.ext_addr
-                    && annce.ieee_addr != 0
-                    && annce.ieee_addr != u64::MAX
+                if annce.nwk_addr == COORDINATOR_SHORT_ADDR
+                    || annce.nwk_addr >= 0xFFF8
+                    || annce.ieee_addr == self.config.ext_addr
+                    || annce.ieee_addr == 0
+                    || annce.ieee_addr == u64::MAX
                 {
-                    self.bind_short_to_ieee(annce.nwk_addr, annce.ieee_addr);
-                    let mut child_state_changed = false;
-                    let mut cleared_sleepy = false;
-                    let dev_type = if annce.is_ffd() {
-                        self.pending_rejoin_sleepy.remove(&annce.ieee_addr);
-                        child_state_changed |= self.remove_end_device_child(annce.ieee_addr);
-                        if self.sleepy_neighbors.remove(&annce.nwk_addr) {
-                            child_state_changed = true;
-                            cleared_sleepy = true;
-                        }
-                        child_state_changed |=
-                            self.end_device_timeouts.remove(&annce.nwk_addr).is_some();
-                        DeviceType::Router
+                    return Ok(Some((HostEvent::IgnoredMacFrame(FrameType::Data), None)));
+                }
+                self.bind_short_to_ieee(annce.nwk_addr, annce.ieee_addr);
+                let mut child_state_changed = false;
+                let mut cleared_sleepy = false;
+                let dev_type = if annce.is_ffd() {
+                    self.pending_rejoin_sleepy.remove(&annce.ieee_addr);
+                    child_state_changed |= self.remove_end_device_child(annce.ieee_addr);
+                    if self.sleepy_neighbors.remove(&annce.nwk_addr) {
+                        child_state_changed = true;
+                        cleared_sleepy = true;
+                    }
+                    child_state_changed |=
+                        self.end_device_timeouts.remove(&annce.nwk_addr).is_some();
+                    DeviceType::Router
+                } else {
+                    DeviceType::EndDevice
+                };
+                // Only populate 1-hop neighbor table when the Device_annce arrived
+                // directly from the announcing device (not relayed by a router).
+                let is_direct_hop = mac_src == Addr::Short(annce.nwk_addr)
+                    || mac_src == Addr::Extended(annce.ieee_addr);
+                if is_direct_hop {
+                    if dev_type == DeviceType::EndDevice
+                        && !self.end_device_children.contains(&annce.ieee_addr)
+                        && self
+                            .restore_pending_rejoin_sleepy_on_device_annce(annce.ieee_addr, now_us)
+                    {
+                        child_state_changed = true;
+                    }
+                    let allow_neighbor = if dev_type == DeviceType::EndDevice {
+                        self.end_device_children.contains(&annce.ieee_addr)
                     } else {
-                        DeviceType::EndDevice
+                        true
                     };
-                    // Only populate 1-hop neighbor table when the Device_annce arrived
-                    // directly from the announcing device (not relayed by a router).
-                    let is_direct_hop = mac_src == Addr::Short(annce.nwk_addr)
-                        || mac_src == Addr::Extended(annce.ieee_addr);
-                    if is_direct_hop {
-                        if dev_type == DeviceType::EndDevice
-                            && !self.end_device_children.contains(&annce.ieee_addr)
-                            && self.restore_pending_rejoin_sleepy_on_device_annce(
-                                annce.ieee_addr,
-                                now_us,
-                            )
-                        {
+                    if allow_neighbor {
+                        self.source_routes.remove(annce.nwk_addr);
+                        let rx_on_when_idle =
+                            dev_type == DeviceType::Router || annce.rx_on_when_idle();
+                        if self.set_neighbor_rx_on_when_idle(annce.nwk_addr, rx_on_when_idle) {
                             child_state_changed = true;
-                        }
-                        let allow_neighbor = if dev_type == DeviceType::EndDevice {
-                            self.end_device_children.contains(&annce.ieee_addr)
-                        } else {
-                            true
-                        };
-                        if allow_neighbor {
-                            self.source_routes.remove(annce.nwk_addr);
-                            let rx_on_when_idle =
-                                dev_type == DeviceType::Router || annce.rx_on_when_idle();
-                            if self.set_neighbor_rx_on_when_idle(annce.nwk_addr, rx_on_when_idle) {
-                                child_state_changed = true;
-                                if rx_on_when_idle {
-                                    cleared_sleepy = true;
-                                }
+                            if rx_on_when_idle {
+                                cleared_sleepy = true;
                             }
-                            self.upsert_neighbor(NeighborEntry {
-                                short_addr: annce.nwk_addr,
-                                ext_addr: Some(annce.ieee_addr),
-                                device_type: dev_type,
-                                incoming_cost,
-                                outgoing_cost: 1,
-                                age: 0,
-                                lqi,
-                                last_seen_us: now_us,
-                            });
                         }
+                        self.upsert_neighbor(NeighborEntry {
+                            short_addr: annce.nwk_addr,
+                            ext_addr: Some(annce.ieee_addr),
+                            device_type: dev_type,
+                            incoming_cost,
+                            outgoing_cost: 1,
+                            age: 0,
+                            lqi,
+                            last_seen_us: now_us,
+                        });
                     }
-                    if cleared_sleepy && self.indirect_tx_queue.remove(&annce.ieee_addr).is_some() {
-                        if self.indirect_tx_queue.is_empty() {
-                            self.next_indirect_tx_expiry_us = u64::MAX;
-                        }
-                        for frame in self.build_src_match_remove_frames(annce.ieee_addr) {
-                            self.push_immediate_tx(frame);
-                        }
+                }
+                if cleared_sleepy && self.indirect_tx_queue.remove(&annce.ieee_addr).is_some() {
+                    if self.indirect_tx_queue.is_empty() {
+                        self.next_indirect_tx_expiry_us = u64::MAX;
                     }
-                    if child_state_changed {
-                        self.addr_table_dirty = true;
+                    for frame in self.build_src_match_remove_frames(annce.ieee_addr) {
+                        self.push_immediate_tx(frame);
                     }
+                }
+                if child_state_changed {
+                    self.addr_table_dirty = true;
                 }
                 return Ok(Some((HostEvent::DeviceAnnounced(annce), None)));
             }
@@ -581,16 +581,47 @@ impl ZigbeeHost {
             }
             Some(ZDO_PARENT_ANNCE) => {
                 let (tsn, _count, child_bytes) = parse_parent_annce_header(aps_payload)?;
-                let mut matched = [0u64; 9];
-                let mut matched_len = 0usize;
+                let mut chunk_buf = [0u64; 7];
+                let mut chunk_len = 0usize;
+                let mut any_replied = false;
                 let mut child_state_changed = false;
                 for chunk in child_bytes.as_chunks::<8>().0 {
                     let child_ieee = u64::from_le_bytes(*chunk);
-                    if self.end_device_children.contains(&child_ieee) {
-                        if matched_len < matched.len() {
-                            matched[matched_len] = child_ieee;
-                            matched_len += 1;
+                    if !self.end_device_children.contains(&child_ieee) {
+                        continue;
+                    }
+                    let active_in_neighbors = self
+                        .ieee_to_short(child_ieee)
+                        .and_then(|s| self.neighbors.get(s))
+                        .is_some_and(|n| n.device_type == DeviceType::EndDevice)
+                        || self.neighbors.iter().any(|n| {
+                            n.device_type == DeviceType::EndDevice && n.ext_addr == Some(child_ieee)
+                        });
+                    if active_in_neighbors {
+                        // Active child of coordinator: keep coordinator state intact and notify
+                        // announcing router via Parent_annce_rsp (chunked <= 7 IEEEs per frame).
+                        chunk_buf[chunk_len] = child_ieee;
+                        chunk_len += 1;
+                        if chunk_len == chunk_buf.len() {
+                            if self.build_zdo_reply_spinel(
+                                src_addr,
+                                ZDO_PARENT_ANNCE_RSP,
+                                now_us,
+                                |_, buf| {
+                                    ParentAnnceRsp::encode_slice_into(
+                                        tsn,
+                                        ZDO_STATUS_SUCCESS,
+                                        &chunk_buf[..chunk_len],
+                                        buf,
+                                    )
+                                },
+                            ) {
+                                any_replied = true;
+                            }
+                            chunk_len = 0;
                         }
+                    } else {
+                        // Stale child (absent from neighbor table): evict and omit from response.
                         if self.remove_end_device_child(child_ieee) {
                             child_state_changed = true;
                         }
@@ -600,13 +631,6 @@ impl ZigbeeHost {
                             }
                             if self.end_device_timeouts.remove(&short).is_some() {
                                 child_state_changed = true;
-                            }
-                            if self
-                                .neighbors
-                                .get(short)
-                                .is_some_and(|n| n.device_type == DeviceType::EndDevice)
-                            {
-                                self.neighbors.remove(short);
                             }
                         }
                         if self.indirect_tx_queue.remove(&child_ieee).is_some() {
@@ -622,24 +646,25 @@ impl ZigbeeHost {
                 if child_state_changed {
                     self.addr_table_dirty = true;
                 }
-                if matched_len == 0 {
-                    return Ok(Some((HostEvent::IgnoredMacFrame(FrameType::Data), None)));
+                if chunk_len > 0
+                    && self.build_zdo_reply_spinel(
+                        src_addr,
+                        ZDO_PARENT_ANNCE_RSP,
+                        now_us,
+                        |_, buf| {
+                            ParentAnnceRsp::encode_slice_into(
+                                tsn,
+                                ZDO_STATUS_SUCCESS,
+                                &chunk_buf[..chunk_len],
+                                buf,
+                            )
+                        },
+                    )
+                {
+                    any_replied = true;
                 }
-                let replied = self.build_zdo_reply_spinel(
-                    src_addr,
-                    ZDO_PARENT_ANNCE_RSP,
-                    now_us,
-                    |_, buf| {
-                        ParentAnnceRsp::encode_slice_into(
-                            tsn,
-                            ZDO_STATUS_SUCCESS,
-                            &matched[..matched_len],
-                            buf,
-                        )
-                    },
-                );
                 return Ok(Some((
-                    if replied {
+                    if any_replied {
                         HostEvent::ZdoRequestReplied {
                             src_addr,
                             cluster_id: ZDO_PARENT_ANNCE,

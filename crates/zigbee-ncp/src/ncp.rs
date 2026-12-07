@@ -55,8 +55,6 @@ pub(crate) const COORD_SHORT_ADDR: u16 = 0x0000;
 pub(crate) const MAC_BROADCAST_ADDR: u16 = 0xFFFF;
 /// Zigbee NWK broadcast to all rx-on-when-idle devices (`0xFFFD`).
 pub(crate) const NWK_BROADCAST_RX_ON_IDLE: u16 = 0xFFFD;
-/// Zigbee NWK broadcast to all routers & coordinator (`0xFFFC`).
-pub(crate) const NWK_BROADCAST_ROUTERS: u16 = 0xFFFC;
 /// Zigbee ZDO Device_annce cluster ID (`0x0013`).
 pub(crate) const ZDO_DEVICE_ANNCE_CLUSTER: u16 = 0x0013;
 

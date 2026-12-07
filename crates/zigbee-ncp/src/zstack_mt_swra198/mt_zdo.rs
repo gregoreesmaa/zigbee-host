@@ -17,7 +17,7 @@ use zigbee_znp::{
 
 use crate::ncp::{
     flush_host_spinel_into, FrameQueue, ZigbeeNcp, COORD_SHORT_ADDR, MAC_BROADCAST_ADDR,
-    NWK_BROADCAST_ROUTERS, NWK_BROADCAST_RX_ON_IDLE, ZDO_DEVICE_ANNCE_CLUSTER,
+    NWK_BROADCAST_RX_ON_IDLE, ZDO_DEVICE_ANNCE_CLUSTER,
 };
 
 impl<N: NvStore> ZigbeeNcp<N> {
@@ -176,14 +176,13 @@ impl<N: NvStore> ZigbeeNcp<N> {
             mac_dst_addr,
             data,
         };
-        let mut buf = [0u8; MAX_PAYLOAD_LEN];
-        if let Ok(len) = cb.encode_payload_into(&mut buf) {
-            self.push_znp_frame_ref(MtFrameRef::areq(
-                MtSubsys::Zdo,
-                zdo_cmd::MSG_CB_INCOMING,
-                &buf[..len],
-            ));
-        }
+        self.push_znp_frame_with(
+            MtCmdType::Areq,
+            MtSubsys::Zdo,
+            zdo_cmd::MSG_CB_INCOMING,
+            MAX_PAYLOAD_LEN,
+            |buf| cb.encode_payload_into(buf).ok(),
+        );
     }
 
     /// Emit `ZDO_LEAVE_IND` (`SWRA198` §3.12.2.29), purge group membership when not rejoining,
@@ -310,13 +309,18 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 (0, &[])
             };
             let was_broadcast = aps_meta.map_or(0, |m| u8::from(m.was_broadcast));
+            let mac_dst_addr = if was_broadcast != 0 {
+                MAC_BROADCAST_ADDR
+            } else {
+                COORD_SHORT_ADDR
+            };
             let cb = ZdoMsgCbIncomingRef {
                 src_addr,
                 was_broadcast,
                 cluster_id,
                 security_use: 1,
                 seq_num,
-                mac_dst_addr: COORD_SHORT_ADDR,
+                mac_dst_addr,
                 data,
             };
             self.push_znp_frame_with(
@@ -367,15 +371,50 @@ pub(crate) fn handle_send_zdo(
                 payload[7],
             ]);
             if req_ieee == coord_ieee {
-                let rsp = build_local_addr_rsp(host.as_deref(), coord_ieee, payload[8], payload[9]);
+                let rsp = build_local_addr_rsp(
+                    host.as_deref(),
+                    coord_ieee,
+                    COORD_SHORT_ADDR,
+                    payload[8],
+                    payload[9],
+                );
                 return SendZdoOutcome::LocalRsp(zdo_cmd::NWK_ADDR_RSP, rsp);
+            }
+            if let Some(h) = host.as_deref() {
+                let child_short = h
+                    .ieee_to_short(req_ieee)
+                    .filter(|&s| {
+                        h.neighbors()
+                            .get(s)
+                            .is_some_and(|n| n.device_type == DeviceType::EndDevice)
+                    })
+                    .or_else(|| {
+                        h.neighbors()
+                            .iter()
+                            .find(|n| {
+                                n.device_type == DeviceType::EndDevice
+                                    && n.ext_addr == Some(req_ieee)
+                            })
+                            .map(|n| n.short_addr)
+                    });
+                if let Some(short) = child_short {
+                    let rsp =
+                        build_local_addr_rsp(Some(h), req_ieee, short, payload[8], payload[9]);
+                    return SendZdoOutcome::LocalRsp(zdo_cmd::NWK_ADDR_RSP, rsp);
+                }
             }
         }
         // ZDO_IEEE_ADDR_REQ (0x0001): [ShortAddr(2), ReqType(1), StartIndex(1)]
         0x0001 if payload.len() >= 4 => {
             let short_addr = u16::from_le_bytes([payload[0], payload[1]]);
             if short_addr == COORD_SHORT_ADDR {
-                let rsp = build_local_addr_rsp(host.as_deref(), coord_ieee, payload[2], payload[3]);
+                let rsp = build_local_addr_rsp(
+                    host.as_deref(),
+                    coord_ieee,
+                    COORD_SHORT_ADDR,
+                    payload[2],
+                    payload[3],
+                );
                 return SendZdoOutcome::LocalRsp(zdo_cmd::IEEE_ADDR_RSP, rsp);
             }
         }
@@ -425,11 +464,16 @@ pub(crate) fn handle_send_zdo(
     let (dst_short, body): (u16, &[u8]) = match cluster_id {
         // ZDO_NWK_ADDR_REQ (0x0000): MT payload is [IEEE(8), ReqType(1), StartIndex(1)]
         // with no leading DstAddr; broadcast to all rx-on-when-idle devices (0xFFFD).
-        0x0000 => (NWK_BROADCAST_RX_ON_IDLE, payload),
+        0x0000 => {
+            if payload.len() < 10 {
+                return SendZdoOutcome::None;
+            }
+            (NWK_BROADCAST_RX_ON_IDLE, payload)
+        }
         // ZDO_IEEE_ADDR_REQ (0x0001): MT payload starts with ShortAddr(2) which is
         // both the destination address and the first field of the OTA ZDO body.
         0x0001 => {
-            if payload.len() < 2 {
+            if payload.len() < 4 {
                 return SendZdoOutcome::None;
             }
             (u16::from_le_bytes([payload[0], payload[1]]), payload)
@@ -438,16 +482,15 @@ pub(crate) fn handle_send_zdo(
         // 8 B + DstEndpoint (1 B), whereas Zigbee PRO §2.4.3.2.2 group mode
         // (DstAddrMode == 0x01 at body[11]) carries only 2-byte GroupId (14 B total).
         0x0021 | 0x0022 => {
-            if payload.len() >= 2 {
-                let dst = u16::from_le_bytes([payload[0], payload[1]]);
-                let mut body = &payload[2..];
-                if body.len() >= 14 && body[11] == 0x01 {
-                    body = &body[..14];
-                }
-                (dst, body)
-            } else {
-                (NWK_BROADCAST_ROUTERS, &[][..])
+            if payload.len() < 16 {
+                return SendZdoOutcome::None;
             }
+            let dst = u16::from_le_bytes([payload[0], payload[1]]);
+            let mut body = &payload[2..];
+            if body.len() >= 14 && body[11] == 0x01 {
+                body = &body[..14];
+            }
+            (dst, body)
         }
         // ZDO_MGMT_LEAVE_REQ (0x0034): TI ZNP payload is [DstAddr(2), DeviceAddress(8),
         // RemoveChildren_Rejoin(1)] where bit 0 = Rejoin and bit 1 = RemoveChildren.
@@ -503,11 +546,10 @@ pub(crate) fn handle_send_zdo(
             (dst, &nwk_upd_body[..body_len])
         }
         _ => {
-            if payload.len() >= 2 {
-                (u16::from_le_bytes([payload[0], payload[1]]), &payload[2..])
-            } else {
-                (NWK_BROADCAST_ROUTERS, &[][..])
+            if payload.len() < 2 {
+                return SendZdoOutcome::None;
             }
+            (u16::from_le_bytes([payload[0], payload[1]]), &payload[2..])
         }
     };
     let tsn = *zdo_tsn;
@@ -543,21 +585,31 @@ pub(crate) fn handle_send_zdo(
 /// `numassocdev` at [12]).
 fn build_local_addr_rsp(
     host: Option<&ZigbeeHost>,
-    coord_ieee: u64,
+    target_ieee: u64,
+    target_short: u16,
     req_type: u8,
     start_index: u8,
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(13);
-    out.push(ZnpStatus::Success.as_u8());
-    out.extend_from_slice(&coord_ieee.to_le_bytes());
-    out.extend_from_slice(&COORD_SHORT_ADDR.to_le_bytes());
-    if req_type == 0x01 {
+    if req_type > 0x01 {
+        let mut out = Vec::with_capacity(13);
+        out.push(0x80); // ZDO_STATUS_INV_REQUESTTYPE
+        out.extend_from_slice(&u64::MAX.to_le_bytes());
+        out.extend_from_slice(&0xFFFFu16.to_le_bytes());
+        out.push(0x00); // StartIndex
+        out.push(0x00); // NumAssocDev
+        return out;
+    }
+    if req_type == 0x01 && target_short == COORD_SHORT_ADDR {
         if let Some(host) = host {
             let mut assoc: Vec<u16> = host.neighbors().iter().map(|n| n.short_addr).collect();
             assoc.sort_unstable();
             let start = usize::from(start_index).min(assoc.len());
             let end = (start + 35).min(assoc.len());
             let page = &assoc[start..end];
+            let mut out = Vec::with_capacity(13 + page.len() * 2);
+            out.push(ZnpStatus::Success.as_u8());
+            out.extend_from_slice(&target_ieee.to_le_bytes());
+            out.extend_from_slice(&target_short.to_le_bytes());
             out.push(start_index);
             out.push(page.len() as u8);
             for &short in page {
@@ -566,6 +618,10 @@ fn build_local_addr_rsp(
             return out;
         }
     }
+    let mut out = Vec::with_capacity(13);
+    out.push(ZnpStatus::Success.as_u8());
+    out.extend_from_slice(&target_ieee.to_le_bytes());
+    out.extend_from_slice(&target_short.to_le_bytes());
     out.push(0x00); // StartIndex
     out.push(0x00); // NumAssocDev
     out
@@ -612,7 +668,7 @@ fn build_local_mgmt_lqi_rsp(host: Option<&ZigbeeHost>, start_index: u8) -> Vec<u
             let ext_addr = n
                 .ext_addr
                 .or_else(|| host.short_to_ieee(n.short_addr))
-                .unwrap_or(0);
+                .unwrap_or(u64::MAX);
             out.extend_from_slice(&ext_pan);
             out.extend_from_slice(&ext_addr.to_le_bytes());
             out.extend_from_slice(&n.short_addr.to_le_bytes());

@@ -526,6 +526,8 @@ pub(in crate::host) struct ApsFragSlot {
     pub(in crate::host) in_use: bool,
     pub(in crate::host) src_addr: u16,
     pub(in crate::host) aps_counter: u8,
+    pub(in crate::host) security: bool,
+    pub(in crate::host) originator_ieee: u64,
     pub(in crate::host) total_blocks: u8,
     pub(in crate::host) next_expected_block: u8,
     pub(in crate::host) buf: [u8; APS_FRAG_MAX_PAYLOAD],
@@ -539,12 +541,34 @@ impl ApsFragSlot {
             in_use: false,
             src_addr: 0,
             aps_counter: 0,
+            security: false,
+            originator_ieee: 0,
             total_blocks: 0,
             next_expected_block: 0,
             buf: [0u8; APS_FRAG_MAX_PAYLOAD],
             len: 0,
             last_rx_us: 0,
         }
+    }
+
+    pub(in crate::host) fn clear(&mut self) {
+        let len = self.len.min(self.buf.len());
+        self.buf[..len].zeroize();
+        self.in_use = false;
+        self.src_addr = 0;
+        self.aps_counter = 0;
+        self.security = false;
+        self.originator_ieee = 0;
+        self.total_blocks = 0;
+        self.next_expected_block = 0;
+        self.len = 0;
+        self.last_rx_us = 0;
+    }
+}
+
+impl Drop for ApsFragSlot {
+    fn drop(&mut self) {
+        self.buf.zeroize();
     }
 }
 

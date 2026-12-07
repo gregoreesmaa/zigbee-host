@@ -745,8 +745,9 @@ fn r1_a7_gp_autocomm_decomm_replay_maintenance_keytype_and_wildcard_remove() {
     .unwrap();
     assert_eq!(inc.data[2], 0x04);
 
-    // 4. Maintenance GPDF with ext_fcf AppId=Ieee forces effective_app_id = SrcId (0b000, GPD ID = 0).
-    let maint_raw = [0x8Du8, 0x02, 0xE3, 0x15]; // Maintenance + ExtFCF(AppId=2) + ChannelReq
+    // 4. Maintenance GPDF (no ExtFCF) forces effective_app_id = SrcId (0b000, GPD ID = 0)
+    //    and encodes effective_rx_after_tx = !auto_commissioning in options bit 3.
+    let maint_raw = [0x0Du8, 0xE3, 0x15]; // Maintenance (auto_comm=0, ext=0) + ChannelReq
     let rx_maint = wrap_gp_rx_spinel_with_meta(5, Addr::None, &maint_raw, -120, 64);
     ncp.feed_spinel_frame(&rx_maint, 40_000).unwrap();
     let inds = decode_znp(&ncp.drain_znp_tx());
@@ -761,6 +762,11 @@ fn r1_a7_gp_autocomm_decomm_replay_maintenance_keytype_and_wildcard_remove() {
     assert_eq!(inc.data[2], 0x04);
     let opts = u16::from_le_bytes([inc.data[3], inc.data[4]]);
     assert_eq!(opts & 0x07, 0, "Maintenance GPDF must force AppId = 0b000");
+    assert_ne!(
+        opts & (1 << 3),
+        0,
+        "Maintenance GPDF with auto_commissioning=false must set RxAfterTx (bit 3)"
+    );
     assert_eq!(
         &inc.data[5..9],
         &[0, 0, 0, 0],

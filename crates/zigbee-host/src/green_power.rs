@@ -285,6 +285,11 @@ pub fn parse_gp_frame<'a>(
     let auto_commissioning = (b0 & GP_NWK_FCF_AUTO_COMM_BIT) != 0;
     let ext_nwk_fcf_present = (b0 & GP_NWK_FCF_EXT_BIT) != 0;
 
+    if matches!(frame_type, GpFrameType::Maintenance) && ext_nwk_fcf_present {
+        // Per ZGP 14-0563-19 §A.1.4.1.1, Maintenance GPDFs never carry Extended NWK FCF.
+        return Err(GpError::InvalidNwkFrameControl(b0));
+    }
+
     let (app_id, security_level, security_key, rx_after_tx, direction) = if ext_nwk_fcf_present {
         let (&ext, rest) = cur.split_first().ok_or(GpError::TooShort)?;
         cur = rest;
@@ -1623,15 +1628,19 @@ mod tests {
 
     #[test]
     fn gp_parse_rejects_nonzero_security_level_on_maintenance_gpdf() {
-        // Maintenance GPDF (frame_type = 1, proto_ver = 3, ext = 1 -> 0x8D) with SecLevel 2 (0x10)
-        // and SecLevel 3 (0x18) must be rejected per ZGP 14-0563 §A.1.4.1.
+        // Maintenance GPDF (frame_type = 1, proto_ver = 3, ext = 1 -> 0x8D) must be rejected
+        // whenever ExtNWKFCF is present per ZGP 14-0563-19 §A.1.4.1.1.
+        assert_eq!(
+            parse_gp_frame(&[0x8D, 0x00, 0xE3, 0x01, 0x02], None),
+            Err(GpError::InvalidNwkFrameControl(0x8D))
+        );
         assert_eq!(
             parse_gp_frame(&[0x8D, 0x10, 0xE3, 0x01, 0x02], None),
-            Err(GpError::InvalidSecurityLevel(2))
+            Err(GpError::InvalidNwkFrameControl(0x8D))
         );
         assert_eq!(
             parse_gp_frame(&[0x8D, 0x18, 0xE3, 0x01, 0x02], None),
-            Err(GpError::InvalidSecurityLevel(3))
+            Err(GpError::InvalidNwkFrameControl(0x8D))
         );
     }
 
