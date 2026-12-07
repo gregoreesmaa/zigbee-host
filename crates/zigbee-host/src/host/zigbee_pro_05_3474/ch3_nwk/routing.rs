@@ -215,7 +215,7 @@ impl ZigbeeHost {
                 self.record_aged_out_child(child_ieee);
                 self.indirect_tx_queue.remove(&child_ieee);
                 for frame in self.build_src_match_remove_frames(child_ieee) {
-                    self.immediate_tx.push_back(frame);
+                    self.push_immediate_tx(frame);
                 }
                 if let Some(short_addr) = short_opt {
                     self.neighbors.remove(short_addr);
@@ -249,6 +249,12 @@ impl ZigbeeHost {
         if period_us.is_none_or(|p| p == 0) {
             self.next_mtorr_due_us = None;
         }
+    }
+
+    /// Schedule the next periodic `MTORR` deadline explicitly (e.g., to defer periodic
+    /// `MTORR` until after a one-shot post-boot `MTORR` has fired).
+    pub fn set_next_mtorr_due_us(&mut self, due_us: u64) {
+        self.next_mtorr_due_us = Some(due_us);
     }
 
     /// Advance the periodic concentrator `MTORR` timer (`05-3474-23` §3.6.4.5.1):

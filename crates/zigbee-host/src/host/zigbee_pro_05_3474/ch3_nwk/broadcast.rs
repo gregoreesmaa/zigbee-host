@@ -192,7 +192,7 @@ impl ZigbeeHost {
             if let Ok(frame) =
                 self.wrap_mac_data_spinel(MAC_BROADCAST_ADDR, false, &nwk_buf[..nwk_len])
             {
-                self.immediate_tx.push_back(frame);
+                self.push_immediate_tx(frame);
             }
             if nwk_header.dst_addr == NWK_BROADCAST_ALL {
                 self.buffer_broadcast_for_sleepy_children(
@@ -251,7 +251,9 @@ impl ZigbeeHost {
         }
         let spinel_len =
             self.wrap_mac_data_spinel_into(MAC_BROADCAST_ADDR, false, &nwk_buf[..nwk_len], out)?;
-        if self.config.passive_ack_retries > 0 && bcast.dst_addr >= 0xFFF8 {
+        // Zigbee PRO 05-3474-23 §3.6.6: passive-ACK only applies to multi-hop broadcasts
+        // (radius > 1); single-hop broadcasts like Link Status (radius == 1) are never rebroadcast.
+        if self.config.passive_ack_retries > 0 && bcast.dst_addr >= 0xFFF8 && nwk_hdr.radius > 1 {
             if self.pending_passive_acks.len() >= crate::storm_shaper::BTT_MAX_ACTIVE {
                 self.pending_passive_acks.remove(0);
             }

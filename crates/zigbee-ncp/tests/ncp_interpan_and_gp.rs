@@ -418,7 +418,7 @@ fn green_power_stub_nwk_rx_emits_ep242_zcl_gp_notification() {
     //  sec_fc=0x00000042 LE, gpd_cmd=0x22, payload_len=0, gpp_short=0x0000 LE, gpp_distance=0xFF]
     let expected_zcl = vec![
         0x01, 0x42, 0x00, // ZCL hdr: cluster-specific C->S, tsn, GP Notification
-        0x00, 0x40, // options: AppId=0, ProxyInfoPresent (bit 14)
+        0x00, 0x50, // options: AppId=0, gpTxQueueFull (bit 12), ProxyInfoPresent (bit 14)
         0x04, 0x03, 0x02, 0x01, // gpd_id (SrcId)
         0x42, 0x00, 0x00, 0x00, // gpd_sec_fc (MAC seq_num for unsecured)
         0x22, // gpd_cmd_id (Toggle)

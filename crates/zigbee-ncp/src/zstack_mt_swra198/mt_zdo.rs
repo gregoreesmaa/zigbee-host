@@ -132,7 +132,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
             .as_deref_mut()
             .is_some_and(ZigbeeHost::take_addr_table_dirty)
         {
-            self.save_snapshot_now(now_us);
+            self.save_snapshot_ota(now_us);
         }
     }
 
@@ -206,10 +206,13 @@ impl<N: NvStore> ZigbeeNcp<N> {
             rejoin: u8::from(rejoin),
         });
         self.push_znp_frame(&ind);
-        if let Some(host) = self.host.as_mut() {
-            let _ = host.take_addr_table_dirty();
+        if self
+            .host
+            .as_deref_mut()
+            .is_some_and(ZigbeeHost::take_addr_table_dirty)
+        {
+            self.save_snapshot_ota(now_us);
         }
-        self.save_snapshot_now(now_us);
     }
 
     /// Emit `ZDO_SRC_RTG_IND` (`SWRA198` §3.12.2.27) when a NWK Route Record is received.
@@ -260,11 +263,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                     // mandates a 13-byte minimum payload (SWRA198 §3.12.2.1–3.12.2.2,
                     // pp. 165–166), and places `startindex` before `numassocdev`
                     // (bytes 11 & 12 swapped relative to OTA ZDO).
-                    let out_len = if zdo_body.len() == 11 {
-                        13
-                    } else {
-                        zdo_body.len()
-                    };
+                    let out_len = zdo_body.len().max(13);
                     self.push_znp_frame_with(
                         MtCmdType::Areq,
                         MtSubsys::Zdo,
@@ -274,11 +273,15 @@ impl<N: NvStore> ZigbeeNcp<N> {
                             if out_len > buf.len() {
                                 return None;
                             }
-                            buf[..zdo_body.len()].copy_from_slice(zdo_body);
-                            if zdo_body.len() == 11 {
+                            if zdo_body.len() < 12 {
+                                buf[..zdo_body.len()].copy_from_slice(zdo_body);
+                                buf[zdo_body.len()..13].fill(0);
+                            } else if zdo_body.len() == 12 {
+                                buf[..11].copy_from_slice(&zdo_body[..11]);
                                 buf[11] = 0; // StartIndex
-                                buf[12] = 0; // NumAssocDev
-                            } else if zdo_body.len() >= 13 {
+                                buf[12] = zdo_body[11]; // NumAssocDev
+                            } else {
+                                buf[..zdo_body.len()].copy_from_slice(zdo_body);
                                 buf.swap(11, 12);
                             }
                             Some(out_len)
@@ -482,11 +485,11 @@ pub(crate) fn handle_send_zdo(
                     6
                 }
                 0xFE => {
-                    nwk_upd_body[5] = host.config().nwk_update_id.wrapping_add(1);
+                    nwk_upd_body[5] = host.bump_nwk_update_id();
                     6
                 }
                 0xFF => {
-                    nwk_upd_body[5] = host.config().nwk_update_id.wrapping_add(1);
+                    nwk_upd_body[5] = host.bump_nwk_update_id();
                     nwk_upd_body[6..8].copy_from_slice(&payload[9..11]); // NwkManagerAddr
                     8
                 }
@@ -545,10 +548,12 @@ fn build_local_addr_rsp(
         if let Some(host) = host {
             let mut assoc: Vec<u16> = host.neighbors().iter().map(|n| n.short_addr).collect();
             assoc.sort_unstable();
-            let total = assoc.len().min(usize::from(u8::MAX)) as u8;
+            let start = usize::from(start_index).min(assoc.len());
+            let end = (start + 35).min(assoc.len());
+            let page = &assoc[start..end];
             out.push(start_index);
-            out.push(total);
-            for &short in assoc.iter().skip(usize::from(start_index)).take(35) {
+            out.push(page.len() as u8);
+            for &short in page {
                 out.extend_from_slice(&short.to_le_bytes());
             }
             return out;

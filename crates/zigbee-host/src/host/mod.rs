@@ -16,6 +16,7 @@ mod zcl_07_5123;
 mod zgp_14_0563;
 mod zigbee_pro_05_3474;
 
+use alloc::boxed::Box;
 use alloc::collections::{BTreeSet, VecDeque};
 use alloc::vec::Vec;
 
@@ -128,6 +129,10 @@ pub const MAX_PENDING_TCLK: usize = 64;
 
 /// Maximum number of locally registered coordinator application endpoints.
 pub const MAX_LOCAL_ENDPOINTS: usize = 32;
+
+/// Maximum queued frames in `ZigbeeHost::immediate_tx` before oldest frames are dropped
+/// so NVS or Inter-PAN stalls cannot cause unbounded heap growth.
+pub const MAX_IMMEDIATE_TX: usize = 64;
 
 /// Per-IEEE cooldown for unsecured NWK `Rejoin Request` (`0x06`) frames (`5 s`).
 const UNSECURED_REJOIN_PER_IEEE_COOLDOWN_US: u64 = 5_000_000;
@@ -601,7 +606,7 @@ pub struct ZigbeeHost {
     neighbors: NeighborTable,
     neighbor_link_costs: FxHashMap<u16, (u8, u8)>,
     source_routes: SourceRouteCache,
-    route_discovery: RouteDiscoveryTable,
+    route_discovery: Box<RouteDiscoveryTable>,
     incoming_btt: zigbee_pro_05_3474::ch3_nwk::broadcast::IncomingBtt,
     short_to_ieee: FxHashMap<u16, u64>,
     devices: FxHashMap<u64, DeviceRecord>,
@@ -616,8 +621,8 @@ pub struct ZigbeeHost {
     rejoin_poll_aliases: FxHashMap<u16, u64>,
     pending_rejoin_sleepy: FxHashMap<u64, u64>,
     next_indirect_tx_expiry_us: u64,
-    aps_dup_table: ApsDupTable,
-    gp_dup: crate::green_power::GpDuplicateTable,
+    aps_dup_table: Box<ApsDupTable>,
+    gp_dup: Box<crate::green_power::GpDuplicateTable>,
     end_device_timeouts: FxHashMap<u16, u8>,
     sleepy_neighbors: BTreeSet<u16>,
     install_code_keys: FxHashMap<u64, [u8; 16]>,
@@ -650,7 +655,7 @@ pub struct ZigbeeHost {
     immediate_tx: VecDeque<Vec<u8>>,
     scheduled_scratch: Vec<HostScheduledTx>,
     aps_tx_failures: Vec<(u16, u8)>,
-    aps_frag_slots: [ApsFragSlot; APS_FRAG_MAX_SLOTS],
+    aps_frag_slots: Box<[ApsFragSlot; APS_FRAG_MAX_SLOTS]>,
     pending_passive_acks: Vec<PendingBroadcastPassiveAck>,
     tclk_diag_ring: [TclkDiagEvent; TCLK_DIAG_RING_CAP],
     tclk_diag_head: u8,
@@ -697,7 +702,7 @@ impl ZigbeeHost {
             neighbors: NeighborTable::new(),
             neighbor_link_costs: FxHashMap::default(),
             source_routes: SourceRouteCache::new(),
-            route_discovery: RouteDiscoveryTable::default(),
+            route_discovery: Box::new(RouteDiscoveryTable::default()),
             incoming_btt: zigbee_pro_05_3474::ch3_nwk::broadcast::IncomingBtt::new(),
             short_to_ieee: FxHashMap::default(),
             devices: FxHashMap::default(),
@@ -712,8 +717,8 @@ impl ZigbeeHost {
             rejoin_poll_aliases: FxHashMap::default(),
             pending_rejoin_sleepy: FxHashMap::default(),
             next_indirect_tx_expiry_us: u64::MAX,
-            aps_dup_table: ApsDupTable::new(APS_DUP_TTL_US),
-            gp_dup: crate::green_power::GpDuplicateTable::new(),
+            aps_dup_table: Box::new(ApsDupTable::new(APS_DUP_TTL_US)),
+            gp_dup: Box::new(crate::green_power::GpDuplicateTable::new()),
             end_device_timeouts: FxHashMap::default(),
             sleepy_neighbors: BTreeSet::new(),
             install_code_keys: FxHashMap::default(),
@@ -746,12 +751,12 @@ impl ZigbeeHost {
             immediate_tx: VecDeque::new(),
             scheduled_scratch: Vec::new(),
             aps_tx_failures: Vec::new(),
-            aps_frag_slots: [
+            aps_frag_slots: Box::new([
                 ApsFragSlot::empty(),
                 ApsFragSlot::empty(),
                 ApsFragSlot::empty(),
                 ApsFragSlot::empty(),
-            ],
+            ]),
             pending_passive_acks: Vec::new(),
             tclk_diag_ring: [TclkDiagEvent::default(); TCLK_DIAG_RING_CAP],
             tclk_diag_head: 0,
@@ -904,6 +909,22 @@ impl ZigbeeHost {
         &self.config
     }
 
+    /// Increment and return the coordinator's `nwkUpdateId` (`05-3474-23` §3.6.9 /
+    /// ZDO `Mgmt_NWK_Update_req`).
+    pub fn bump_nwk_update_id(&mut self) -> u8 {
+        self.config.nwk_update_id = self.config.nwk_update_id.wrapping_add(1);
+        self.config.nwk_update_id
+    }
+
+    /// Push a frame onto `immediate_tx`, evicting the oldest entry if already at
+    /// [`MAX_IMMEDIATE_TX`] (`64`) so NVS/Inter-PAN stalls cannot OOM.
+    pub(crate) fn push_immediate_tx(&mut self, frame: Vec<u8>) {
+        if self.immediate_tx.len() >= MAX_IMMEDIATE_TX {
+            self.immediate_tx.pop_front();
+        }
+        self.immediate_tx.push_back(frame);
+    }
+
     /// Return the next outgoing NWK security frame counter for NV persistence across restarts.
     pub fn nwk_frame_counter(&self) -> u32 {
         self.nwk_frame_counter
@@ -1039,7 +1060,7 @@ impl ZigbeeHost {
                 SpinelProp::MacSrcMatchShortEntries,
                 &short_addr.to_le_bytes(),
             );
-            self.immediate_tx.push_back(frame);
+            self.push_immediate_tx(frame);
         }
         let displaced_ieee = self.short_to_ieee.insert(short_addr, device_ieee);
         if let Some(old_ieee) = displaced_ieee {
@@ -1067,7 +1088,7 @@ impl ZigbeeHost {
                         SpinelProp::MacSrcMatchShortEntries,
                         &short_addr.to_le_bytes(),
                     );
-                    self.immediate_tx.push_back(frame);
+                    self.push_immediate_tx(frame);
                 }
             }
         }
@@ -1091,10 +1112,10 @@ impl ZigbeeHost {
                     SpinelProp::MacSrcMatchExtEntries,
                     &device_ieee.to_be_bytes(),
                 );
-                self.immediate_tx.push_back(rm_short);
-                self.immediate_tx.push_back(rm_ext);
+                self.push_immediate_tx(rm_short);
+                self.push_immediate_tx(rm_ext);
                 for frame in self.remove_rejoin_poll_aliases_for_ieee(device_ieee) {
-                    self.immediate_tx.push_back(frame);
+                    self.push_immediate_tx(frame);
                 }
             }
         }
@@ -1378,11 +1399,11 @@ impl ZigbeeHost {
     fn purge_device_state(&mut self, short_addr: u16, device_ieee: u64) {
         if self.indirect_tx_queue.remove(&device_ieee).is_some() {
             for frame in self.build_src_match_remove_frames(device_ieee) {
-                self.immediate_tx.push_back(frame);
+                self.push_immediate_tx(frame);
             }
         }
         for frame in self.remove_rejoin_poll_aliases_for_ieee(device_ieee) {
-            self.immediate_tx.push_back(frame);
+            self.push_immediate_tx(frame);
         }
         self.pending_rejoin_sleepy.remove(&device_ieee);
         self.clear_aged_out_child(device_ieee);

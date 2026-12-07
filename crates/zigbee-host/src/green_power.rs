@@ -713,6 +713,7 @@ struct GpReplayEntry {
     last_fc: u32,
     lru_seq: u64,
     occupied: bool,
+    is_individual: bool,
 }
 
 impl Default for GpReplayEntry {
@@ -724,6 +725,7 @@ impl Default for GpReplayEntry {
             last_fc: 0,
             lru_seq: 0,
             occupied: false,
+            is_individual: false,
         }
     }
 }
@@ -757,6 +759,7 @@ impl GpReplayTable {
                 last_fc: 0,
                 lru_seq: 0,
                 occupied: false,
+                is_individual: false,
             }; GP_REPLAY_CAP],
             count: 0,
             seq: 0,
@@ -793,10 +796,24 @@ impl GpReplayTable {
         endpoint: u8,
         fc: u32,
     ) -> Result<(), GpError> {
+        self.check_and_update_ep_with_key_type(app_id, device_id, endpoint, fc, false)
+    }
+
+    /// Check `fc` against the last accepted frame counter for `(app_id, device_id, endpoint)`
+    /// with key-type pinning: shared-key (`is_individual == false`) insertions never evict
+    /// individual-key (`is_individual == true`) replay entries.
+    pub fn check_and_update_ep_with_key_type(
+        &mut self,
+        app_id: GpAppId,
+        device_id: u64,
+        endpoint: u8,
+        fc: u32,
+        is_individual: bool,
+    ) -> Result<(), GpError> {
         let ep = Self::normalize_endpoint(app_id, endpoint);
         let mut first_free: Option<usize> = None;
-        let mut oldest_idx = 0usize;
-        let mut oldest_seq = u64::MAX;
+        let mut oldest_shared: Option<(usize, u64)> = None;
+        let mut oldest_any: Option<(usize, u64)> = None;
 
         for (i, entry) in self.entries.iter_mut().enumerate() {
             if entry.occupied {
@@ -807,18 +824,30 @@ impl GpReplayTable {
                     self.seq = self.seq.wrapping_add(1);
                     entry.last_fc = fc;
                     entry.lru_seq = self.seq;
+                    entry.is_individual |= is_individual;
                     return Ok(());
                 }
-                if entry.lru_seq < oldest_seq {
-                    oldest_seq = entry.lru_seq;
-                    oldest_idx = i;
+                if oldest_any.is_none_or(|(_, s)| entry.lru_seq < s) {
+                    oldest_any = Some((i, entry.lru_seq));
+                }
+                if !entry.is_individual && oldest_shared.is_none_or(|(_, s)| entry.lru_seq < s) {
+                    oldest_shared = Some((i, entry.lru_seq));
                 }
             } else if first_free.is_none() {
                 first_free = Some(i);
             }
         }
 
-        let target = first_free.unwrap_or(oldest_idx);
+        let target = if let Some(idx) = first_free {
+            idx
+        } else if is_individual {
+            oldest_shared.or(oldest_any).map_or(0, |(idx, _)| idx)
+        } else if let Some((idx, _)) = oldest_shared {
+            idx
+        } else {
+            // All slots are pinned by individual-key entries; refuse shared-key eviction.
+            return Err(GpError::ReplayDetected);
+        };
         if !self.entries[target].occupied {
             self.count += 1;
         }
@@ -830,6 +859,7 @@ impl GpReplayTable {
             last_fc: fc,
             lru_seq: self.seq,
             occupied: true,
+            is_individual,
         };
         Ok(())
     }
@@ -844,6 +874,16 @@ impl GpReplayTable {
     /// Unsecured frames (`NoSecurity`) have no frame counter and are always accepted here
     /// (they are deduplicated by [`GpDuplicateTable`] per `14-0563-19` §A.3.6.1.2).
     pub fn check_frame(&mut self, frame: &GpFrame<'_>) -> Result<(), GpError> {
+        self.check_frame_with_key_type(frame, frame.security_key)
+    }
+
+    /// Check and update replay state from a parsed [`GpFrame`] with explicit individual-key
+    /// pinning (`is_individual = true` protects the slot from shared-key LRU eviction).
+    pub fn check_frame_with_key_type(
+        &mut self,
+        frame: &GpFrame<'_>,
+        is_individual: bool,
+    ) -> Result<(), GpError> {
         let Some(fc) = frame.sec_frame_counter else {
             return Ok(());
         };
@@ -854,7 +894,7 @@ impl GpReplayTable {
                 frame.endpoint.unwrap_or(0),
             ),
         };
-        self.check_and_update_ep(frame.app_id, device_id, endpoint, fc)
+        self.check_and_update_ep_with_key_type(frame.app_id, device_id, endpoint, fc, is_individual)
     }
 
     /// Return the last accepted security frame counter for `(app_id, device_id)` (endpoint `0`).
@@ -899,10 +939,23 @@ impl GpReplayTable {
     /// Seed (or advance without regressing) the last accepted security frame counter for
     /// `(app_id, device_id, endpoint)` when restoring persisted state across reboot.
     pub fn seed_last_fc_ep(&mut self, app_id: GpAppId, device_id: u64, endpoint: u8, last_fc: u32) {
+        self.seed_last_fc_ep_with_key_type(app_id, device_id, endpoint, last_fc, false);
+    }
+
+    /// Seed (or advance without regressing) the last accepted security frame counter for
+    /// `(app_id, device_id, endpoint)` with individual-key pinning metadata.
+    pub fn seed_last_fc_ep_with_key_type(
+        &mut self,
+        app_id: GpAppId,
+        device_id: u64,
+        endpoint: u8,
+        last_fc: u32,
+        is_individual: bool,
+    ) {
         let ep = Self::normalize_endpoint(app_id, endpoint);
         let mut first_free: Option<usize> = None;
-        let mut oldest_idx = 0usize;
-        let mut oldest_seq = u64::MAX;
+        let mut oldest_shared: Option<(usize, u64)> = None;
+        let mut oldest_any: Option<(usize, u64)> = None;
 
         for (i, entry) in self.entries.iter_mut().enumerate() {
             if entry.occupied {
@@ -912,18 +965,29 @@ impl GpReplayTable {
                     }
                     self.seq = self.seq.wrapping_add(1);
                     entry.lru_seq = self.seq;
+                    entry.is_individual |= is_individual;
                     return;
                 }
-                if entry.lru_seq < oldest_seq {
-                    oldest_seq = entry.lru_seq;
-                    oldest_idx = i;
+                if oldest_any.is_none_or(|(_, s)| entry.lru_seq < s) {
+                    oldest_any = Some((i, entry.lru_seq));
+                }
+                if !entry.is_individual && oldest_shared.is_none_or(|(_, s)| entry.lru_seq < s) {
+                    oldest_shared = Some((i, entry.lru_seq));
                 }
             } else if first_free.is_none() {
                 first_free = Some(i);
             }
         }
 
-        let target = first_free.unwrap_or(oldest_idx);
+        let target = if let Some(idx) = first_free {
+            idx
+        } else if is_individual {
+            oldest_shared.or(oldest_any).map_or(0, |(idx, _)| idx)
+        } else if let Some((idx, _)) = oldest_shared {
+            idx
+        } else {
+            return;
+        };
         if !self.entries[target].occupied {
             self.count += 1;
         }
@@ -935,6 +999,7 @@ impl GpReplayTable {
             last_fc,
             lru_seq: self.seq,
             occupied: true,
+            is_individual,
         };
     }
 
@@ -960,6 +1025,21 @@ impl GpReplayTable {
             }
         }
         false
+    }
+
+    /// Remove all tracked endpoint entries for `(app_id, device_id)` (e.g., on wildcard
+    /// endpoint `0x00`/`0xFF` decommission or key rotation per `14-0563-19` §A.3.6.1.3).
+    /// Returns `true` if at least one matching entry was present and removed.
+    pub fn remove_all_ep(&mut self, app_id: GpAppId, device_id: u64) -> bool {
+        let mut removed = false;
+        for entry in &mut self.entries {
+            if entry.occupied && entry.app_id == app_id && entry.device_id == device_id {
+                entry.occupied = false;
+                self.count -= 1;
+                removed = true;
+            }
+        }
+        removed
     }
 
     /// Return the number of currently tracked GP devices.
@@ -1593,5 +1673,67 @@ mod tests {
         assert!(table.remove(GpAppId::SrcId, 0x1234_5678));
         assert!(table.is_empty());
         assert!(!table.remove(GpAppId::SrcId, 0x1234_5678));
+    }
+
+    #[test]
+    fn r1_a7_gp_replay_remove_all_ep_clears_all_endpoints_for_device() {
+        let mut table = GpReplayTable::new();
+        let ieee1 = 0x0015_8D00_1111_0001u64;
+        let ieee2 = 0x0015_8D00_1111_0002u64;
+        table
+            .check_and_update_ep(GpAppId::Ieee, ieee1, 1, 10)
+            .unwrap();
+        table
+            .check_and_update_ep(GpAppId::Ieee, ieee1, 2, 20)
+            .unwrap();
+        table
+            .check_and_update_ep(GpAppId::Ieee, ieee2, 1, 30)
+            .unwrap();
+        assert_eq!(table.len(), 3);
+
+        assert!(table.remove_all_ep(GpAppId::Ieee, ieee1));
+        assert_eq!(table.get_last_fc_ep(GpAppId::Ieee, ieee1, 1), None);
+        assert_eq!(table.get_last_fc_ep(GpAppId::Ieee, ieee1, 2), None);
+        assert_eq!(table.get_last_fc_ep(GpAppId::Ieee, ieee2, 1), Some(30));
+        assert_eq!(table.len(), 1);
+        assert!(!table.remove_all_ep(GpAppId::Ieee, ieee1));
+    }
+
+    #[test]
+    fn r1_s10_gp_replay_shared_eviction_cannot_evict_individual_entries() {
+        let mut table = GpReplayTable::new();
+        // Fill 31 slots with individual-key entries and 1 slot with a shared-key entry.
+        for i in 1..=31u64 {
+            table
+                .check_and_update_ep_with_key_type(GpAppId::SrcId, i, 0, 100, true)
+                .unwrap();
+        }
+        table
+            .check_and_update_ep_with_key_type(GpAppId::SrcId, 0xAA01, 0, 10, false)
+            .unwrap();
+        assert_eq!(table.len(), GP_REPLAY_CAP);
+
+        // Inserting another shared-key entry must evict the shared entry (0xAA01), NOT any individual entry.
+        table
+            .check_and_update_ep_with_key_type(GpAppId::SrcId, 0xAA02, 0, 10, false)
+            .unwrap();
+        assert_eq!(table.get_last_fc(GpAppId::SrcId, 0xAA01), None);
+        assert_eq!(table.get_last_fc(GpAppId::SrcId, 0xAA02), Some(10));
+        for i in 1..=31u64 {
+            assert_eq!(table.get_last_fc(GpAppId::SrcId, i), Some(100));
+        }
+
+        // Fill all 32 slots with individual-key entries -> shared-key insertion must fail without evicting.
+        table
+            .check_and_update_ep_with_key_type(GpAppId::SrcId, 32, 0, 100, true)
+            .unwrap();
+        assert_eq!(table.get_last_fc(GpAppId::SrcId, 0xAA02), None);
+        assert_eq!(
+            table.check_and_update_ep_with_key_type(GpAppId::SrcId, 0xAA03, 0, 10, false),
+            Err(GpError::ReplayDetected)
+        );
+        for i in 1..=32u64 {
+            assert_eq!(table.get_last_fc(GpAppId::SrcId, i), Some(100));
+        }
     }
 }

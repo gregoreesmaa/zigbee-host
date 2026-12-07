@@ -209,7 +209,7 @@ impl ZigbeeHost {
                         &leave_bytes,
                     ) {
                         // Direct TX (`IndirectTx = FALSE`) per `05-3474-23` §3.6.2.2 p. 373.
-                        self.immediate_tx.push_back(frame);
+                        self.push_immediate_tx(frame);
                     }
                     return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
                 }
@@ -666,11 +666,11 @@ impl ZigbeeHost {
                         && !self.is_sleepy_direct_neighbor(assigned_short)
                     {
                         for frame in self.build_src_match_remove_frames(device_ieee) {
-                            self.immediate_tx.push_back(frame);
+                            self.push_immediate_tx(frame);
                         }
                     }
                     for frame in self.remove_rejoin_poll_aliases_for_ieee(device_ieee) {
-                        self.immediate_tx.push_back(frame);
+                        self.push_immediate_tx(frame);
                     }
                 }
                 if is_sleepy_req {
@@ -873,11 +873,11 @@ impl ZigbeeHost {
                     }
                     if removed_indirect && !self.is_sleepy_direct_neighbor(assigned_short) {
                         for frame in self.build_src_match_remove_frames(device_ieee) {
-                            self.immediate_tx.push_back(frame);
+                            self.push_immediate_tx(frame);
                         }
                     }
                     for frame in self.remove_rejoin_poll_aliases_for_ieee(device_ieee) {
-                        self.immediate_tx.push_back(frame);
+                        self.push_immediate_tx(frame);
                     }
                 }
                 let is_sleepy_req = (req.capability & (1 << 3)) == 0;

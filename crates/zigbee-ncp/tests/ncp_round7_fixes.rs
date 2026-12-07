@@ -226,10 +226,11 @@ fn feed_spinel_frame_respects_fc_persist_blocked() {
         "feed_spinel_frame must not flush Spinel TX while FC persistence is blocked"
     );
 
-    // Once NV writes recover, `check_or_retry_fc_persist_blocked()` succeeds and Spinel TX resumes.
+    // Once NV writes recover (after 5 s NV failure backoff),
+    // `check_or_retry_fc_persist_blocked()` succeeds and Spinel TX resumes.
     fail_writes.set(false);
     let beacon_req2 = build_beacon_request_spinel(2);
-    ncp.feed_spinel_frame(&beacon_req2, 1_000_000).unwrap();
+    ncp.feed_spinel_frame(&beacon_req2, 6_000_000).unwrap();
     assert!(
         !ncp.drain_spinel_tx().is_empty(),
         "feed_spinel_frame must resume flushing Spinel TX once NV FC persistence recovers"
