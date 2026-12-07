@@ -113,7 +113,7 @@ impl<'a> AfSendRequestRef<'a> {
 }
 
 /// Borrowed high-level action emitted by [`ZnpServer`] for the Zigbee host runtime to execute.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ZnpActionRef<'a> {
     /// Host requested a soft or hard coordinator reset.
     SoftReset {
@@ -126,7 +126,7 @@ pub enum ZnpActionRef<'a> {
         channel_mask: u32,
         pan_id: u16,
         extended_pan_id: [u8; 8],
-        network_key: Option<[u8; 16]>,
+        network_key: Option<Zeroizing<[u8; 16]>>,
     },
     /// Open/start BDB network steering.
     StartNetworkSteering,
@@ -164,15 +164,15 @@ pub enum ZnpActionRef<'a> {
 impl<'a> ZnpActionRef<'a> {
     /// Allocate an owned [`ZnpAction`] copy of this action.
     pub fn to_owned(&self) -> ZnpAction {
-        match *self {
+        match self {
             Self::SoftReset {
                 reset_type,
                 clear_config,
                 clear_state,
             } => ZnpAction::SoftReset {
-                reset_type,
-                clear_config,
-                clear_state,
+                reset_type: *reset_type,
+                clear_config: *clear_config,
+                clear_state: *clear_state,
             },
             Self::FormNetwork {
                 channel_mask,
@@ -180,10 +180,10 @@ impl<'a> ZnpActionRef<'a> {
                 extended_pan_id,
                 network_key,
             } => ZnpAction::FormNetwork {
-                channel_mask,
-                pan_id,
-                extended_pan_id,
-                network_key,
+                channel_mask: *channel_mask,
+                pan_id: *pan_id,
+                extended_pan_id: *extended_pan_id,
+                network_key: network_key.clone(),
             },
             Self::StartNetworkSteering => ZnpAction::StartNetworkSteering,
             Self::PermitJoin {
@@ -192,17 +192,17 @@ impl<'a> ZnpActionRef<'a> {
                 duration,
                 tc_significance,
             } => ZnpAction::PermitJoin {
-                addr_mode,
-                dst_addr,
-                duration,
-                tc_significance,
+                addr_mode: *addr_mode,
+                dst_addr: *dst_addr,
+                duration: *duration,
+                tc_significance: *tc_significance,
             },
             Self::SendAfData(req) => ZnpAction::SendAfData(req.to_owned()),
             Self::SendZdo {
                 cluster_id,
                 payload,
             } => ZnpAction::SendZdo {
-                cluster_id,
+                cluster_id: *cluster_id,
                 payload: payload.to_vec(),
             },
             Self::AddInstallCode {
@@ -210,24 +210,24 @@ impl<'a> ZnpActionRef<'a> {
                 ieee_addr,
                 code,
             } => ZnpAction::AddInstallCode {
-                format,
-                ieee_addr,
+                format: *format,
+                ieee_addr: *ieee_addr,
                 code: code.to_vec(),
             },
-            Self::SetTxPower { dbm } => ZnpAction::SetTxPower { dbm },
+            Self::SetTxPower { dbm } => ZnpAction::SetTxPower { dbm: *dbm },
             Self::InterPanCtl {
                 cmd,
                 channel,
                 endpoint,
             } => ZnpAction::InterPanCtl {
-                cmd,
-                channel,
-                endpoint,
+                cmd: *cmd,
+                channel: *channel,
+                endpoint: *endpoint,
             },
             Self::SetJoinUsesInstallCodeKey(enabled) => {
-                ZnpAction::SetJoinUsesInstallCodeKey(enabled)
+                ZnpAction::SetJoinUsesInstallCodeKey(*enabled)
             }
-            Self::SetTcRequireKeyExchange(require) => ZnpAction::SetTcRequireKeyExchange(require),
+            Self::SetTcRequireKeyExchange(require) => ZnpAction::SetTcRequireKeyExchange(*require),
         }
     }
 }
@@ -246,7 +246,7 @@ pub enum ZnpAction {
         channel_mask: u32,
         pan_id: u16,
         extended_pan_id: [u8; 8],
-        network_key: Option<[u8; 16]>,
+        network_key: Option<Zeroizing<[u8; 16]>>,
     },
     /// Open/start BDB network steering.
     StartNetworkSteering,
@@ -631,7 +631,9 @@ impl<N: NvStore> ZnpServer<N> {
         } else {
             0x00
         };
-        let active_key = Zeroizing::new(self.read_configured_network_key().unwrap_or([0u8; 16]));
+        let active_key = self
+            .read_configured_network_key()
+            .unwrap_or_else(|| Zeroizing::new([0u8; 16]));
         let mut active_key_info = Zeroizing::new([0u8; 17]);
         active_key_info[0] = key_seq_num;
         active_key_info[1..17].copy_from_slice(&active_key[..]);
@@ -816,6 +818,7 @@ impl<N: NvStore> ZnpServer<N> {
     // SYS subsystem
     // -----------------------------------------------------------------------
 
+    #[inline(never)]
     fn handle_sys_ref<FR, FA>(
         &mut self,
         frame: MtFrameRef<'_>,
@@ -1352,6 +1355,7 @@ impl<N: NvStore> ZnpServer<N> {
     // AF subsystem
     // -----------------------------------------------------------------------
 
+    #[inline(never)]
     fn handle_af_ref<FR, FA>(
         &mut self,
         frame: MtFrameRef<'_>,
@@ -1597,6 +1601,7 @@ impl<N: NvStore> ZnpServer<N> {
     // ZDO subsystem
     // -----------------------------------------------------------------------
 
+    #[inline(never)]
     fn handle_zdo_ref<FR, FA>(
         &mut self,
         frame: MtFrameRef<'_>,
@@ -2140,6 +2145,7 @@ impl<N: NvStore> ZnpServer<N> {
     // UTIL subsystem
     // -----------------------------------------------------------------------
 
+    #[inline(never)]
     fn handle_util_ref<FR, FL>(
         &mut self,
         frame: MtFrameRef<'_>,
@@ -2347,6 +2353,7 @@ impl<N: NvStore> ZnpServer<N> {
     // APP_CNF subsystem
     // -----------------------------------------------------------------------
 
+    #[inline(never)]
     fn handle_app_cnf_ref<FR, FA>(
         &mut self,
         frame: MtFrameRef<'_>,
@@ -2515,6 +2522,7 @@ impl<N: NvStore> ZnpServer<N> {
     // SAPI subsystem
     // -----------------------------------------------------------------------
 
+    #[inline(never)]
     fn handle_sapi_ref<FR>(&mut self, frame: MtFrameRef<'_>, on_response: &mut FR)
     where
         FR: FnMut(MtFrameRef<'_>),
@@ -2697,6 +2705,48 @@ impl<N: NvStore> ZnpServer<N> {
         on_response(MtFrameRef::srsp(MtSubsys::Sys, cmd1, &buf[..total]));
     }
 
+    /// Slow heap-backed path for [`Self::read_nv_slice_into`] when `offset + take` exceeds
+    /// the inline stack buffer.
+    #[inline(never)]
+    fn read_nv_slice_slow_into(
+        &self,
+        sys_id: u8,
+        item_id: u16,
+        sub_id: u16,
+        offset: usize,
+        max_len: Option<usize>,
+        buf: &mut [u8; 2 + 257],
+    ) -> usize {
+        let data_opt = self.nv.get(sys_id, item_id, sub_id).or_else(|| {
+            let def_len = self.nv_default_len_active(sys_id, item_id, sub_id)?;
+            let mut d = vec![0u8; def_len];
+            fill_nv_default(sys_id, item_id, sub_id, &mut d)?;
+            Some(d)
+        });
+        match data_opt {
+            Some(mut data) => {
+                if offset > data.len() {
+                    data.as_mut_slice().zeroize();
+                    buf[0] = ZnpStatus::InvalidParam.as_u8();
+                    buf[1] = 0;
+                    return 2;
+                }
+                let avail = &data[offset..];
+                let take = max_len.map_or(avail.len(), |m| m.min(avail.len())).min(248);
+                buf[0] = ZnpStatus::Success.as_u8();
+                buf[1] = take as u8;
+                buf[2..2 + take].copy_from_slice(&avail[..take]);
+                data.as_mut_slice().zeroize();
+                2 + take
+            }
+            None => {
+                buf[0] = ZnpStatus::NvOperFailed.as_u8();
+                buf[1] = 0;
+                2
+            }
+        }
+    }
+
     /// Read an NV item slice into `buf[2..]` and write the `[status, len]` header
     /// into `buf[0..2]`, returning the total response payload length (`2 + take`).
     #[inline(never)]
@@ -2710,34 +2760,7 @@ impl<N: NvStore> ZnpServer<N> {
         buf: &mut [u8; 2 + 257],
     ) -> usize {
         if offset >= buf.len() - 2 {
-            let data_opt = self.nv.get(sys_id, item_id, sub_id).or_else(|| {
-                let def_len = self.nv_default_len_active(sys_id, item_id, sub_id)?;
-                let mut d = vec![0u8; def_len];
-                fill_nv_default(sys_id, item_id, sub_id, &mut d)?;
-                Some(d)
-            });
-            return match data_opt {
-                Some(mut data) => {
-                    if offset > data.len() {
-                        data.as_mut_slice().zeroize();
-                        buf[0] = ZnpStatus::InvalidParam.as_u8();
-                        buf[1] = 0;
-                        return 2;
-                    }
-                    let avail = &data[offset..];
-                    let take = max_len.map_or(avail.len(), |m| m.min(avail.len())).min(248);
-                    buf[0] = ZnpStatus::Success.as_u8();
-                    buf[1] = take as u8;
-                    buf[2..2 + take].copy_from_slice(&avail[..take]);
-                    data.as_mut_slice().zeroize();
-                    2 + take
-                }
-                None => {
-                    buf[0] = ZnpStatus::NvOperFailed.as_u8();
-                    buf[1] = 0;
-                    2
-                }
-            };
+            return self.read_nv_slice_slow_into(sys_id, item_id, sub_id, offset, max_len, buf);
         }
 
         let fetched = self
@@ -2765,34 +2788,7 @@ impl<N: NvStore> ZnpServer<N> {
                     buf[1] = take as u8;
                     2 + take
                 } else {
-                    let data_opt = self.nv.get(sys_id, item_id, sub_id).or_else(|| {
-                        let def_len = self.nv_default_len_active(sys_id, item_id, sub_id)?;
-                        let mut d = vec![0u8; def_len];
-                        fill_nv_default(sys_id, item_id, sub_id, &mut d)?;
-                        Some(d)
-                    });
-                    match data_opt {
-                        Some(mut data) => {
-                            if offset > data.len() {
-                                data.as_mut_slice().zeroize();
-                                buf[0] = ZnpStatus::InvalidParam.as_u8();
-                                buf[1] = 0;
-                                return 2;
-                            }
-                            let avail = &data[offset..];
-                            let take = max_len.map_or(avail.len(), |m| m.min(avail.len())).min(248);
-                            buf[0] = ZnpStatus::Success.as_u8();
-                            buf[1] = take as u8;
-                            buf[2..2 + take].copy_from_slice(&avail[..take]);
-                            data.as_mut_slice().zeroize();
-                            2 + take
-                        }
-                        None => {
-                            buf[0] = ZnpStatus::NvOperFailed.as_u8();
-                            buf[1] = 0;
-                            2
-                        }
-                    }
+                    self.read_nv_slice_slow_into(sys_id, item_id, sub_id, offset, max_len, buf)
                 }
             }
             None => {
@@ -2932,7 +2928,7 @@ impl<N: NvStore> ZnpServer<N> {
         }
     }
 
-    fn read_configured_network_key(&self) -> Option<[u8; 16]> {
+    fn read_configured_network_key(&self) -> Option<Zeroizing<[u8; 16]>> {
         let mut key_buf = Zeroizing::new([0u8; 16]);
         if let Some(16) = self.nv.get_into(
             NV_SYS_ID_OSAL,
@@ -2941,7 +2937,7 @@ impl<N: NvStore> ZnpServer<N> {
             &mut key_buf[..],
         ) {
             if *key_buf != [0u8; 16] {
-                return Some(*key_buf);
+                return Some(key_buf);
             }
         }
         let mut active_buf = Zeroizing::new([0u8; 17]);
@@ -2954,7 +2950,7 @@ impl<N: NvStore> ZnpServer<N> {
             if len >= 17 {
                 key_buf.copy_from_slice(&active_buf[1..17]);
                 if *key_buf != [0u8; 16] {
-                    return Some(*key_buf);
+                    return Some(key_buf);
                 }
             }
         }

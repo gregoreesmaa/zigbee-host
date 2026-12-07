@@ -216,7 +216,7 @@ mod tests {
                 channel_mask: ch15_mask,
                 pan_id: server::DEFAULT_PAN_ID,
                 extended_pan_id: coord_ieee,
-                network_key: Some(net_key),
+                network_key: Some(zeroize::Zeroizing::new(net_key)),
             }]
         );
 

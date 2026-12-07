@@ -1157,6 +1157,13 @@ impl ZigbeeHost {
         core::mem::take(&mut self.aps_tx_failures)
     }
 
+    /// Drain `(dst_addr, aps_counter, is_superseded)` tuples for `ack_request == true` unicasts
+    /// superseded/coalesced (`is_superseded = true`) or purged (`is_superseded = false`) inside
+    /// [`StormShaper`].
+    pub fn take_canceled_aps_confirms(&mut self) -> Vec<(u16, u8, bool)> {
+        self.shaper.take_canceled_aps_confirms()
+    }
+
     /// Advance the host state machine to `now_us` and emit all ready Spinel `IID 1` frames
     /// to `emit`, using a stack `[u8; 3 + MAX_PSDU_LEN]` buffer to avoid per-frame heap
     /// allocations on scheduled TX paths.
@@ -1235,30 +1242,37 @@ impl ZigbeeHost {
                             continue;
                         }
                     }
-                    if let Ok(len) = self.build_in_flight_unicast_spinel_into(
+                    match self.build_in_flight_unicast_spinel_into(
                         dst_addr,
                         aps_counter,
                         &mut spinel_buf,
                     ) {
-                        // Automatic indirect routing ONLY for direct neighbors with !rx_on_when_idle.
-                        if let Some(dst_ieee) = sleepy_ieee {
-                            if len > 3 {
-                                let was_empty = self.indirect_tx_len(dst_ieee) == 0;
-                                if self.enqueue_indirect_tx_inner(
-                                    dst_ieee,
-                                    spinel_buf[3..len].to_vec(),
-                                    now_us,
-                                    Some(aps_counter),
-                                ) && was_empty
-                                {
-                                    for frame in self.build_src_match_insert_frames(dst_ieee) {
-                                        emit(&frame);
+                        Ok(len) => {
+                            // Automatic indirect routing ONLY for direct neighbors with !rx_on_when_idle.
+                            if let Some(dst_ieee) = sleepy_ieee {
+                                if len > 3 {
+                                    let was_empty = self.indirect_tx_len(dst_ieee) == 0;
+                                    if self.enqueue_indirect_tx_inner(
+                                        dst_ieee,
+                                        spinel_buf[3..len].to_vec(),
+                                        now_us,
+                                        Some(aps_counter),
+                                    ) && was_empty
+                                    {
+                                        for frame in self.build_src_match_insert_frames(dst_ieee) {
+                                            emit(&frame);
+                                        }
                                     }
+                                    continue;
                                 }
-                                continue;
                             }
+                            emit(&spinel_buf[..len]);
                         }
-                        emit(&spinel_buf[..len]);
+                        Err(HostError::Frame(FrameError::BufferTooSmall)) => {
+                            self.shaper.abort_in_flight(dst_addr, aps_counter);
+                            self.aps_tx_failures.push((dst_addr, aps_counter));
+                        }
+                        Err(_) => {}
                     }
                 }
                 HostScheduledTx::ApsTxFailed {

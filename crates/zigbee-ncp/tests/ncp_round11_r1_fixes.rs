@@ -284,7 +284,7 @@ fn r1_s9_zcl_coalescing_requires_disable_default_response() {
             src_endpoint: 1,
             cluster_id: CLUSTER_ON_OFF,
             trans_id: 10 + i as u8,
-            options: 0x30,
+            options: 0x20,
             radius: 30,
             data: vec![0x11, 0x50 + i as u8, 0x01],
         };

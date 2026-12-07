@@ -797,10 +797,26 @@ fn remove_sorted_in_place(targets: &mut Vec<u16>, to_remove: &[u16]) {
     targets.truncate(write);
 }
 
+#[inline]
+fn record_canceled_aps_confirm(
+    canceled: &mut Vec<(u16, u8, bool)>,
+    dst_addr: u16,
+    aps_counter: u8,
+    is_superseded: bool,
+) {
+    const MAX_CANCELED_APS_CONFIRMS: usize = 256;
+    if canceled.len() >= MAX_CANCELED_APS_CONFIRMS {
+        canceled.remove(0);
+    }
+    canceled.push((dst_addr, aps_counter, is_superseded));
+}
+
 /// O(log N) removal of all `in_flight` entries for `addr` matching `pred` (zero heap allocs).
 fn remove_in_flight_for_addr(
     in_flight: &mut FxHashMap<(u16, u8), UnicastTx>,
     next_in_flight_timeout_us: &mut u64,
+    canceled_aps_confirms: &mut Vec<(u16, u8, bool)>,
+    is_superseded: bool,
     addr: u16,
     pred: impl Fn(&UnicastTx) -> bool,
 ) {
@@ -823,7 +839,16 @@ fn remove_in_flight_for_addr(
             break;
         }
         for &cnt in &counters[..n] {
-            in_flight.remove(&(addr, cnt));
+            if let Some(removed) = in_flight.remove(&(addr, cnt)) {
+                if removed.ack_request {
+                    record_canceled_aps_confirm(
+                        canceled_aps_confirms,
+                        removed.dst_addr,
+                        removed.aps_counter,
+                        is_superseded,
+                    );
+                }
+            }
         }
         if n < counters.len() {
             break;
@@ -886,6 +911,9 @@ pub struct StormShaper {
     targets_on_scratch: Vec<u16>,
     /// Reusable sorted scratch buffer for `(group_id, matched_count)` during `flush_coalescer`.
     cand_scratch: Vec<(u16, usize)>,
+    /// Superseded or purged `ack_request == true` unicasts `(dst_addr, aps_counter, is_superseded)`
+    /// awaiting host-side `AF_DATA_CONFIRM` resolution.
+    canceled_aps_confirms: Vec<(u16, u8, bool)>,
 }
 
 impl StormShaper {
@@ -919,7 +947,15 @@ impl StormShaper {
             targets_off_scratch: Vec::new(),
             targets_on_scratch: Vec::new(),
             cand_scratch: Vec::new(),
+            canceled_aps_confirms: Vec::new(),
         }
+    }
+
+    /// Drain superseded or purged `ack_request == true` unicasts
+    /// `(dst_addr, aps_counter, is_superseded)` so callers (e.g. ZNP `PendingAfConfirm`) can
+    /// resolve them immediately instead of waiting for timeout.
+    pub fn take_canceled_aps_confirms(&mut self) -> Vec<(u16, u8, bool)> {
+        core::mem::take(&mut self.canceled_aps_confirms)
     }
 
     pub fn config(&self) -> &StormShaperConfig {
@@ -1169,6 +1205,8 @@ impl StormShaper {
         remove_in_flight_for_addr(
             &mut self.in_flight,
             &mut self.next_in_flight_timeout_us,
+            &mut self.canceled_aps_confirms,
+            true,
             short_addr,
             |tx| {
                 tx.cluster_id == CLUSTER_ON_OFF
@@ -1177,11 +1215,16 @@ impl StormShaper {
             },
         );
         if !self.unicast_queue.is_empty() {
+            let canceled = &mut self.canceled_aps_confirms;
             self.unicast_queue.retain(|tx| {
-                !(tx.dst_addr == short_addr
+                let remove = tx.dst_addr == short_addr
                     && tx.cluster_id == CLUSTER_ON_OFF
                     && tx.dst_ep == 1
-                    && Self::is_coalesceable_actuator_zcl(tx.cluster_id, &tx.payload))
+                    && Self::is_coalesceable_actuator_zcl(tx.cluster_id, &tx.payload);
+                if remove && tx.ack_request {
+                    record_canceled_aps_confirm(canceled, tx.dst_addr, tx.aps_counter, true);
+                }
+                !remove
             });
         }
     }
@@ -1190,6 +1233,8 @@ impl StormShaper {
         remove_in_flight_for_addr(
             &mut self.in_flight,
             &mut self.next_in_flight_timeout_us,
+            &mut self.canceled_aps_confirms,
+            true,
             short_addr,
             |tx| {
                 matches!(tx.cluster_id, CLUSTER_LEVEL_CONTROL | CLUSTER_COLOR_CONTROL)
@@ -1198,11 +1243,16 @@ impl StormShaper {
             },
         );
         if !self.unicast_queue.is_empty() {
+            let canceled = &mut self.canceled_aps_confirms;
             self.unicast_queue.retain(|tx| {
-                !(tx.dst_addr == short_addr
+                let remove = tx.dst_addr == short_addr
                     && matches!(tx.cluster_id, CLUSTER_LEVEL_CONTROL | CLUSTER_COLOR_CONTROL)
                     && tx.dst_ep == 1
-                    && Self::is_coalesceable_actuator_zcl(tx.cluster_id, &tx.payload))
+                    && Self::is_coalesceable_actuator_zcl(tx.cluster_id, &tx.payload);
+                if remove && tx.ack_request {
+                    record_canceled_aps_confirm(canceled, tx.dst_addr, tx.aps_counter, true);
+                }
+                !remove
             });
         }
     }
@@ -1347,6 +1397,8 @@ impl StormShaper {
         remove_in_flight_for_addr(
             &mut self.in_flight,
             &mut self.next_in_flight_timeout_us,
+            &mut self.canceled_aps_confirms,
+            true,
             short_addr,
             |tx| {
                 tx.dst_ep == 1
@@ -1356,12 +1408,17 @@ impl StormShaper {
             },
         );
         if !self.unicast_queue.is_empty() {
+            let canceled = &mut self.canceled_aps_confirms;
             self.unicast_queue.retain(|tx| {
-                !(tx.dst_addr == short_addr
+                let remove = tx.dst_addr == short_addr
                     && tx.dst_ep == 1
                     && tx.cluster_id == cmd.cluster_id
                     && Self::is_coalesceable_actuator_zcl(tx.cluster_id, &tx.payload)
-                    && Self::zcl_cmd_supersedes(cmd.cluster_id, cmd.cmd_id, tx.payload[2]))
+                    && Self::zcl_cmd_supersedes(cmd.cluster_id, cmd.cmd_id, tx.payload[2]);
+                if remove && tx.ack_request {
+                    record_canceled_aps_confirm(canceled, tx.dst_addr, tx.aps_counter, true);
+                }
+                !remove
             });
         }
         if self.coalesce_window_start_us.is_none() {
@@ -1405,11 +1462,20 @@ impl StormShaper {
             self.coalesce_window_start_us = None;
         }
         if !self.unicast_queue.is_empty() {
-            self.unicast_queue.retain(|tx| tx.dst_addr != short_addr);
+            let canceled = &mut self.canceled_aps_confirms;
+            self.unicast_queue.retain(|tx| {
+                let remove = tx.dst_addr == short_addr;
+                if remove && tx.ack_request {
+                    record_canceled_aps_confirm(canceled, tx.dst_addr, tx.aps_counter, false);
+                }
+                !remove
+            });
         }
         remove_in_flight_for_addr(
             &mut self.in_flight,
             &mut self.next_in_flight_timeout_us,
+            &mut self.canceled_aps_confirms,
+            false,
             short_addr,
             |_| true,
         );
@@ -1538,6 +1604,8 @@ impl StormShaper {
             remove_in_flight_for_addr(
                 &mut self.in_flight,
                 &mut self.next_in_flight_timeout_us,
+                &mut self.canceled_aps_confirms,
+                true,
                 dst_addr,
                 |tx| {
                     tx.dst_ep == dst_ep
@@ -1555,6 +1623,18 @@ impl StormShaper {
 
             // Deduplicate against queued (untransmitted) actuator unicast to the same tuple & axis.
             if let Some(idx) = existing_idx {
+                if self.unicast_queue[idx].ack_request {
+                    let old_counter = self.unicast_queue[idx].aps_counter;
+                    record_canceled_aps_confirm(
+                        &mut self.canceled_aps_confirms,
+                        dst_addr,
+                        old_counter,
+                        true,
+                    );
+                    if ack_request {
+                        self.unicast_queue[idx].aps_counter = self.alloc_aps_counter();
+                    }
+                }
                 self.unicast_queue[idx].payload = payload;
                 self.unicast_queue[idx].ack_request = ack_request;
                 self.unicast_queue[idx].radius = effective_radius;
@@ -1575,7 +1655,16 @@ impl StormShaper {
                             && Self::is_coalesceable_actuator_zcl(u.cluster_id, &u.payload)
                             && Self::zcl_cmd_supersedes(cluster_id, incoming_cmd_id, u.payload[2])
                         {
-                            self.unicast_queue.remove(i);
+                            if let Some(removed) = self.unicast_queue.remove(i) {
+                                if removed.ack_request {
+                                    record_canceled_aps_confirm(
+                                        &mut self.canceled_aps_confirms,
+                                        removed.dst_addr,
+                                        removed.aps_counter,
+                                        true,
+                                    );
+                                }
+                            }
                             self.stats.deduped_commands += 1;
                         } else {
                             i += 1;
@@ -2427,6 +2516,27 @@ impl StormShaper {
         self.in_flight.get(&(dst_addr, aps_counter))
     }
 
+    /// Abort an in-flight unicast transaction immediately (e.g. unbuildable oversized frame)
+    /// without waiting for APS retry timeouts.
+    pub(crate) fn abort_in_flight(&mut self, dst_addr: u16, aps_counter: u8) -> bool {
+        if self.in_flight.remove(&(dst_addr, aps_counter)).is_some() {
+            if self.in_flight.is_empty() {
+                self.next_in_flight_timeout_us = u64::MAX;
+            } else {
+                let ack_timeout_us = self.config.aps_ack_timeout_us;
+                self.next_in_flight_timeout_us = self
+                    .in_flight
+                    .values()
+                    .map(|entry| entry.last_tx_us.saturating_add(ack_timeout_us))
+                    .min()
+                    .unwrap_or(u64::MAX);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
     /// Defer an in-flight APS unicast retry that was suppressed because the frame is still
     /// buffered in a sleepy end device's indirect TX queue, restoring its retry count and
     /// resetting its timeout window from `now_us`.
@@ -2933,6 +3043,8 @@ impl StormShaper {
                                     remove_in_flight_for_addr(
                                         &mut self.in_flight,
                                         &mut self.next_in_flight_timeout_us,
+                                        &mut self.canceled_aps_confirms,
+                                        true,
                                         addr,
                                         |tx| {
                                             tx.dst_ep == 1
@@ -2951,8 +3063,9 @@ impl StormShaper {
                                 }
                             }
                             if !self.unicast_queue.is_empty() {
+                                let canceled = &mut self.canceled_aps_confirms;
                                 self.unicast_queue.retain(|tx| {
-                                    !(tx.dst_ep == 1
+                                    let remove = tx.dst_ep == 1
                                         && tx.cluster_id == cmd.cluster_id
                                         && Self::is_coalesceable_actuator_zcl(
                                             tx.cluster_id,
@@ -2963,7 +3076,16 @@ impl StormShaper {
                                             cmd.cmd_id,
                                             tx.payload[2],
                                         )
-                                        && members.binary_search(&tx.dst_addr).is_ok())
+                                        && members.binary_search(&tx.dst_addr).is_ok();
+                                    if remove && tx.ack_request {
+                                        record_canceled_aps_confirm(
+                                            canceled,
+                                            tx.dst_addr,
+                                            tx.aps_counter,
+                                            true,
+                                        );
+                                    }
+                                    !remove
                                 });
                             }
                         }
@@ -3091,6 +3213,8 @@ impl StormShaper {
                                 remove_in_flight_for_addr(
                                     &mut self.in_flight,
                                     &mut self.next_in_flight_timeout_us,
+                                    &mut self.canceled_aps_confirms,
+                                    true,
                                     addr,
                                     |tx| {
                                         tx.cluster_id == CLUSTER_ON_OFF
@@ -3104,14 +3228,24 @@ impl StormShaper {
                             }
                         }
                         if !self.unicast_queue.is_empty() {
+                            let canceled = &mut self.canceled_aps_confirms;
                             self.unicast_queue.retain(|tx| {
-                                !(tx.cluster_id == CLUSTER_ON_OFF
+                                let remove = tx.cluster_id == CLUSTER_ON_OFF
                                     && tx.dst_ep == 1
                                     && Self::is_coalesceable_actuator_zcl(
                                         tx.cluster_id,
                                         &tx.payload,
                                     )
-                                    && members.binary_search(&tx.dst_addr).is_ok())
+                                    && members.binary_search(&tx.dst_addr).is_ok();
+                                if remove && tx.ack_request {
+                                    record_canceled_aps_confirm(
+                                        canceled,
+                                        tx.dst_addr,
+                                        tx.aps_counter,
+                                        true,
+                                    );
+                                }
+                                !remove
                             });
                         }
                     }
