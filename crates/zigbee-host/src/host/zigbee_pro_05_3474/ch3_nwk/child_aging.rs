@@ -206,11 +206,11 @@ impl ZigbeeHost {
                     self.next_indirect_tx_expiry_us = u64::MAX;
                 }
                 for frame in self.build_src_match_remove_frames(child_ieee) {
-                    self.immediate_tx.push_back(frame);
+                    self.push_immediate_tx(frame);
                 }
             }
             for frame in self.remove_rejoin_poll_aliases_for_ieee(child_ieee) {
-                self.immediate_tx.push_back(frame);
+                self.push_immediate_tx(frame);
             }
             if let Some(short_addr) = short_opt {
                 self.neighbors.remove(short_addr);
@@ -249,7 +249,7 @@ impl ZigbeeHost {
             }
         }
         for frame in self.remove_rejoin_poll_aliases_for_ieee(device_ieee) {
-            self.immediate_tx.push_back(frame);
+            self.push_immediate_tx(frame);
         }
         if device_short != COORDINATOR_SHORT_ADDR && device_short < 0xFFF8 {
             self.source_routes.remove(device_short);

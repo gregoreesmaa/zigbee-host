@@ -650,7 +650,7 @@ pub struct ZigbeeHost {
     install_code_keys: FxHashMap<u64, Zeroizing<[u8; 16]>>,
     pending_tclk_keys: FxHashMap<u64, (u32, Zeroizing<[u8; 16]>)>,
     pending_tclk_seq: u32,
-    tclk_cipher_cache: [Option<(u64, Aes128)>; TCLK_CIPHER_CACHE_CAP],
+    tclk_cipher_cache: Box<[Option<(u64, Aes128)>; TCLK_CIPHER_CACHE_CAP]>,
     tclk_cipher_cache_next: u8,
     tclk_rng_seed: Option<[u8; 32]>,
     tclk_rng_counter: u64,
@@ -740,7 +740,7 @@ impl ZigbeeHost {
             install_code_keys: FxHashMap::default(),
             pending_tclk_keys: FxHashMap::default(),
             pending_tclk_seq: 0,
-            tclk_cipher_cache: core::array::from_fn(|_| None),
+            tclk_cipher_cache: Box::new(core::array::from_fn(|_| None)),
             tclk_cipher_cache_next: 0,
             tclk_rng_seed,
             tclk_rng_counter: 0,
@@ -921,6 +921,12 @@ impl ZigbeeHost {
 
     pub fn config(&self) -> &ZigbeeHostConfig {
         &self.config
+    }
+
+    /// Opt in or out of processing unauthenticated IEEE 802.15.4 MAC Disassociation Notification
+    /// frames (`0x03`). Defaults to `false` to prevent off-path unauthenticated disassociation DoS.
+    pub fn set_allow_unauthenticated_mac_disassoc(&mut self, allow: bool) {
+        self.config.allow_unauthenticated_mac_disassoc = allow;
     }
 
     /// Increment and return the coordinator's `nwkUpdateId` (`05-3474-23` §3.6.9 /

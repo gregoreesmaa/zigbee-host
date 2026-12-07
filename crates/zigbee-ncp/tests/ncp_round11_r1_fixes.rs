@@ -486,6 +486,10 @@ fn r1_s11_s12_a8_snapshot_restore_repopulates_assoc_relations_and_disassoc_clean
     raw.truncate(len);
 
     assert!(rebooted.server().assoc_devices().contains(&0x1003));
+    rebooted
+        .host_mut()
+        .unwrap()
+        .set_allow_unauthenticated_mac_disassoc(true);
     rebooted.feed_spinel_frame(&raw, 30_000).unwrap();
     assert!(
         !rebooted.server().assoc_devices().contains(&0x1003),

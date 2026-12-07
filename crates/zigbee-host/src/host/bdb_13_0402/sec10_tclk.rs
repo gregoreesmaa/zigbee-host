@@ -204,7 +204,7 @@ impl ZigbeeHost {
 
     #[inline]
     pub(in crate::host) fn invalidate_tclk_cipher_cache(&mut self, device_ieee: u64) {
-        for slot in &mut self.tclk_cipher_cache {
+        for slot in self.tclk_cipher_cache.iter_mut() {
             if slot.as_ref().is_some_and(|(ieee, _)| *ieee == device_ieee) {
                 *slot = None;
             }
