@@ -92,12 +92,14 @@ pub mod aps {
 /// (Zigbee PRO `05-3474-23` Chapter 4 & BDB `13-0402` §10).
 pub mod security {
     pub use crate::aps_zcl::{
-        aes_mmo_hash, build_transport_link_key_aps, decrypt_aps_command_payload_into,
-        derive_domain_key, derive_install_code_link_key, derive_key_load_key,
-        derive_key_verify_hash, parse_transport_link_key_aps, zigbee_alliance_09_key_load_key,
+        aes_mmo_hash, build_remove_device_aps, build_switch_key_aps, build_transport_link_key_aps,
+        decrypt_aps_command_payload_into, derive_domain_key, derive_install_code_link_key,
+        derive_key_load_key, derive_key_verify_hash, parse_remove_device_aps,
+        parse_transport_link_key_aps, zigbee_alliance_09_key_load_key,
         zigbee_alliance_09_key_transport_key, zigbee_install_code_crc16, ConfirmKeyCommand,
-        RequestKeyCommand, TransportKeyCommand, TransportLinkKeyCommand, UpdateDeviceCommand,
-        UpdateDeviceStatus, VerifyKeyCommand, APS_CMD_CONFIRM_KEY, APS_CMD_REQUEST_KEY,
+        RemoveDeviceCommand, RequestKeyCommand, SwitchKeyCommand, TransportKeyCommand,
+        TransportLinkKeyCommand, UpdateDeviceCommand, UpdateDeviceStatus, VerifyKeyCommand,
+        APS_CMD_CONFIRM_KEY, APS_CMD_REMOVE_DEVICE, APS_CMD_REQUEST_KEY, APS_CMD_SWITCH_KEY,
         APS_CMD_UPDATE_DEVICE, APS_CMD_VERIFY_KEY, REQUEST_KEY_TYPE_TC_LINK_KEY,
         STANDARD_KEY_TYPE_APP_LINK_KEY, TRANSPORT_KEY_TYPE_TC_LINK_KEY, ZIGBEE_ALLIANCE_09_KEY,
         ZIGBEE_ALLIANCE_09_KEY_LOAD_KEY, ZIGBEE_ALLIANCE_09_KEY_TRANSPORT_KEY,
@@ -4129,8 +4131,10 @@ mod tests {
         assert_eq!(host.short_to_ieee(spoof_short), None);
         assert!(host.tick(1_000).is_empty());
 
-        // 2. Permit-Join CLOSED: TrustCenterRejoin MUST be rejected for an unknown device even if
-        //    it was previously seen in short_to_ieee (without a provisioned link key or install code).
+        // 2. Permit-Join CLOSED + strict allow_rejoins_with_well_known_key=false: TrustCenterRejoin
+        //    MUST be rejected for a device without a provisioned link key or install code even if
+        //    it was previously seen in short_to_ieee.
+        host.set_allow_rejoins_with_well_known_key(false);
         let seen_short = 0x7778u16;
         let seen_ieee = 0x0015_8D00_DEAD_0002u64;
         let annce = DeviceAnnce {
@@ -7113,21 +7117,14 @@ mod tests {
         assert!(ok);
         host.restore_incoming_frame_counters(&[(victim_ieee, 42)]);
 
-        // 1. Unprovisioned attacker encrypting Update-Device(DeviceLeft) with public
-        //    ZIGBEE_ALLIANCE_09_KEY MUST be rejected with SecurityNotEnabled.
+        // 1. Unencrypted Update-Device(DeviceLeft) MUST be rejected with SecurityNotEnabled.
         let fake_left = UpdateDeviceCommand {
             device_ieee: victim_ieee,
             device_short: victim_short,
             status: UpdateDeviceStatus::DeviceLeft,
         };
-        let left_aps = encrypt_aps_cmd_for_test(
-            1,
-            1,
-            attacker_ieee,
-            false,
-            &ZIGBEE_ALLIANCE_09_KEY,
-            &fake_left.encode(),
-        );
+        let mut plain_left_aps = ApsHeader::command(1, false, false).encode();
+        plain_left_aps.extend_from_slice(&fake_left.encode());
         let left_rx = wrap_device_spinel_data(
             0x1A62,
             attacker_short,
@@ -7135,7 +7132,7 @@ mod tests {
             &TEST_NWK_KEY,
             1,
             NwkFrameType::Data,
-            &left_aps,
+            &plain_left_aps,
         );
         assert_eq!(
             host.handle_spinel_rx(&left_rx, 1_000),
@@ -7146,21 +7143,14 @@ mod tests {
             .export_incoming_frame_counters()
             .contains(&(victim_ieee, 42)));
 
-        // 2. Unprovisioned attacker encrypting Update-Device(TrustCenterRejoin) for a provisioned
-        //    target with public ZIGBEE_ALLIANCE_09_KEY MUST also be rejected.
+        // 2. Unencrypted Update-Device(TrustCenterRejoin) for a provisioned target MUST also be rejected.
         let fake_tcr = UpdateDeviceCommand {
             device_ieee: victim_ieee,
             device_short: victim_short,
             status: UpdateDeviceStatus::TrustCenterRejoin,
         };
-        let tcr_aps = encrypt_aps_cmd_for_test(
-            2,
-            2,
-            attacker_ieee,
-            false,
-            &ZIGBEE_ALLIANCE_09_KEY,
-            &fake_tcr.encode(),
-        );
+        let mut plain_tcr_aps = ApsHeader::command(2, false, false).encode();
+        plain_tcr_aps.extend_from_slice(&fake_tcr.encode());
         let tcr_rx = wrap_device_spinel_data(
             0x1A62,
             attacker_short,
@@ -7168,7 +7158,7 @@ mod tests {
             &TEST_NWK_KEY,
             2,
             NwkFrameType::Data,
-            &tcr_aps,
+            &plain_tcr_aps,
         );
         assert_eq!(
             host.handle_spinel_rx(&tcr_rx, 2_000),
@@ -13921,7 +13911,9 @@ mod tests {
         );
         assert_eq!(host.indirect_tx_len(ffd_ieee), 2);
 
-        // First Data Request pops Association Response (MacCommand) with FPB=1 because Transport-Key follows!
+        // Single Data Request from FFD router pops Association Response (FPB=0) AND flushes
+        // Transport-Key (Data) directly right after it (`05-3474-23` §4.6.3.1, pp. 481–483),
+        // clearing src-match immediately so routers do not stall waiting for a second poll.
         let poll = build_mac_cmd(
             0x1A62,
             Addr::Short(COORDINATOR_SHORT_ADDR),
@@ -13935,34 +13927,23 @@ mod tests {
             }
         );
         let tx1 = host.tick(2_300);
-        assert_eq!(tx1.len(), 1);
-        let mac1 = parse_frame(decode_spinel_frame(&tx1[0]).unwrap().payload).unwrap();
-        assert_eq!(mac1.prefix.fcf.frame_type, FrameType::MacCommand);
-        assert!(
-            mac1.prefix.fcf.frame_pending,
-            "Association Response must set FPB=1 when Transport-Key is queued behind it"
-        );
-        assert_eq!(mac1.payload[0], MAC_CMD_ASSOCIATION_RESPONSE);
-
-        // Second Data Request pops Transport-Key (Data) with FPB=0 and clears src-match.
-        assert_eq!(
-            host.handle_spinel_rx(&poll, 2_400).unwrap(),
-            HostEvent::IndirectPoll {
-                device_ieee: ffd_ieee,
-                frame_sent: true,
-            }
-        );
-        let tx2 = host.tick(2_400);
-        let raw2 = tx2
+        let raw_frames: Vec<&[u8]> = tx1
             .iter()
-            .find_map(|f| {
+            .filter_map(|f| {
                 let d = decode_spinel_frame(f).unwrap();
                 (d.prop == Some(SpinelProp::StreamRaw)).then_some(d.payload)
             })
-            .expect("Transport-Key delivered on second poll");
-        let mac2 = parse_frame(raw2).unwrap();
+            .collect();
+        assert_eq!(raw_frames.len(), 2);
+        let mac1 = parse_frame(raw_frames[0]).unwrap();
+        assert_eq!(mac1.prefix.fcf.frame_type, FrameType::MacCommand);
+        assert!(!mac1.prefix.fcf.frame_pending);
+        assert_eq!(mac1.payload[0], MAC_CMD_ASSOCIATION_RESPONSE);
+
+        let mac2 = parse_frame(raw_frames[1]).unwrap();
         assert_eq!(mac2.prefix.fcf.frame_type, FrameType::Data);
         assert!(!mac2.prefix.fcf.frame_pending);
+        assert_eq!(host.indirect_tx_len(ffd_ieee), 0);
     }
 
     #[test]

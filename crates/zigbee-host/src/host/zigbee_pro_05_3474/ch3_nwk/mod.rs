@@ -75,8 +75,40 @@ impl ZigbeeHost {
             Addr::None => None,
         };
         let mut plaintext = [0u8; MAX_PSDU_LEN];
-        let (nwk_header, aux_sec, payload_len) =
-            decrypt_nwk_frame_into(mac.payload, &self.nwk_cipher, fallback_ieee, &mut plaintext)?;
+        let mut used_prev_nwk_key = false;
+        let (nwk_header, aux_sec, payload_len) = match decrypt_nwk_frame_into(
+            mac.payload,
+            &self.nwk_cipher,
+            fallback_ieee,
+            &mut plaintext,
+        ) {
+            Ok(ok) => ok,
+            Err(err) => {
+                // Zigbee PRO `05-3474-23` §4.7.3.12.6 (p. 523): during network key rotation,
+                // accept incoming frames encrypted with the previous network key without
+                // ever using the old key for outbound transmissions.
+                if let Some((prev_seq, _, ref prev_cipher)) = self.prev_network_key {
+                    match decrypt_nwk_frame_into(
+                        mac.payload,
+                        prev_cipher,
+                        fallback_ieee,
+                        &mut plaintext,
+                    ) {
+                        Ok((hdr, Some(aux), len))
+                            if hdr.frame_ctrl.security
+                                && aux.key_type == ZigbeeKeyType::NetworkKey
+                                && aux.key_seq_num == Some(prev_seq) =>
+                        {
+                            used_prev_nwk_key = true;
+                            (hdr, Some(aux), len)
+                        }
+                        _ => return Err(err.into()),
+                    }
+                } else {
+                    return Err(err.into());
+                }
+            }
+        };
         let nwk_payload = &plaintext[..payload_len];
 
         if !nwk_header.frame_ctrl.security {
@@ -103,7 +135,7 @@ impl ZigbeeHost {
         if aux.key_type != ZigbeeKeyType::NetworkKey {
             return Err(HostError::Nwk(NwkError::InvalidKeyType(aux.key_type as u8)));
         }
-        if aux.key_seq_num != Some(self.config.network_key_seq_num) {
+        if !used_prev_nwk_key && aux.key_seq_num != Some(self.config.network_key_seq_num) {
             return Err(HostError::Nwk(NwkError::InvalidKeySeqNum(
                 aux.key_seq_num.unwrap_or(0),
             )));
@@ -116,20 +148,22 @@ impl ZigbeeHost {
         if auth_src_ieee == self.config.ext_addr {
             return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
         }
-        let Some(rec) = self.ensure_device_entry_mut(auth_src_ieee) else {
-            return Err(HostError::Nwk(NwkError::ReplayDetected));
-        };
-        let had_fc = rec.has_nwk_fc();
-        let prev_fc = rec.incoming_nwk_fc;
-        if had_fc && aux.frame_counter <= prev_fc {
-            // Zigbee PRO §4.3.1.2 & AES-CCM* nonce uniqueness: enforce strict
-            // monotonicity under the same key sequence number (reject u32::MAX -> 0 wrap).
-            return Err(HostError::Nwk(NwkError::ReplayDetected));
-        }
-        rec.incoming_nwk_fc = aux.frame_counter;
-        rec.flags |= DEV_FLAG_HAS_NWK_FC;
-        if !had_fc || (aux.frame_counter >> 6) != (prev_fc >> 6) {
-            self.rx_fc_dirty = true;
+        if !used_prev_nwk_key {
+            let Some(rec) = self.ensure_device_entry_mut(auth_src_ieee) else {
+                return Err(HostError::Nwk(NwkError::ReplayDetected));
+            };
+            let had_fc = rec.has_nwk_fc();
+            let prev_fc = rec.incoming_nwk_fc;
+            if had_fc && aux.frame_counter <= prev_fc {
+                // Zigbee PRO §4.3.1.2 & AES-CCM* nonce uniqueness: enforce strict
+                // monotonicity under the same key sequence number (reject u32::MAX -> 0 wrap).
+                return Err(HostError::Nwk(NwkError::ReplayDetected));
+            }
+            rec.incoming_nwk_fc = aux.frame_counter;
+            rec.flags |= DEV_FLAG_HAS_NWK_FC;
+            if !had_fc || (aux.frame_counter >> 6) != (prev_fc >> 6) {
+                self.rx_fc_dirty = true;
+            }
         }
 
         let src_addr = nwk_header.src_addr;
@@ -486,7 +520,11 @@ impl ZigbeeHost {
         self.unsecured_rejoin_last_us.insert(device_ieee, now_us);
         self.unsecured_rejoin_window_count = self.unsecured_rejoin_window_count.saturating_add(1);
 
-        let is_known = self.device_custom_link_key_ref(device_ieee).is_some();
+        let has_unique_key = self.device_custom_link_key_ref(device_ieee).is_some();
+        let is_known = has_unique_key
+            || (self.config.allow_rejoins_with_well_known_key
+                && !self.join_uses_install_code_key
+                && self.devices.contains_key(&device_ieee));
         let permit_open = self.is_permit_join_open(now_us);
         let (assigned_short, status) = if !is_known
             && (!permit_open || self.join_uses_install_code_key)
@@ -531,7 +569,7 @@ impl ZigbeeHost {
                         // Do NOT mutate end_device_children or sleepy_neighbors for
                         // already-known devices; only record child/sleepy state for
                         // brand-new joins when Permit-Join is open.
-                        if !is_known && permit_open {
+                        if !has_unique_key && permit_open {
                             let rx_on_when_idle = (req.capability & (1 << 3)) != 0;
                             let mut child_state_changed = false;
                             if is_ffd {

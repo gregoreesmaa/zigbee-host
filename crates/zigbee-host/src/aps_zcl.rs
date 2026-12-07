@@ -41,8 +41,12 @@ pub const ENDPOINT_GREEN_POWER: u8 = 242;
 pub const APS_CMD_TRANSPORT_KEY: u8 = 0x05;
 /// APS Command ID: Update-Device (`0x06`).
 pub const APS_CMD_UPDATE_DEVICE: u8 = 0x06;
+/// APS Command ID: Remove-Device (`0x07`, `05-3474-23` §4.4.11.3, Table 4-31 p. 462).
+pub const APS_CMD_REMOVE_DEVICE: u8 = 0x07;
 /// APS Command ID: Request-Key (`0x08`).
 pub const APS_CMD_REQUEST_KEY: u8 = 0x08;
+/// APS Command ID: Switch-Key (`0x09`, `05-3474-23` §4.4.11.5, Table 4-31 p. 462).
+pub const APS_CMD_SWITCH_KEY: u8 = 0x09;
 /// APS Command ID: Tunnel-Data (`0x0E`).
 pub const APS_CMD_TUNNEL_DATA: u8 = 0x0E;
 /// APS Command ID: Verify-Key (`0x0F`).
@@ -1123,7 +1127,9 @@ pub fn build_transport_key_aps_with_cipher(
     aps_frame_counter: u32,
     ktk_cipher: &Aes128,
 ) -> Result<Vec<u8>, ApsZclError> {
-    let aps_hdr = ApsHeader::command(aps_counter, true, true);
+    // Zigbee PRO `05-3474-23` §4.4.11 rule 4 (p. 461): initial/rejoin Transport-Key(NWK)
+    // commands set ack_request = false.
+    let aps_hdr = ApsHeader::command(aps_counter, true, false);
     let mut aps_hdr_buf = [0u8; 9];
     let aps_hdr_len = aps_hdr.try_encode_into(&mut aps_hdr_buf)?;
 
@@ -1851,6 +1857,154 @@ pub fn build_confirm_key_aps(
     out.extend_from_slice(&mic);
     payload.zeroize();
     Ok(out)
+}
+
+/// Payload of a Zigbee APS `Remove-Device` (`0x07`) command
+/// (`05-3474-23` §4.4.11.3, Figure 4-14, pp. 465–466; R22 §4.4.9.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RemoveDeviceCommand {
+    pub target_ieee: u64,
+}
+
+impl RemoveDeviceCommand {
+    /// Encode the 9-byte `Remove-Device` command payload (`[0x07, target_ieee_le(8)]`).
+    pub fn encode(&self) -> [u8; 9] {
+        let mut out = [0u8; 9];
+        out[0] = APS_CMD_REMOVE_DEVICE;
+        out[1..9].copy_from_slice(&self.target_ieee.to_le_bytes());
+        out
+    }
+
+    /// Parse a 9-byte `Remove-Device` command payload.
+    pub fn parse(bytes: &[u8]) -> Result<Self, ApsZclError> {
+        if bytes.len() < 9 {
+            return Err(ApsZclError::TooShort);
+        }
+        if bytes[0] != APS_CMD_REMOVE_DEVICE {
+            return Err(ApsZclError::InvalidCommand(bytes[0]));
+        }
+        let mut raw = [0u8; 8];
+        raw.copy_from_slice(&bytes[1..9]);
+        Ok(Self {
+            target_ieee: u64::from_le_bytes(raw),
+        })
+    }
+}
+
+/// Build an APS-encrypted `Remove-Device` (`0x07`) command frame using CCM* with the parent
+/// router's Trust Center Link Key (`ZigbeeKeyType::DataKey = 0x00`, `extended_nonce = true`,
+/// `ack_request = true`) per `05-3474-23` §4.4.1.3 Table 4-7 (p. 429) & §4.4.11.3 (pp. 465–466).
+pub fn build_remove_device_aps(
+    cmd: &RemoveDeviceCommand,
+    aps_counter: u8,
+    aps_frame_counter: u32,
+    src_ieee: u64,
+    tc_link_key: &[u8; 16],
+) -> Result<Vec<u8>, ApsZclError> {
+    let aps_hdr = ApsHeader::command(aps_counter, true, true);
+    let mut aps_hdr_buf = [0u8; 9];
+    let aps_hdr_len = aps_hdr.try_encode_into(&mut aps_hdr_buf)?;
+
+    let aux = NwkAuxSecHeader {
+        key_type: ZigbeeKeyType::DataKey,
+        extended_nonce: true,
+        sec_ctrl_upper: 0,
+        frame_counter: aps_frame_counter,
+        source_ieee: Some(src_ieee),
+        key_seq_num: None,
+    };
+    let mut aux_crypto_buf = [0u8; 14];
+    let aux_len = aux.try_encode_into(aux.sec_ctrl_crypto(), &mut aux_crypto_buf)?;
+
+    let aad_len = aps_hdr_len + aux_len;
+    let mut aad = [0u8; 23];
+    aad[..aps_hdr_len].copy_from_slice(&aps_hdr_buf[..aps_hdr_len]);
+    aad[aps_hdr_len..aad_len].copy_from_slice(&aux_crypto_buf[..aux_len]);
+
+    let nonce = build_zigbee_nonce(src_ieee, aps_frame_counter, aux.sec_ctrl_crypto());
+
+    let mut payload = cmd.encode();
+    let mut mic = [0u8; 4];
+    let cipher = Aes128::new(tc_link_key);
+    let enc_res = ccm_star_encrypt_with_cipher(
+        &cipher,
+        &nonce,
+        &aad[..aad_len],
+        &mut payload,
+        SecurityLevel::EncMic32,
+        &mut mic,
+    );
+    if let Err(err) = enc_res {
+        payload.zeroize();
+        return Err(err.into());
+    }
+
+    let mut out = Vec::with_capacity(aad_len + payload.len() + 4);
+    out.extend_from_slice(&aps_hdr_buf[..aps_hdr_len]);
+    out.push(aux.sec_ctrl_wire());
+    out.extend_from_slice(&aux_crypto_buf[1..aux_len]);
+    out.extend_from_slice(&payload);
+    out.extend_from_slice(&mic);
+    payload.zeroize();
+    Ok(out)
+}
+
+/// Decrypt and parse an APS-encrypted `Remove-Device` (`0x07`) command frame.
+pub fn parse_remove_device_aps(
+    bytes: &[u8],
+    tc_link_key: &[u8; 16],
+    fallback_tc_ieee: Option<u64>,
+) -> Result<(ApsHeader, u32, RemoveDeviceCommand), ApsZclError> {
+    let (aps_hdr, hdr_len) = ApsHeader::parse(bytes)?;
+    if aps_hdr.frame_type != ApsFrameType::Command {
+        return Err(ApsZclError::InvalidFrameType(aps_hdr.frame_type as u8));
+    }
+    if !aps_hdr.security {
+        return Err(ApsZclError::SecurityNotEnabled);
+    }
+    let (fc, plaintext) =
+        decrypt_aps_command_payload(bytes, hdr_len, tc_link_key, fallback_tc_ieee)?;
+    let cmd = RemoveDeviceCommand::parse(&plaintext)?;
+    Ok((aps_hdr, fc, cmd))
+}
+
+/// Payload of a Zigbee APS `Switch-Key` (`0x09`) command
+/// (`05-3474-23` §4.4.11.5, Figure 4-16, p. 467; R22 §4.4.9.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SwitchKeyCommand {
+    pub key_seq_num: u8,
+}
+
+impl SwitchKeyCommand {
+    /// Encode the 2-byte `Switch-Key` command payload (`[0x09, key_seq_num]`).
+    pub const fn encode(&self) -> [u8; 2] {
+        [APS_CMD_SWITCH_KEY, self.key_seq_num]
+    }
+
+    /// Parse a 2-byte `Switch-Key` command payload.
+    pub fn parse(bytes: &[u8]) -> Result<Self, ApsZclError> {
+        if bytes.len() < 2 {
+            return Err(ApsZclError::TooShort);
+        }
+        if bytes[0] != APS_CMD_SWITCH_KEY {
+            return Err(ApsZclError::InvalidCommand(bytes[0]));
+        }
+        Ok(Self {
+            key_seq_num: bytes[1],
+        })
+    }
+}
+
+/// Build an APS `Switch-Key` (`0x09`) command frame (`security = false` per `05-3474-23`
+/// §4.4.1.3 Table 4-7 p. 429; broadcast sets `delivery_mode = Broadcast, ack_request = false`).
+pub fn build_switch_key_aps(cmd: &SwitchKeyCommand, aps_counter: u8, broadcast: bool) -> Vec<u8> {
+    let mut hdr = ApsHeader::command(aps_counter, false, !broadcast);
+    if broadcast {
+        hdr.delivery_mode = ApsDeliveryMode::Broadcast;
+    }
+    let mut out = hdr.encode();
+    out.extend_from_slice(&cmd.encode());
+    out
 }
 
 /// Payload of a Zigbee APS `Tunnel-Data` (`0x0E`) command (Zigbee PRO r22 §4.4.9.6),

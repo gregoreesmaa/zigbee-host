@@ -533,14 +533,10 @@ fn install_code_join_uses_derived_link_key_post_formation() {
     ncp.feed_spinel_frame(&assoc_req, 30_000).unwrap();
     let _ = ncp.drain_spinel_tx();
 
-    // Poll 1: receive MAC Association Response queued in indirect_tx_queue.
+    // Single Data Request from FFD router (0x8E): delivers MAC Association Response AND
+    // flushes APS Transport-Key(NWK) directly right after it (`05-3474-23` §4.6.3.1).
     let poll1 = build_data_request_spinel(pan_id, INSTALL_CODE_IEEE, 3);
     ncp.feed_spinel_frame(&poll1, 35_000).unwrap();
-    let _ = ncp.drain_spinel_tx();
-
-    // Poll 2: receive APS Transport-Key queued behind Association Response.
-    let poll2 = build_data_request_spinel(pan_id, INSTALL_CODE_IEEE, 4);
-    ncp.feed_spinel_frame(&poll2, 40_000).unwrap();
 
     // Find the APS Transport-Key frame in Spinel TX (unicast MAC Data with
     // unencrypted NWK header, skipping any initial Link Status broadcast).
