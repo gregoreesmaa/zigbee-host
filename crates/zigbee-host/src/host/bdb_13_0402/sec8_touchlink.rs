@@ -10,7 +10,9 @@ use ieee802154_core::frame::{
 use ieee802154_core::spinel::{Iid, SpinelCmd, SpinelHeader, SpinelProp};
 
 use crate::aps_zcl::{ApsDeliveryMode, ApsFrameType, ApsHeader, ApsZclError};
-use crate::host::{HostError, HostEvent, RxApsMeta, ZigbeeHost, MAC_BROADCAST_ADDR};
+use crate::host::{
+    HostError, HostEvent, RxApsMeta, ZigbeeHost, COORDINATOR_SHORT_ADDR, MAC_BROADCAST_ADDR,
+};
 use crate::nwk::NWK_INTERPAN_FCF;
 
 impl ZigbeeHost {
@@ -19,6 +21,16 @@ impl ZigbeeHost {
         &self,
         mac: &ParsedFrame<'_>,
     ) -> Result<(HostEvent, Option<RxApsMeta>), HostError> {
+        // 13-0402-13 §8.7–8.8 & IEEE 802.15.4 unicast filtering: drop Inter-PAN frames
+        // addressed to a different device's IEEE or short address rather than delivering to Z2M.
+        let dst_is_for_us = match mac.prefix.dst_addr {
+            Addr::Extended(ieee) => ieee == self.config.ext_addr,
+            Addr::Short(short) => short == MAC_BROADCAST_ADDR || short == COORDINATOR_SHORT_ADDR,
+            Addr::None => false,
+        };
+        if !dst_is_for_us {
+            return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
+        }
         let (aps, aps_len) = ApsHeader::parse(&mac.payload[2..])?;
         if aps.frame_type != ApsFrameType::InterPan {
             return Err(HostError::ApsZcl(ApsZclError::InvalidFrameType(

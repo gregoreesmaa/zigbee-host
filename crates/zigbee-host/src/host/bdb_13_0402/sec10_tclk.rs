@@ -16,7 +16,8 @@ use crate::aps_zcl::{
     build_transport_link_key_aps_with_cipher, decrypt_aps_command_payload_with_cipher_into,
     derive_install_code_link_key, derive_key_verify_hash, ApsDeliveryMode, ApsHeader, ApsZclError,
     ConfirmKeyCommand, RequestKeyCommand, TransportLinkKeyCommand, VerifyKeyCommand,
-    APS_STATUS_SECURITY_FAIL, APS_STATUS_SUCCESS, REQUEST_KEY_TYPE_TC_LINK_KEY,
+    APS_STATUS_ILLEGAL_REQUEST, APS_STATUS_NOT_SUPPORTED, APS_STATUS_SECURITY_FAIL,
+    APS_STATUS_SUCCESS, REQUEST_KEY_TYPE_TC_LINK_KEY, STANDARD_KEY_TYPE_APP_LINK_KEY,
     ZIGBEE_ALLIANCE_09_KEY,
 };
 use crate::host::{
@@ -341,22 +342,36 @@ impl ZigbeeHost {
         src_short: u16,
         cmd: &VerifyKeyCommand,
     ) -> Result<(bool, Vec<u8>), HostError> {
-        let (mut verified, promote_pending) = if cmd.key_type == REQUEST_KEY_TYPE_TC_LINK_KEY {
-            let (candidate, is_pending) =
-                if let Some((_, pending)) = self.pending_tclk_keys.get(&cmd.src_ieee) {
-                    (Some(pending), true)
+        // 05-3474-23 §4.4.7.2.3 steps 2–3 (p. 448) & Table 4-9 (p. 431):
+        // - StandardKeyType == 0x03 (Application Link Key) on Trust Center -> 0xA3 ILLEGAL_REQUEST
+        // - StandardKeyType not in {0x04, 0x03} -> 0xAA NOT_SUPPORTED
+        // - StandardKeyType == 0x04 (Trust Center Link Key) -> verify hash or 0xAD SECURITY_FAIL
+        let (mut verified, promote_pending, mut confirm_status) = match cmd.key_type {
+            REQUEST_KEY_TYPE_TC_LINK_KEY => {
+                let (candidate, is_pending) =
+                    if let Some((_, pending)) = self.pending_tclk_keys.get(&cmd.src_ieee) {
+                        (Some(pending), true)
+                    } else {
+                        (self.device_custom_link_key_ref(cmd.src_ieee), false)
+                    };
+                if let Some(tclk) = candidate {
+                    let expected = Zeroizing::new(derive_key_verify_hash(tclk));
+                    let ok = bool::from(expected.ct_eq(&cmd.initiator_hash));
+                    (
+                        ok,
+                        ok && is_pending,
+                        if ok {
+                            APS_STATUS_SUCCESS
+                        } else {
+                            APS_STATUS_SECURITY_FAIL
+                        },
+                    )
                 } else {
-                    (self.device_custom_link_key_ref(cmd.src_ieee), false)
-                };
-            if let Some(tclk) = candidate {
-                let expected = Zeroizing::new(derive_key_verify_hash(tclk));
-                let ok = bool::from(expected.ct_eq(&cmd.initiator_hash));
-                (ok, ok && is_pending)
-            } else {
-                (false, false)
+                    (false, false, APS_STATUS_SECURITY_FAIL)
+                }
             }
-        } else {
-            (false, false)
+            STANDARD_KEY_TYPE_APP_LINK_KEY => (false, false, APS_STATUS_ILLEGAL_REQUEST),
+            _ => (false, false, APS_STATUS_NOT_SUPPORTED),
         };
 
         if promote_pending {
@@ -380,16 +395,13 @@ impl ZigbeeHost {
                     self.invalidate_tclk_cipher_cache(cmd.src_ieee);
                 } else {
                     verified = false;
+                    confirm_status = APS_STATUS_SECURITY_FAIL;
                 }
             }
         }
 
         let confirm = ConfirmKeyCommand {
-            status: if verified {
-                APS_STATUS_SUCCESS
-            } else {
-                APS_STATUS_SECURITY_FAIL
-            },
+            status: confirm_status,
             key_type: cmd.key_type,
             dst_ieee: cmd.src_ieee,
         };
