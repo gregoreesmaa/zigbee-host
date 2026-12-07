@@ -3,21 +3,21 @@
 //! - `Device_annce` RX processing and coordinator ZDO server responses (`Node_Desc`, `Active_EP`,
 //!   `Match_Desc`, `NWK_addr`, `IEEE_addr`, `Power_Desc`, `Simple_Desc`, `Mgmt_Lqi`, `Mgmt_Rtg`).
 
-use alloc::vec::Vec;
-
 use ieee802154_core::frame::{Addr, FrameType};
 
 use crate::aps_zcl::{
     parse_active_ep_req, parse_match_desc_req_header, parse_mgmt_lqi_req, parse_mgmt_rtg_req,
-    parse_node_desc_req, parse_power_desc_req, parse_simple_desc_req, ActiveEpRsp, AddrRsp,
-    ApsDeliveryMode, ApsHeader, ApsZclError, DeviceAnnce, IeeeAddrReq, MgmtLqiNeighborEntry,
-    MgmtLqiRsp, MgmtRtgEntry, MgmtRtgRsp, NodeDescRsp, NwkAddrReq, PowerDescRsp, SimpleDescRsp,
-    SimpleDescriptor, MGMT_LQI_MAX_ENTRIES_PER_RSP, MGMT_RTG_MAX_ENTRIES_PER_RSP, PROFILE_HA,
-    ZDO_ACTIVE_EP_REQ, ZDO_ACTIVE_EP_RSP, ZDO_DEVICE_ANNCE, ZDO_IEEE_ADDR_REQ, ZDO_IEEE_ADDR_RSP,
-    ZDO_MATCH_DESC_REQ, ZDO_MATCH_DESC_RSP, ZDO_MGMT_LQI_REQ, ZDO_MGMT_LQI_RSP, ZDO_MGMT_RTG_REQ,
-    ZDO_MGMT_RTG_RSP, ZDO_NODE_DESC_REQ, ZDO_NODE_DESC_RSP, ZDO_NWK_ADDR_REQ, ZDO_NWK_ADDR_RSP,
+    parse_node_desc_req, parse_parent_annce_header, parse_power_desc_req, parse_simple_desc_req,
+    ActiveEpRsp, AddrRsp, ApsDeliveryMode, ApsHeader, ApsZclError, DeviceAnnce, IeeeAddrReq,
+    MgmtLqiNeighborEntry, MgmtLqiRsp, MgmtRtgEntry, MgmtRtgRsp, NodeDescRsp, NwkAddrReq,
+    ParentAnnceRsp, PowerDescRsp, SimpleDescRsp, SimpleDescriptor, MGMT_LQI_MAX_ENTRIES_PER_RSP,
+    MGMT_RTG_MAX_ENTRIES_PER_RSP, PROFILE_HA, ZDO_ACTIVE_EP_REQ, ZDO_ACTIVE_EP_RSP,
+    ZDO_DEVICE_ANNCE, ZDO_IEEE_ADDR_REQ, ZDO_IEEE_ADDR_RSP, ZDO_MATCH_DESC_REQ, ZDO_MATCH_DESC_RSP,
+    ZDO_MGMT_LQI_REQ, ZDO_MGMT_LQI_RSP, ZDO_MGMT_RTG_REQ, ZDO_MGMT_RTG_RSP, ZDO_NODE_DESC_REQ,
+    ZDO_NODE_DESC_RSP, ZDO_NWK_ADDR_REQ, ZDO_NWK_ADDR_RSP, ZDO_PARENT_ANNCE, ZDO_PARENT_ANNCE_RSP,
     ZDO_POWER_DESC_REQ, ZDO_POWER_DESC_RSP, ZDO_SIMPLE_DESC_REQ, ZDO_SIMPLE_DESC_RSP,
-    ZDO_STATUS_INVALID_EP, ZDO_STATUS_SUCCESS,
+    ZDO_STATUS_DEVICE_NOT_FOUND, ZDO_STATUS_INVALID_EP, ZDO_STATUS_INV_REQUESTTYPE,
+    ZDO_STATUS_NOT_ACTIVE, ZDO_STATUS_SUCCESS,
 };
 use crate::fxhash::insertion_sort_by_key;
 use crate::host::bdb_13_0402::sec10_tclk::DIAG_NODE_DESC_REQ0;
@@ -25,7 +25,7 @@ use crate::host::{
     HostError, HostEvent, RxApsMeta, ZigbeeHost, COORDINATOR_SHORT_ADDR, MAX_LOCAL_ENDPOINTS,
 };
 use crate::nwk::{
-    DeviceType, NeighborEntry, NwkHeader, NWK_BROADCAST_ALL, NWK_BROADCAST_ROUTERS,
+    DeviceType, NeighborEntry, NwkHeader, MAX_NEIGHBORS, NWK_BROADCAST_ALL, NWK_BROADCAST_ROUTERS,
     NWK_BROADCAST_RX_ON_IDLE,
 };
 
@@ -37,21 +37,24 @@ impl ZigbeeHost {
         rsp_cluster: u16,
         now_us: u64,
         encode_body: impl FnOnce(&Self, &mut [u8]) -> Result<usize, ApsZclError>,
-    ) {
+    ) -> bool {
         let aps_cnt = self.shaper.alloc_aps_counter();
         let mut buf = [0u8; 96];
         let Ok(hdr_len) = ApsHeader::zdo(ApsDeliveryMode::Unicast, rsp_cluster, aps_cnt, true)
             .try_encode_into(&mut buf)
         else {
-            return;
+            return false;
         };
         let Ok(body_len) = encode_body(self, &mut buf[hdr_len..]) else {
-            return;
+            return false;
         };
         if let Ok(frame) =
             self.build_encrypted_nwk_data_spinel(src_addr, true, &buf[..hdr_len + body_len])
         {
             self.enqueue_reply_spinel(src_addr, frame, now_us);
+            true
+        } else {
+            false
         }
     }
 
@@ -64,16 +67,22 @@ impl ZigbeeHost {
         if target_nwk != COORDINATOR_SHORT_ADDR {
             return (0, page, 0);
         }
-        let mut all: Vec<u16> = self.neighbors.iter().map(|n| n.short_addr).collect();
-        insertion_sort_by_key(&mut all, |&s| s);
-        let num_assoc = all.len().min(u8::MAX as usize) as u8;
+        let mut all = [0u16; MAX_NEIGHBORS];
+        let mut total = 0usize;
+        for n in self.neighbors.iter() {
+            if n.device_type == DeviceType::EndDevice && total < all.len() {
+                all[total] = n.short_addr;
+                total += 1;
+            }
+        }
+        insertion_sort_by_key(&mut all[..total], |&s| s);
         let start = usize::from(start_index);
         let mut count = 0usize;
-        for &short in all.iter().skip(start).take(page.len()) {
+        for &short in all[..total].iter().skip(start).take(page.len()) {
             page[count] = short;
             count += 1;
         }
-        (num_assoc, page, count)
+        (count as u8, page, count)
     }
 
     /// Dispatch a ZDO (`PROFILE_ZDO`) APS Data payload (`05-3474-23` §2.4–2.5).
@@ -182,18 +191,27 @@ impl ZigbeeHost {
                         now_us,
                     );
                     let rsp_bytes = NodeDescRsp::coordinator_z30(tsn, 0x0000).encode();
-                    self.build_zdo_reply_spinel(src_addr, ZDO_NODE_DESC_RSP, now_us, |_, buf| {
-                        if buf.len() < rsp_bytes.len() {
-                            return Err(ApsZclError::BufferTooSmall);
-                        }
-                        buf[..rsp_bytes.len()].copy_from_slice(&rsp_bytes);
-                        Ok(rsp_bytes.len())
-                    });
+                    let replied = self.build_zdo_reply_spinel(
+                        src_addr,
+                        ZDO_NODE_DESC_RSP,
+                        now_us,
+                        |_, buf| {
+                            if buf.len() < rsp_bytes.len() {
+                                return Err(ApsZclError::BufferTooSmall);
+                            }
+                            buf[..rsp_bytes.len()].copy_from_slice(&rsp_bytes);
+                            Ok(rsp_bytes.len())
+                        },
+                    );
                     return Ok(Some((
-                        HostEvent::ZdoRequestReplied {
-                            src_addr,
-                            cluster_id: ZDO_NODE_DESC_REQ,
-                            tsn,
+                        if replied {
+                            HostEvent::ZdoRequestReplied {
+                                src_addr,
+                                cluster_id: ZDO_NODE_DESC_REQ,
+                                tsn,
+                            }
+                        } else {
+                            HostEvent::IgnoredMacFrame(FrameType::Data)
                         },
                         None,
                     )));
@@ -215,20 +233,29 @@ impl ZigbeeHost {
                         }
                         &ep_buf[..count]
                     };
-                    self.build_zdo_reply_spinel(src_addr, ZDO_ACTIVE_EP_RSP, now_us, |_, buf| {
-                        ActiveEpRsp::encode_slice_into(
-                            tsn,
-                            ZDO_STATUS_SUCCESS,
-                            COORDINATOR_SHORT_ADDR,
-                            ep_slice,
-                            buf,
-                        )
-                    });
+                    let replied = self.build_zdo_reply_spinel(
+                        src_addr,
+                        ZDO_ACTIVE_EP_RSP,
+                        now_us,
+                        |_, buf| {
+                            ActiveEpRsp::encode_slice_into(
+                                tsn,
+                                ZDO_STATUS_SUCCESS,
+                                COORDINATOR_SHORT_ADDR,
+                                ep_slice,
+                                buf,
+                            )
+                        },
+                    );
                     return Ok(Some((
-                        HostEvent::ZdoRequestReplied {
-                            src_addr,
-                            cluster_id: ZDO_ACTIVE_EP_REQ,
-                            tsn,
+                        if replied {
+                            HostEvent::ZdoRequestReplied {
+                                src_addr,
+                                cluster_id: ZDO_ACTIVE_EP_REQ,
+                                tsn,
+                            }
+                        } else {
+                            HostEvent::IgnoredMacFrame(FrameType::Data)
                         },
                         None,
                     )));
@@ -276,23 +303,32 @@ impl ZigbeeHost {
                     }
                     // Per Zigbee PRO §2.4.3.1.7, suppress Match_Desc_rsp on broadcast when
                     // no local endpoints match.
-                    if match_len == 0 && nwk_addr_of_interest >= 0xFFF8 {
+                    if match_len == 0 && nwk_header.dst_addr >= 0xFFF8 {
                         return Ok(Some((HostEvent::IgnoredMacFrame(FrameType::Data), None)));
                     }
-                    self.build_zdo_reply_spinel(src_addr, ZDO_MATCH_DESC_RSP, now_us, |_, buf| {
-                        ActiveEpRsp::encode_slice_into(
-                            tsn,
-                            ZDO_STATUS_SUCCESS,
-                            COORDINATOR_SHORT_ADDR,
-                            &match_buf[..match_len],
-                            buf,
-                        )
-                    });
+                    let replied = self.build_zdo_reply_spinel(
+                        src_addr,
+                        ZDO_MATCH_DESC_RSP,
+                        now_us,
+                        |_, buf| {
+                            ActiveEpRsp::encode_slice_into(
+                                tsn,
+                                ZDO_STATUS_SUCCESS,
+                                COORDINATOR_SHORT_ADDR,
+                                &match_buf[..match_len],
+                                buf,
+                            )
+                        },
+                    );
                     return Ok(Some((
-                        HostEvent::ZdoRequestReplied {
-                            src_addr,
-                            cluster_id: ZDO_MATCH_DESC_REQ,
-                            tsn,
+                        if replied {
+                            HostEvent::ZdoRequestReplied {
+                                src_addr,
+                                cluster_id: ZDO_MATCH_DESC_REQ,
+                                tsn,
+                            }
+                        } else {
+                            HostEvent::IgnoredMacFrame(FrameType::Data)
                         },
                         None,
                     )));
@@ -300,41 +336,124 @@ impl ZigbeeHost {
             }
             Some(ZDO_NWK_ADDR_REQ) => {
                 let req = NwkAddrReq::parse(aps_payload)?;
+                let is_broadcast = nwk_header.dst_addr >= 0xFFF8
+                    || aps.delivery_mode == ApsDeliveryMode::Broadcast;
+                if req.request_type > 0x01 {
+                    if is_broadcast {
+                        return Ok(Some((HostEvent::IgnoredMacFrame(FrameType::Data), None)));
+                    }
+                    let replied = self.build_zdo_reply_spinel(
+                        src_addr,
+                        ZDO_NWK_ADDR_RSP,
+                        now_us,
+                        |_, buf| {
+                            AddrRsp::encode_basic_into(
+                                req.tsn,
+                                ZDO_STATUS_INV_REQUESTTYPE,
+                                u64::MAX,
+                                0xFFFF,
+                                buf,
+                            )
+                        },
+                    );
+                    return Ok(Some((
+                        if replied {
+                            HostEvent::ZdoRequestReplied {
+                                src_addr,
+                                cluster_id: ZDO_NWK_ADDR_REQ,
+                                tsn: req.tsn,
+                            }
+                        } else {
+                            HostEvent::IgnoredMacFrame(FrameType::Data)
+                        },
+                        None,
+                    )));
+                }
                 let resolved = if req.ieee_addr == self.config.ext_addr {
                     Some(COORDINATOR_SHORT_ADDR)
                 } else {
                     self.ieee_to_short(req.ieee_addr)
+                        .filter(|&s| {
+                            self.neighbors
+                                .get(s)
+                                .is_some_and(|n| n.device_type == DeviceType::EndDevice)
+                        })
+                        .or_else(|| {
+                            self.neighbors
+                                .iter()
+                                .find(|n| {
+                                    n.device_type == DeviceType::EndDevice
+                                        && n.ext_addr == Some(req.ieee_addr)
+                                })
+                                .map(|n| n.short_addr)
+                        })
                 };
                 if let Some(nwk_addr) = resolved {
-                    self.build_zdo_reply_spinel(src_addr, ZDO_NWK_ADDR_RSP, now_us, |host, buf| {
-                        if req.request_type == 0x01 {
-                            let (num_assoc, page_buf, page_len) =
-                                host.collect_assoc_dev_page(nwk_addr, req.start_index);
-                            AddrRsp::encode_extended_into(
-                                req.tsn,
-                                ZDO_STATUS_SUCCESS,
-                                req.ieee_addr,
-                                nwk_addr,
-                                num_assoc,
-                                req.start_index,
-                                &page_buf[..page_len],
-                                buf,
-                            )
+                    let replied = self.build_zdo_reply_spinel(
+                        src_addr,
+                        ZDO_NWK_ADDR_RSP,
+                        now_us,
+                        |host, buf| {
+                            if req.request_type == 0x01 {
+                                let (num_assoc, page_buf, page_len) =
+                                    host.collect_assoc_dev_page(nwk_addr, req.start_index);
+                                AddrRsp::encode_extended_into(
+                                    req.tsn,
+                                    ZDO_STATUS_SUCCESS,
+                                    req.ieee_addr,
+                                    nwk_addr,
+                                    num_assoc,
+                                    req.start_index,
+                                    &page_buf[..page_len],
+                                    buf,
+                                )
+                            } else {
+                                AddrRsp::encode_basic_into(
+                                    req.tsn,
+                                    ZDO_STATUS_SUCCESS,
+                                    req.ieee_addr,
+                                    nwk_addr,
+                                    buf,
+                                )
+                            }
+                        },
+                    );
+                    return Ok(Some((
+                        if replied {
+                            HostEvent::ZdoRequestReplied {
+                                src_addr,
+                                cluster_id: ZDO_NWK_ADDR_REQ,
+                                tsn: req.tsn,
+                            }
                         } else {
+                            HostEvent::IgnoredMacFrame(FrameType::Data)
+                        },
+                        None,
+                    )));
+                } else if !is_broadcast {
+                    let replied = self.build_zdo_reply_spinel(
+                        src_addr,
+                        ZDO_NWK_ADDR_RSP,
+                        now_us,
+                        |_, buf| {
                             AddrRsp::encode_basic_into(
                                 req.tsn,
-                                ZDO_STATUS_SUCCESS,
-                                req.ieee_addr,
-                                nwk_addr,
+                                ZDO_STATUS_DEVICE_NOT_FOUND,
+                                u64::MAX,
+                                0xFFFF,
                                 buf,
                             )
-                        }
-                    });
+                        },
+                    );
                     return Ok(Some((
-                        HostEvent::ZdoRequestReplied {
-                            src_addr,
-                            cluster_id: ZDO_NWK_ADDR_REQ,
-                            tsn: req.tsn,
+                        if replied {
+                            HostEvent::ZdoRequestReplied {
+                                src_addr,
+                                cluster_id: ZDO_NWK_ADDR_REQ,
+                                tsn: req.tsn,
+                            }
+                        } else {
+                            HostEvent::IgnoredMacFrame(FrameType::Data)
                         },
                         None,
                     )));
@@ -342,13 +461,53 @@ impl ZigbeeHost {
             }
             Some(ZDO_IEEE_ADDR_REQ) => {
                 let req = IeeeAddrReq::parse(aps_payload)?;
+                let is_broadcast = nwk_header.dst_addr >= 0xFFF8
+                    || aps.delivery_mode == ApsDeliveryMode::Broadcast;
+                if req.request_type > 0x01 {
+                    if is_broadcast {
+                        return Ok(Some((HostEvent::IgnoredMacFrame(FrameType::Data), None)));
+                    }
+                    let replied = self.build_zdo_reply_spinel(
+                        src_addr,
+                        ZDO_IEEE_ADDR_RSP,
+                        now_us,
+                        |_, buf| {
+                            AddrRsp::encode_basic_into(
+                                req.tsn,
+                                ZDO_STATUS_INV_REQUESTTYPE,
+                                u64::MAX,
+                                0xFFFF,
+                                buf,
+                            )
+                        },
+                    );
+                    return Ok(Some((
+                        if replied {
+                            HostEvent::ZdoRequestReplied {
+                                src_addr,
+                                cluster_id: ZDO_IEEE_ADDR_REQ,
+                                tsn: req.tsn,
+                            }
+                        } else {
+                            HostEvent::IgnoredMacFrame(FrameType::Data)
+                        },
+                        None,
+                    )));
+                }
                 let resolved = if req.nwk_addr_of_interest == COORDINATOR_SHORT_ADDR {
                     Some(self.config.ext_addr)
                 } else {
-                    self.short_to_ieee.get(&req.nwk_addr_of_interest).copied()
+                    self.neighbors
+                        .get(req.nwk_addr_of_interest)
+                        .filter(|n| n.device_type == DeviceType::EndDevice)
+                        .and_then(|n| {
+                            n.ext_addr.or_else(|| {
+                                self.short_to_ieee.get(&req.nwk_addr_of_interest).copied()
+                            })
+                        })
                 };
                 if let Some(ieee_addr) = resolved {
-                    self.build_zdo_reply_spinel(
+                    let replied = self.build_zdo_reply_spinel(
                         src_addr,
                         ZDO_IEEE_ADDR_RSP,
                         now_us,
@@ -380,31 +539,143 @@ impl ZigbeeHost {
                         },
                     );
                     return Ok(Some((
-                        HostEvent::ZdoRequestReplied {
-                            src_addr,
-                            cluster_id: ZDO_IEEE_ADDR_REQ,
-                            tsn: req.tsn,
+                        if replied {
+                            HostEvent::ZdoRequestReplied {
+                                src_addr,
+                                cluster_id: ZDO_IEEE_ADDR_REQ,
+                                tsn: req.tsn,
+                            }
+                        } else {
+                            HostEvent::IgnoredMacFrame(FrameType::Data)
+                        },
+                        None,
+                    )));
+                } else if !is_broadcast {
+                    let replied = self.build_zdo_reply_spinel(
+                        src_addr,
+                        ZDO_IEEE_ADDR_RSP,
+                        now_us,
+                        |_, buf| {
+                            AddrRsp::encode_basic_into(
+                                req.tsn,
+                                ZDO_STATUS_DEVICE_NOT_FOUND,
+                                u64::MAX,
+                                0xFFFF,
+                                buf,
+                            )
+                        },
+                    );
+                    return Ok(Some((
+                        if replied {
+                            HostEvent::ZdoRequestReplied {
+                                src_addr,
+                                cluster_id: ZDO_IEEE_ADDR_REQ,
+                                tsn: req.tsn,
+                            }
+                        } else {
+                            HostEvent::IgnoredMacFrame(FrameType::Data)
                         },
                         None,
                     )));
                 }
             }
+            Some(ZDO_PARENT_ANNCE) => {
+                let (tsn, _count, child_bytes) = parse_parent_annce_header(aps_payload)?;
+                let mut matched = [0u64; 9];
+                let mut matched_len = 0usize;
+                let mut child_state_changed = false;
+                for chunk in child_bytes.as_chunks::<8>().0 {
+                    let child_ieee = u64::from_le_bytes(*chunk);
+                    if self.end_device_children.contains(&child_ieee) {
+                        if matched_len < matched.len() {
+                            matched[matched_len] = child_ieee;
+                            matched_len += 1;
+                        }
+                        if self.remove_end_device_child(child_ieee) {
+                            child_state_changed = true;
+                        }
+                        if let Some(short) = self.ieee_to_short(child_ieee) {
+                            if self.sleepy_neighbors.remove(&short) {
+                                child_state_changed = true;
+                            }
+                            if self.end_device_timeouts.remove(&short).is_some() {
+                                child_state_changed = true;
+                            }
+                            if self
+                                .neighbors
+                                .get(short)
+                                .is_some_and(|n| n.device_type == DeviceType::EndDevice)
+                            {
+                                self.neighbors.remove(short);
+                            }
+                        }
+                        if self.indirect_tx_queue.remove(&child_ieee).is_some() {
+                            if self.indirect_tx_queue.is_empty() {
+                                self.next_indirect_tx_expiry_us = u64::MAX;
+                            }
+                            for frame in self.build_src_match_remove_frames(child_ieee) {
+                                self.immediate_tx.push_back(frame);
+                            }
+                        }
+                    }
+                }
+                if child_state_changed {
+                    self.addr_table_dirty = true;
+                }
+                if matched_len == 0 {
+                    return Ok(Some((HostEvent::IgnoredMacFrame(FrameType::Data), None)));
+                }
+                let replied = self.build_zdo_reply_spinel(
+                    src_addr,
+                    ZDO_PARENT_ANNCE_RSP,
+                    now_us,
+                    |_, buf| {
+                        ParentAnnceRsp::encode_slice_into(
+                            tsn,
+                            ZDO_STATUS_SUCCESS,
+                            &matched[..matched_len],
+                            buf,
+                        )
+                    },
+                );
+                return Ok(Some((
+                    if replied {
+                        HostEvent::ZdoRequestReplied {
+                            src_addr,
+                            cluster_id: ZDO_PARENT_ANNCE,
+                            tsn,
+                        }
+                    } else {
+                        HostEvent::IgnoredMacFrame(FrameType::Data)
+                    },
+                    None,
+                )));
+            }
             Some(ZDO_POWER_DESC_REQ) => {
                 let (tsn, nwk_addr) = parse_power_desc_req(aps_payload)?;
                 if nwk_addr == COORDINATOR_SHORT_ADDR {
                     let rsp_bytes = PowerDescRsp::coordinator(tsn).encode();
-                    self.build_zdo_reply_spinel(src_addr, ZDO_POWER_DESC_RSP, now_us, |_, buf| {
-                        if buf.len() < rsp_bytes.len() {
-                            return Err(ApsZclError::BufferTooSmall);
-                        }
-                        buf[..rsp_bytes.len()].copy_from_slice(&rsp_bytes);
-                        Ok(rsp_bytes.len())
-                    });
+                    let replied = self.build_zdo_reply_spinel(
+                        src_addr,
+                        ZDO_POWER_DESC_RSP,
+                        now_us,
+                        |_, buf| {
+                            if buf.len() < rsp_bytes.len() {
+                                return Err(ApsZclError::BufferTooSmall);
+                            }
+                            buf[..rsp_bytes.len()].copy_from_slice(&rsp_bytes);
+                            Ok(rsp_bytes.len())
+                        },
+                    );
                     return Ok(Some((
-                        HostEvent::ZdoRequestReplied {
-                            src_addr,
-                            cluster_id: ZDO_POWER_DESC_REQ,
-                            tsn,
+                        if replied {
+                            HostEvent::ZdoRequestReplied {
+                                src_addr,
+                                cluster_id: ZDO_POWER_DESC_REQ,
+                                tsn,
+                            }
+                        } else {
+                            HostEvent::IgnoredMacFrame(FrameType::Data)
                         },
                         None,
                     )));
@@ -413,7 +684,12 @@ impl ZigbeeHost {
             Some(ZDO_SIMPLE_DESC_REQ) => {
                 let (tsn, nwk_addr, endpoint) = parse_simple_desc_req(aps_payload)?;
                 if nwk_addr == COORDINATOR_SHORT_ADDR {
-                    self.build_zdo_reply_spinel(
+                    let inactive_status = if matches!(endpoint, 1..=240 | 242) {
+                        ZDO_STATUS_NOT_ACTIVE
+                    } else {
+                        ZDO_STATUS_INVALID_EP
+                    };
+                    let replied = self.build_zdo_reply_spinel(
                         src_addr,
                         ZDO_SIMPLE_DESC_RSP,
                         now_us,
@@ -422,7 +698,7 @@ impl ZigbeeHost {
                                 let (status, desc_bytes): (u8, &[u8]) = if endpoint == 1 {
                                     (ZDO_STATUS_SUCCESS, &SimpleDescriptor::COORDINATOR_EP1_BYTES)
                                 } else {
-                                    (ZDO_STATUS_INVALID_EP, &[])
+                                    (inactive_status, &[])
                                 };
                                 SimpleDescRsp::encode_into(
                                     tsn,
@@ -451,7 +727,7 @@ impl ZigbeeHost {
                             } else {
                                 SimpleDescRsp::encode_into(
                                     tsn,
-                                    ZDO_STATUS_INVALID_EP,
+                                    inactive_status,
                                     COORDINATOR_SHORT_ADDR,
                                     &[],
                                     buf,
@@ -460,10 +736,14 @@ impl ZigbeeHost {
                         },
                     );
                     return Ok(Some((
-                        HostEvent::ZdoRequestReplied {
-                            src_addr,
-                            cluster_id: ZDO_SIMPLE_DESC_REQ,
-                            tsn,
+                        if replied {
+                            HostEvent::ZdoRequestReplied {
+                                src_addr,
+                                cluster_id: ZDO_SIMPLE_DESC_REQ,
+                                tsn,
+                            }
+                        } else {
+                            HostEvent::IgnoredMacFrame(FrameType::Data)
                         },
                         None,
                     )));
@@ -513,7 +793,7 @@ impl ZigbeeHost {
                         extended_addr: n
                             .ext_addr
                             .or_else(|| self.short_to_ieee.get(&n.short_addr).copied())
-                            .unwrap_or(0),
+                            .unwrap_or(u64::MAX),
                         network_addr: n.short_addr,
                         flags1: (dev_type & 0x03) | ((rx_on & 0x03) << 2) | ((rel & 0x07) << 4),
                         flags2: permit_joining,
@@ -522,32 +802,32 @@ impl ZigbeeHost {
                     };
                     entry_count += 1;
                 }
-                self.build_zdo_reply_spinel(src_addr, ZDO_MGMT_LQI_RSP, now_us, |_, buf| {
-                    MgmtLqiRsp::encode_entries_into(
-                        tsn,
-                        ZDO_STATUS_SUCCESS,
-                        total_clamped,
-                        start_index,
-                        &entries[..entry_count],
-                        buf,
-                    )
-                });
+                let replied =
+                    self.build_zdo_reply_spinel(src_addr, ZDO_MGMT_LQI_RSP, now_us, |_, buf| {
+                        MgmtLqiRsp::encode_entries_into(
+                            tsn,
+                            ZDO_STATUS_SUCCESS,
+                            total_clamped,
+                            start_index,
+                            &entries[..entry_count],
+                            buf,
+                        )
+                    });
                 return Ok(Some((
-                    HostEvent::ZdoRequestReplied {
-                        src_addr,
-                        cluster_id: ZDO_MGMT_LQI_REQ,
-                        tsn,
+                    if replied {
+                        HostEvent::ZdoRequestReplied {
+                            src_addr,
+                            cluster_id: ZDO_MGMT_LQI_REQ,
+                            tsn,
+                        }
+                    } else {
+                        HostEvent::IgnoredMacFrame(FrameType::Data)
                     },
                     None,
                 )));
             }
             Some(ZDO_MGMT_RTG_REQ) => {
                 let (tsn, start_index) = parse_mgmt_rtg_req(aps_payload)?;
-                let total_entries = self
-                    .source_routes
-                    .iter_primary()
-                    .count()
-                    .min(u8::MAX as usize) as u8;
                 let start = usize::from(start_index);
                 let mut entries = [MgmtRtgEntry {
                     destination_addr: 0,
@@ -555,34 +835,39 @@ impl ZigbeeHost {
                     next_hop_addr: 0,
                 }; MGMT_RTG_MAX_ENTRIES_PER_RSP];
                 let mut entry_count = 0usize;
-                for sr in self
-                    .source_routes
-                    .iter_primary()
-                    .skip(start)
-                    .take(MGMT_RTG_MAX_ENTRIES_PER_RSP)
-                {
-                    entries[entry_count] = MgmtRtgEntry {
-                        destination_addr: sr.dst_addr,
-                        status_and_flags: 0x00, // ACTIVE
-                        next_hop_addr: *sr.relays.last().unwrap_or(&sr.dst_addr),
-                    };
-                    entry_count += 1;
+                let mut total_count = 0usize;
+                for sr in self.source_routes.iter_primary() {
+                    if total_count >= start && entry_count < MGMT_RTG_MAX_ENTRIES_PER_RSP {
+                        entries[entry_count] = MgmtRtgEntry {
+                            destination_addr: sr.dst_addr,
+                            status_and_flags: 0x00, // ACTIVE
+                            next_hop_addr: *sr.relays.last().unwrap_or(&sr.dst_addr),
+                        };
+                        entry_count += 1;
+                    }
+                    total_count += 1;
                 }
-                self.build_zdo_reply_spinel(src_addr, ZDO_MGMT_RTG_RSP, now_us, |_, buf| {
-                    MgmtRtgRsp::encode_entries_into(
-                        tsn,
-                        ZDO_STATUS_SUCCESS,
-                        total_entries,
-                        start_index,
-                        &entries[..entry_count],
-                        buf,
-                    )
-                });
+                let total_entries = total_count.min(u8::MAX as usize) as u8;
+                let replied =
+                    self.build_zdo_reply_spinel(src_addr, ZDO_MGMT_RTG_RSP, now_us, |_, buf| {
+                        MgmtRtgRsp::encode_entries_into(
+                            tsn,
+                            ZDO_STATUS_SUCCESS,
+                            total_entries,
+                            start_index,
+                            &entries[..entry_count],
+                            buf,
+                        )
+                    });
                 return Ok(Some((
-                    HostEvent::ZdoRequestReplied {
-                        src_addr,
-                        cluster_id: ZDO_MGMT_RTG_REQ,
-                        tsn,
+                    if replied {
+                        HostEvent::ZdoRequestReplied {
+                            src_addr,
+                            cluster_id: ZDO_MGMT_RTG_REQ,
+                            tsn,
+                        }
+                    } else {
+                        HostEvent::IgnoredMacFrame(FrameType::Data)
                     },
                     None,
                 )));

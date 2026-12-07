@@ -76,8 +76,14 @@ pub const APS_STATUS_SECURITY_FAIL: u8 = 0xAD;
 
 /// ZDO Status: Success (`0x00`).
 pub const ZDO_STATUS_SUCCESS: u8 = 0x00;
-/// ZDO Status: Invalid Endpoint (`0x82`).
+/// ZDO Status: Invalid Request Type (`0x80`, Zigbee PRO §2.4.5).
+pub const ZDO_STATUS_INV_REQUESTTYPE: u8 = 0x80;
+/// ZDO Status: Device Not Found (`0x81`, Zigbee PRO §2.4.5).
+pub const ZDO_STATUS_DEVICE_NOT_FOUND: u8 = 0x81;
+/// ZDO Status: Invalid Endpoint (`0x82`, Zigbee PRO §2.4.5).
 pub const ZDO_STATUS_INVALID_EP: u8 = 0x82;
+/// ZDO Status: Endpoint Not Active (`0x83`, Zigbee PRO §2.4.5).
+pub const ZDO_STATUS_NOT_ACTIVE: u8 = 0x83;
 /// ZDO Cluster ID: NWK_addr_req (`0x0000`).
 pub const ZDO_NWK_ADDR_REQ: u16 = 0x0000;
 /// ZDO Cluster ID: IEEE_addr_req (`0x0001`).
@@ -94,6 +100,8 @@ pub const ZDO_ACTIVE_EP_REQ: u16 = 0x0005;
 pub const ZDO_MATCH_DESC_REQ: u16 = 0x0006;
 /// ZDO Cluster ID: Device_annce (`0x0013`).
 pub const ZDO_DEVICE_ANNCE: u16 = 0x0013;
+/// ZDO Cluster ID: Parent_annce (`0x001F`, Zigbee PRO §2.4.3.1.13).
+pub const ZDO_PARENT_ANNCE: u16 = 0x001F;
 /// ZDO Cluster ID: Mgmt_Lqi_req (`0x0031`).
 pub const ZDO_MGMT_LQI_REQ: u16 = 0x0031;
 /// ZDO Cluster ID: Mgmt_Rtg_req (`0x0032`).
@@ -114,6 +122,8 @@ pub const ZDO_SIMPLE_DESC_RSP: u16 = 0x8004;
 pub const ZDO_ACTIVE_EP_RSP: u16 = 0x8005;
 /// ZDO Cluster ID: Match_Desc_rsp (`0x8006`).
 pub const ZDO_MATCH_DESC_RSP: u16 = 0x8006;
+/// ZDO Cluster ID: Parent_annce_rsp (`0x801F`, Zigbee PRO §2.4.4.1.10).
+pub const ZDO_PARENT_ANNCE_RSP: u16 = 0x801F;
 /// ZDO Cluster ID: Mgmt_Lqi_rsp (`0x8031`).
 pub const ZDO_MGMT_LQI_RSP: u16 = 0x8031;
 /// ZDO Cluster ID: Mgmt_Rtg_rsp (`0x8032`).
@@ -512,7 +522,7 @@ impl ApsHeader {
         };
         if self.extended_header {
             let ext_len = match self.ext_hdr {
-                Some(eh) if eh.fragmentation == 1 || eh.fragmentation == 2 => {
+                Some(eh) if (eh.fragmentation & 0x03) == 1 || (eh.fragmentation & 0x03) == 2 => {
                     if matches!(self.frame_type, ApsFrameType::Ack) {
                         3
                     } else {
@@ -2232,7 +2242,7 @@ pub fn parse_node_desc_req(bytes: &[u8]) -> Result<(u8, u16), ApsZclError> {
 }
 
 /// Zigbee PRO Node Descriptor (13 bytes, Zigbee PRO r22 §2.3.2.3).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NodeDescriptor {
     /// Logical type (bits 0..3: 0 = Coordinator, 1 = Router, 2 = EndDevice) + descriptor flags.
     pub logical_type_and_flags: u8,
@@ -2342,13 +2352,27 @@ impl NodeDescRsp {
     }
 
     pub fn parse(bytes: &[u8]) -> Result<Self, ApsZclError> {
+        if bytes.len() < 4 {
+            return Err(ApsZclError::TooShort);
+        }
+        let tsn = bytes[0];
+        let status = bytes[1];
+        let nwk_addr_of_interest = u16::from_le_bytes([bytes[2], bytes[3]]);
+        if status != ZDO_STATUS_SUCCESS && bytes.len() < 17 {
+            return Ok(Self {
+                tsn,
+                status,
+                nwk_addr_of_interest,
+                descriptor: NodeDescriptor::default(),
+            });
+        }
         if bytes.len() < 17 {
             return Err(ApsZclError::TooShort);
         }
         Ok(Self {
-            tsn: bytes[0],
-            status: bytes[1],
-            nwk_addr_of_interest: u16::from_le_bytes([bytes[2], bytes[3]]),
+            tsn,
+            status,
+            nwk_addr_of_interest,
             descriptor: NodeDescriptor::parse(&bytes[4..17])?,
         })
     }
@@ -2698,7 +2722,9 @@ impl AddrRsp {
     }
 
     /// Zero-allocation encoder for an extended `NWK_addr_rsp` (`0x8000`) / `IEEE_addr_rsp`
-    /// (`0x8001`) with `NumAssocDev`, `StartIndex`, and `AssocDevList` into `buf`.
+    /// (`0x8001`) with `NumAssocDev`, optional `StartIndex`, and `AssocDevList` into `buf`.
+    /// Per Zigbee PRO Table 2-88/2-89, omits `StartIndex` (13 bytes total) when
+    /// `num_assoc_dev == 0 && assoc_dev_list.is_empty()`.
     #[allow(clippy::too_many_arguments)]
     pub fn encode_extended_into(
         tsn: u8,
@@ -2710,7 +2736,12 @@ impl AddrRsp {
         assoc_dev_list: &[u16],
         buf: &mut [u8],
     ) -> Result<usize, ApsZclError> {
-        let total = 14 + assoc_dev_list.len() * 2;
+        let omit_start_index = num_assoc_dev == 0 && assoc_dev_list.is_empty();
+        let total = if omit_start_index {
+            13
+        } else {
+            14 + assoc_dev_list.len() * 2
+        };
         if buf.len() < total {
             return Err(ApsZclError::BufferTooSmall);
         }
@@ -2719,6 +2750,9 @@ impl AddrRsp {
         buf[2..10].copy_from_slice(&ieee_addr.to_le_bytes());
         buf[10..12].copy_from_slice(&nwk_addr.to_le_bytes());
         buf[12] = num_assoc_dev;
+        if omit_start_index {
+            return Ok(13);
+        }
         buf[13] = start_index;
         let mut pos = 14;
         for &short in assoc_dev_list {
@@ -2729,10 +2763,13 @@ impl AddrRsp {
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let extra = self
-            .extended
-            .as_ref()
-            .map_or(0, |(_, _, list)| 2 + list.len() * 2);
+        let extra = self.extended.as_ref().map_or(0, |(num_assoc, _, list)| {
+            if *num_assoc == 0 && list.is_empty() {
+                1
+            } else {
+                2 + list.len() * 2
+            }
+        });
         let mut out = Vec::with_capacity(12 + extra);
         out.push(self.tsn);
         out.push(self.status);
@@ -2740,9 +2777,11 @@ impl AddrRsp {
         out.extend_from_slice(&self.nwk_addr.to_le_bytes());
         if let Some((num_assoc, start_idx, list)) = &self.extended {
             out.push(*num_assoc);
-            out.push(*start_idx);
-            for &short in list {
-                out.extend_from_slice(&short.to_le_bytes());
+            if !(*num_assoc == 0 && list.is_empty()) {
+                out.push(*start_idx);
+                for &short in list {
+                    out.extend_from_slice(&short.to_le_bytes());
+                }
             }
         }
         out
@@ -2757,7 +2796,9 @@ impl AddrRsp {
         let mut ieee = [0u8; 8];
         ieee.copy_from_slice(&bytes[2..10]);
         let nwk_addr = u16::from_le_bytes([bytes[10], bytes[11]]);
-        let extended = if bytes.len() >= 14 {
+        let extended = if bytes.len() == 13 {
+            Some((bytes[12], 0, Vec::new()))
+        } else if bytes.len() >= 14 {
             let num_assoc = bytes[12];
             let start_idx = bytes[13];
             let rem = &bytes[14..];
@@ -2820,13 +2861,27 @@ impl PowerDescRsp {
     }
 
     pub fn parse(bytes: &[u8]) -> Result<Self, ApsZclError> {
+        if bytes.len() < 4 {
+            return Err(ApsZclError::TooShort);
+        }
+        let tsn = bytes[0];
+        let status = bytes[1];
+        let nwk_addr_of_interest = u16::from_le_bytes([bytes[2], bytes[3]]);
+        if status != ZDO_STATUS_SUCCESS && bytes.len() < 6 {
+            return Ok(Self {
+                tsn,
+                status,
+                nwk_addr_of_interest,
+                power_descriptor: 0,
+            });
+        }
         if bytes.len() < 6 {
             return Err(ApsZclError::TooShort);
         }
         Ok(Self {
-            tsn: bytes[0],
-            status: bytes[1],
-            nwk_addr_of_interest: u16::from_le_bytes([bytes[2], bytes[3]]),
+            tsn,
+            status,
+            nwk_addr_of_interest,
             power_descriptor: u16::from_le_bytes([bytes[4], bytes[5]]),
         })
     }
@@ -2880,7 +2935,7 @@ impl SimpleDescriptor {
         out.push(self.endpoint);
         out.extend_from_slice(&self.profile_id.to_le_bytes());
         out.extend_from_slice(&self.device_id.to_le_bytes());
-        out.push(self.device_version);
+        out.push(self.device_version & 0x0F);
         out.push(in_cnt as u8);
         for &c in self.in_clusters.iter().take(in_cnt) {
             out.extend_from_slice(&c.to_le_bytes());
@@ -2950,7 +3005,10 @@ impl SimpleDescRsp {
         descriptor_bytes: &[u8],
         buf: &mut [u8],
     ) -> Result<usize, ApsZclError> {
-        let desc_len = descriptor_bytes.len().min(u8::MAX as usize);
+        if descriptor_bytes.len() > u8::MAX as usize {
+            return Err(ApsZclError::BufferTooSmall);
+        }
+        let desc_len = descriptor_bytes.len();
         let total = 5 + desc_len;
         if buf.len() < total {
             return Err(ApsZclError::BufferTooSmall);
@@ -2995,7 +3053,7 @@ impl SimpleDescRsp {
         buf[5] = endpoint;
         buf[6..8].copy_from_slice(&profile_id.to_le_bytes());
         buf[8..10].copy_from_slice(&device_id.to_le_bytes());
-        buf[10] = device_version;
+        buf[10] = device_version & 0x0F;
         buf[11] = in_cnt as u8;
         let mut pos = 12;
         for &c in &in_clusters[..in_cnt] {
@@ -3166,11 +3224,23 @@ impl MgmtLqiRsp {
     }
 
     pub fn parse(bytes: &[u8]) -> Result<Self, ApsZclError> {
-        if bytes.len() < 5 {
+        if bytes.len() < 2 {
             return Err(ApsZclError::TooShort);
         }
         let tsn = bytes[0];
         let status = bytes[1];
+        if status != ZDO_STATUS_SUCCESS && bytes.len() < 5 {
+            return Ok(Self {
+                tsn,
+                status,
+                neighbor_table_entries: 0,
+                start_index: 0,
+                entries: Vec::new(),
+            });
+        }
+        if bytes.len() < 5 {
+            return Err(ApsZclError::TooShort);
+        }
         let neighbor_table_entries = bytes[2];
         let start_index = bytes[3];
         let count = bytes[4] as usize;
@@ -3288,11 +3358,23 @@ impl MgmtRtgRsp {
     }
 
     pub fn parse(bytes: &[u8]) -> Result<Self, ApsZclError> {
-        if bytes.len() < 5 {
+        if bytes.len() < 2 {
             return Err(ApsZclError::TooShort);
         }
         let tsn = bytes[0];
         let status = bytes[1];
+        if status != ZDO_STATUS_SUCCESS && bytes.len() < 5 {
+            return Ok(Self {
+                tsn,
+                status,
+                routing_table_entries: 0,
+                start_index: 0,
+                entries: Vec::new(),
+            });
+        }
+        if bytes.len() < 5 {
+            return Err(ApsZclError::TooShort);
+        }
         let routing_table_entries = bytes[2];
         let start_index = bytes[3];
         let count = bytes[4] as usize;
@@ -3310,6 +3392,145 @@ impl MgmtRtgRsp {
             routing_table_entries,
             start_index,
             entries,
+        })
+    }
+}
+
+/// Zero-allocation header parser for ZDO `Parent_annce` (`0x001F`, Zigbee PRO §2.4.3.1.13).
+/// Returns `(tsn, number_of_children, child_ieee_bytes)`.
+pub fn parse_parent_annce_header(bytes: &[u8]) -> Result<(u8, u8, &[u8]), ApsZclError> {
+    if bytes.len() < 2 {
+        return Err(ApsZclError::TooShort);
+    }
+    let tsn = bytes[0];
+    let count = bytes[1];
+    let needed = usize::from(count) * 8;
+    let (child_bytes, _) = bytes[2..]
+        .split_at_checked(needed)
+        .ok_or(ApsZclError::TooShort)?;
+    Ok((tsn, count, child_bytes))
+}
+
+/// ZDO `Parent_annce` (`0x001F`) payload (Zigbee PRO §2.4.3.1.13).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParentAnnce {
+    pub tsn: u8,
+    pub children: Vec<u64>,
+}
+
+impl ParentAnnce {
+    pub fn encode_slice_into(
+        tsn: u8,
+        children: &[u64],
+        buf: &mut [u8],
+    ) -> Result<usize, ApsZclError> {
+        let count = children.len().min(u8::MAX as usize);
+        let total = 2 + count * 8;
+        if buf.len() < total {
+            return Err(ApsZclError::BufferTooSmall);
+        }
+        buf[0] = tsn;
+        buf[1] = count as u8;
+        let mut pos = 2;
+        for &ieee in &children[..count] {
+            buf[pos..pos + 8].copy_from_slice(&ieee.to_le_bytes());
+            pos += 8;
+        }
+        Ok(total)
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let count = self.children.len().min(u8::MAX as usize);
+        let mut out = Vec::with_capacity(2 + count * 8);
+        out.push(self.tsn);
+        out.push(count as u8);
+        for &ieee in &self.children[..count] {
+            out.extend_from_slice(&ieee.to_le_bytes());
+        }
+        out
+    }
+
+    pub fn parse(bytes: &[u8]) -> Result<Self, ApsZclError> {
+        let (tsn, count, child_bytes) = parse_parent_annce_header(bytes)?;
+        let mut children = Vec::with_capacity(usize::from(count));
+        for chunk in child_bytes.as_chunks::<8>().0 {
+            children.push(u64::from_le_bytes(*chunk));
+        }
+        Ok(Self { tsn, children })
+    }
+}
+
+/// ZDO `Parent_annce_rsp` (`0x801F`) payload (Zigbee PRO §2.4.4.1.10).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParentAnnceRsp {
+    pub tsn: u8,
+    pub status: u8,
+    pub children: Vec<u64>,
+}
+
+impl ParentAnnceRsp {
+    pub fn encode_slice_into(
+        tsn: u8,
+        status: u8,
+        children: &[u64],
+        buf: &mut [u8],
+    ) -> Result<usize, ApsZclError> {
+        let count = children.len().min(u8::MAX as usize);
+        let total = 3 + count * 8;
+        if buf.len() < total {
+            return Err(ApsZclError::BufferTooSmall);
+        }
+        buf[0] = tsn;
+        buf[1] = status;
+        buf[2] = count as u8;
+        let mut pos = 3;
+        for &ieee in &children[..count] {
+            buf[pos..pos + 8].copy_from_slice(&ieee.to_le_bytes());
+            pos += 8;
+        }
+        Ok(total)
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let count = self.children.len().min(u8::MAX as usize);
+        let mut out = Vec::with_capacity(3 + count * 8);
+        out.push(self.tsn);
+        out.push(self.status);
+        out.push(count as u8);
+        for &ieee in &self.children[..count] {
+            out.extend_from_slice(&ieee.to_le_bytes());
+        }
+        out
+    }
+
+    pub fn parse(bytes: &[u8]) -> Result<Self, ApsZclError> {
+        if bytes.len() < 2 {
+            return Err(ApsZclError::TooShort);
+        }
+        let tsn = bytes[0];
+        let status = bytes[1];
+        if status != ZDO_STATUS_SUCCESS && bytes.len() < 3 {
+            return Ok(Self {
+                tsn,
+                status,
+                children: Vec::new(),
+            });
+        }
+        if bytes.len() < 3 {
+            return Err(ApsZclError::TooShort);
+        }
+        let count = usize::from(bytes[2]);
+        let (child_bytes, _) = bytes[3..]
+            .split_at_checked(count * 8)
+            .ok_or(ApsZclError::TooShort)?;
+        let mut children = Vec::with_capacity(count);
+        for chunk in child_bytes.as_chunks::<8>().0 {
+            children.push(u64::from_le_bytes(*chunk));
+        }
+        Ok(Self {
+            tsn,
+            status,
+            children,
         })
     }
 }

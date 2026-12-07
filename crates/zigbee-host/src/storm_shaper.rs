@@ -19,6 +19,8 @@ use crate::nwk::{NWK_CMD_LINK_STATUS, NWK_CMD_ROUTE_REQUEST};
 
 /// Default TTL for cached light On/Off states used in command deduplication (`30_000_000` us = 30 s).
 pub const DEFAULT_STATE_TTL_US: u64 = 30_000_000;
+/// Maximum number of cached light On/Off states retained in `known_light_states`.
+pub const MAX_KNOWN_LIGHT_STATES: usize = 256;
 /// Default initial delay after a Groupcast before sending the first verification probe (`150_000` us = 150 ms).
 pub const DEFAULT_VERIFICATION_DELAY_US: u64 = 150_000;
 /// Default stagger interval between consecutive member verification probes (`25_000` us = 25 ms).
@@ -976,6 +978,25 @@ impl StormShaper {
     /// Record a light's known On/Off state with an explicit timestamp `now_us` for TTL-bounded
     /// deduplication.
     pub fn update_light_state_at(&mut self, short_addr: u16, is_on: bool, now_us: u64) {
+        if !self.known_light_states.contains_key(&short_addr)
+            && self.known_light_states.len() >= MAX_KNOWN_LIGHT_STATES
+        {
+            let ttl = self.config.state_ttl_us;
+            if ttl > 0 {
+                self.known_light_states
+                    .retain(|_, &mut (_, ts)| now_us.saturating_sub(ts) < ttl);
+            }
+            if self.known_light_states.len() >= MAX_KNOWN_LIGHT_STATES {
+                if let Some(oldest_addr) = self
+                    .known_light_states
+                    .iter()
+                    .min_by_key(|(_, &(_, ts))| ts)
+                    .map(|(&addr, _)| addr)
+                {
+                    self.known_light_states.remove(&oldest_addr);
+                }
+            }
+        }
         self.known_light_states.insert(short_addr, (is_on, now_us));
     }
 
@@ -1109,19 +1130,32 @@ impl StormShaper {
         ) {
             return false;
         }
-        if !self.pending_groupcasts.is_empty() {
+        if !self.pending_groupcasts.is_empty() || !self.broadcast_queue.is_empty() {
             if let Some(groups) = self.member_to_groups.get(&short_addr) {
+                let kind_opposes = |kind: GroupcastKind| {
+                    if target_on {
+                        matches!(kind, GroupcastKind::Off)
+                    } else {
+                        matches!(
+                            kind,
+                            GroupcastKind::On | GroupcastKind::Level { with_on_off: true }
+                        )
+                    }
+                };
                 for &gid in groups.as_slice() {
-                    if self.pending_groupcasts.iter().any(|q| {
-                        q.group_id == gid
-                            && if target_on {
-                                matches!(q.kind, GroupcastKind::Off)
-                            } else {
-                                matches!(
-                                    q.kind,
-                                    GroupcastKind::On | GroupcastKind::Level { with_on_off: true }
-                                )
-                            }
+                    if self
+                        .pending_groupcasts
+                        .iter()
+                        .any(|q| q.group_id == gid && kind_opposes(q.kind))
+                    {
+                        return false;
+                    }
+                    if self.broadcast_queue.iter().any(|q| {
+                        matches!(
+                            q.groupcast,
+                            Some(GroupcastSemantics { group_id, kind })
+                                if group_id == gid && kind_opposes(kind)
+                        )
                     }) {
                         return false;
                     }
@@ -1842,6 +1876,18 @@ impl StormShaper {
 
         match kind {
             GroupcastKind::Off => {
+                // Cross-cancel any stale Level, Color, or On/Off in broadcast_queue for group_id.
+                if !self.broadcast_queue.is_empty() {
+                    let before_bq = self.broadcast_queue.len();
+                    self.broadcast_queue.retain(|q| {
+                        !matches!(
+                            q.groupcast,
+                            Some(GroupcastSemantics { group_id: gid, .. }) if gid == group_id
+                        )
+                    });
+                    self.stats.deduped_commands +=
+                        before_bq.saturating_sub(self.broadcast_queue.len()) as u64;
+                }
                 let before = self.pending_groupcasts.len();
                 self.pending_groupcasts.retain(|q| {
                     !(q.group_id == group_id
@@ -1864,6 +1910,21 @@ impl StormShaper {
                 }
             }
             GroupcastKind::On => {
+                // Cross-cancel any stale On/Off in broadcast_queue for group_id (never Level/Color).
+                if !self.broadcast_queue.is_empty() {
+                    let before_bq = self.broadcast_queue.len();
+                    self.broadcast_queue.retain(|q| {
+                        !matches!(
+                            q.groupcast,
+                            Some(GroupcastSemantics {
+                                group_id: gid,
+                                kind: GroupcastKind::Off | GroupcastKind::On,
+                            }) if gid == group_id
+                        )
+                    });
+                    self.stats.deduped_commands +=
+                        before_bq.saturating_sub(self.broadcast_queue.len()) as u64;
+                }
                 if let Some(existing) = self.pending_groupcasts.iter_mut().find(|q| {
                     q.group_id == group_id
                         && matches!(q.kind, GroupcastKind::Off | GroupcastKind::On)
@@ -1877,6 +1938,21 @@ impl StormShaper {
                 }
             }
             GroupcastKind::Level { with_on_off: true } => {
+                // Cross-cancel any stale Off or Level in broadcast_queue for group_id.
+                if !self.broadcast_queue.is_empty() {
+                    let before_bq = self.broadcast_queue.len();
+                    self.broadcast_queue.retain(|q| {
+                        !matches!(
+                            q.groupcast,
+                            Some(GroupcastSemantics {
+                                group_id: gid,
+                                kind: GroupcastKind::Off | GroupcastKind::Level { .. },
+                            }) if gid == group_id
+                        )
+                    });
+                    self.stats.deduped_commands +=
+                        before_bq.saturating_sub(self.broadcast_queue.len()) as u64;
+                }
                 let before = self.pending_groupcasts.len();
                 self.pending_groupcasts
                     .retain(|q| !(q.group_id == group_id && matches!(q.kind, GroupcastKind::Off)));
@@ -1893,6 +1969,20 @@ impl StormShaper {
                 }
             }
             GroupcastKind::Level { with_on_off: false } => {
+                if !self.broadcast_queue.is_empty() {
+                    let before_bq = self.broadcast_queue.len();
+                    self.broadcast_queue.retain(|q| {
+                        !matches!(
+                            q.groupcast,
+                            Some(GroupcastSemantics {
+                                group_id: gid,
+                                kind: GroupcastKind::Level { .. },
+                            }) if gid == group_id
+                        )
+                    });
+                    self.stats.deduped_commands +=
+                        before_bq.saturating_sub(self.broadcast_queue.len()) as u64;
+                }
                 if let Some(existing) = self.pending_groupcasts.iter_mut().find(|q| {
                     q.group_id == group_id && matches!(q.kind, GroupcastKind::Level { .. })
                 }) {
@@ -1905,6 +1995,20 @@ impl StormShaper {
                 }
             }
             GroupcastKind::Color(sub) => {
+                if !self.broadcast_queue.is_empty() {
+                    let before_bq = self.broadcast_queue.len();
+                    self.broadcast_queue.retain(|q| {
+                        !matches!(
+                            q.groupcast,
+                            Some(GroupcastSemantics {
+                                group_id: gid,
+                                kind: GroupcastKind::Color(ext),
+                            }) if gid == group_id && sub.supersedes(ext)
+                        )
+                    });
+                    self.stats.deduped_commands +=
+                        before_bq.saturating_sub(self.broadcast_queue.len()) as u64;
+                }
                 if let Some(idx) = self.pending_groupcasts.iter().position(|q| {
                     q.group_id == group_id
                         && matches!(q.kind, GroupcastKind::Color(ext) if sub.supersedes(ext))
@@ -2044,6 +2148,14 @@ impl StormShaper {
         if let Some(sem) = groupcast {
             match sem.kind {
                 GroupcastKind::Off => {
+                    // Cross-cancel any stale queued Level, Color, or On/Off in pending_groupcasts.
+                    if !self.pending_groupcasts.is_empty() {
+                        let before_pg = self.pending_groupcasts.len();
+                        self.pending_groupcasts
+                            .retain(|q| q.group_id != sem.group_id);
+                        self.stats.deduped_commands +=
+                            before_pg.saturating_sub(self.pending_groupcasts.len()) as u64;
+                    }
                     // Remove any stale queued Level AND Color groupcasts for the same group_id.
                     let before = self.broadcast_queue.len();
                     self.broadcast_queue.retain(|q| {
@@ -2078,6 +2190,16 @@ impl StormShaper {
                 }
                 GroupcastKind::On => {
                     // NEVER cancel queued Level or Color!
+                    // Cross-cancel any stale queued On/Off in pending_groupcasts for the same group_id.
+                    if !self.pending_groupcasts.is_empty() {
+                        let before_pg = self.pending_groupcasts.len();
+                        self.pending_groupcasts.retain(|q| {
+                            !(q.group_id == sem.group_id
+                                && matches!(q.kind, GroupcastKind::Off | GroupcastKind::On))
+                        });
+                        self.stats.deduped_commands +=
+                            before_pg.saturating_sub(self.pending_groupcasts.len()) as u64;
+                    }
                     // Replace any existing queued OnOff (Off or On) for the same group_id in place.
                     if let Some(existing) = self.broadcast_queue.iter_mut().find(|q| {
                         matches!(
@@ -2097,6 +2219,19 @@ impl StormShaper {
                     }
                 }
                 GroupcastKind::Level { with_on_off: true } => {
+                    // Cross-cancel any stale Off or Level in pending_groupcasts for the same group_id.
+                    if !self.pending_groupcasts.is_empty() {
+                        let before_pg = self.pending_groupcasts.len();
+                        self.pending_groupcasts.retain(|q| {
+                            !(q.group_id == sem.group_id
+                                && matches!(
+                                    q.kind,
+                                    GroupcastKind::Off | GroupcastKind::Level { .. }
+                                ))
+                        });
+                        self.stats.deduped_commands +=
+                            before_pg.saturating_sub(self.pending_groupcasts.len()) as u64;
+                    }
                     // Cancel any stale queued Off for the same group_id (prevents dark-flash reversal
                     // when dragging back up from 0%).
                     let before = self.broadcast_queue.len();
@@ -2131,6 +2266,15 @@ impl StormShaper {
                     }
                 }
                 GroupcastKind::Level { with_on_off: false } => {
+                    if !self.pending_groupcasts.is_empty() {
+                        let before_pg = self.pending_groupcasts.len();
+                        self.pending_groupcasts.retain(|q| {
+                            !(q.group_id == sem.group_id
+                                && matches!(q.kind, GroupcastKind::Level { .. }))
+                        });
+                        self.stats.deduped_commands +=
+                            before_pg.saturating_sub(self.pending_groupcasts.len()) as u64;
+                    }
                     if let Some(existing) = self.broadcast_queue.iter_mut().find(|q| {
                         matches!(
                             q.groupcast,
@@ -2149,6 +2293,15 @@ impl StormShaper {
                     }
                 }
                 GroupcastKind::Color(sub) => {
+                    if !self.pending_groupcasts.is_empty() {
+                        let before_pg = self.pending_groupcasts.len();
+                        self.pending_groupcasts.retain(|q| {
+                            !(q.group_id == sem.group_id
+                                && matches!(q.kind, GroupcastKind::Color(ext) if sub.supersedes(ext)))
+                        });
+                        self.stats.deduped_commands +=
+                            before_pg.saturating_sub(self.pending_groupcasts.len()) as u64;
+                    }
                     if let Some(idx) = self.broadcast_queue.iter().position(|q| {
                         matches!(
                             q.groupcast,
@@ -2211,6 +2364,31 @@ impl StormShaper {
             self.broadcast_queue.push_back(item);
         }
         true
+    }
+
+    /// Notify the shaper that an APS Data ACK arrived from `src_addr`, verifying that
+    /// `cluster_id`, `src_endpoint == tx.dst_ep`, and `dst_endpoint == tx.src_ep` match
+    /// the in-flight transaction before clearing it.
+    pub fn on_aps_data_ack_at(
+        &mut self,
+        src_addr: u16,
+        aps_counter: u8,
+        cluster_id: u16,
+        src_endpoint: u8,
+        dst_endpoint: u8,
+        now_us: u64,
+    ) -> bool {
+        let matches_tx = matches!(
+            self.in_flight.get(&(src_addr, aps_counter)),
+            Some(tx)
+                if tx.cluster_id == cluster_id
+                    && tx.dst_ep == src_endpoint
+                    && tx.src_ep == dst_endpoint
+        );
+        if !matches_tx {
+            return false;
+        }
+        self.on_aps_ack_at(src_addr, aps_counter, now_us)
     }
 
     /// Notify the shaper that an APS ACK arrived from `src_addr` for `aps_counter` at `now_us`.
@@ -2370,15 +2548,80 @@ impl StormShaper {
             self.next_in_flight_timeout_us = next_timeout;
         }
 
-        // 2.5. Drain BTT-governed coalesced APS Groupcasts (at most 1 multi-hop broadcast
-        //      per eligible slot under the Two-Gear 9-second BTT sliding-window governor).
-        if !self.pending_groupcasts.is_empty() {
+        // 2.5 & 3. Arbitrate BTT-governed coalesced APS Groupcasts (`pending_groupcasts`) and
+        //          NWK broadcasts (`broadcast_queue`) under the Two-Gear 9-second BTT governor
+        //          so a `Priority` (`Off`/`On`) item in `broadcast_queue` is never preempted by
+        //          an `Interactive` (`Level`/`Color`) item in `pending_groupcasts`.
+        if !self.pending_groupcasts.is_empty() || !self.broadcast_queue.is_empty() {
             self.prune_btt(now_us);
-            let eligible_idx = self.pending_groupcasts.iter().position(|item| {
+            for item in &mut self.broadcast_queue {
+                if item.enqueued_at_us.is_none() {
+                    item.enqueued_at_us = Some(now_us);
+                }
+            }
+            let pg_eligible = self.pending_groupcasts.iter().position(|item| {
                 self.btt_eligible_at_us(item.class, Some(item.enqueued_at_us), now_us) <= now_us
             });
-            if let Some(idx) = eligible_idx {
-                if let Some(item) = self.pending_groupcasts.remove(idx) {
+            let bq_eligible = self
+                .broadcast_queue
+                .iter()
+                .position(|item| self.broadcast_item_eligible_at_us(item, now_us) <= now_us);
+
+            #[inline]
+            fn class_rank(class: BroadcastClass) -> u8 {
+                match class {
+                    BroadcastClass::Priority => 0,
+                    BroadcastClass::Interactive => 1,
+                    BroadcastClass::General => 2,
+                    BroadcastClass::LinkStatus1Hop => 3,
+                }
+            }
+
+            let pick_bq = match (pg_eligible, bq_eligible) {
+                (Some(pi), Some(bi)) => {
+                    class_rank(self.broadcast_queue[bi].class)
+                        < class_rank(self.pending_groupcasts[pi].class)
+                }
+                (None, Some(_)) => true,
+                _ => false,
+            };
+
+            if pick_bq {
+                if let Some(bi) = bq_eligible {
+                    if let Some(item) = self.broadcast_queue.remove(bi) {
+                        if item.class == BroadcastClass::LinkStatus1Hop {
+                            self.last_any_bcast_us = Some(now_us);
+                        } else {
+                            self.record_multihop_bcast(now_us);
+                        }
+                        if let Some(sem) = item.groupcast {
+                            let target_on = match sem.kind {
+                                GroupcastKind::Off => Some(false),
+                                GroupcastKind::On | GroupcastKind::Level { with_on_off: true } => {
+                                    Some(true)
+                                }
+                                GroupcastKind::Level { with_on_off: false }
+                                | GroupcastKind::Color(_) => None,
+                            };
+                            if let Some(expected_on) = target_on {
+                                if let Some(members) = self.groups.get(&sem.group_id) {
+                                    for &member in members {
+                                        if matches!(
+                                            self.known_light_states.get(&member),
+                                            Some(&(st, _)) if st != expected_on
+                                        ) {
+                                            self.known_light_states.remove(&member);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        self.stats.broadcasts_sent += 1;
+                        out.push_broadcast(item.tx);
+                    }
+                }
+            } else if let Some(pi) = pg_eligible {
+                if let Some(item) = self.pending_groupcasts.remove(pi) {
                     self.record_multihop_bcast(now_us);
                     match item.payload {
                         CoalescedGroupcastPayload::OnOff { on } => {
@@ -2399,33 +2642,6 @@ impl StormShaper {
                         self.stats.broadcasts_throttled += 1;
                     }
                 }
-            }
-        }
-
-        // 3. Drain NWK broadcast queue respecting the Two-Gear 9-second BTT sliding-window
-        //    governor (max 1 broadcast per tick; 1-hop Link Status exempt from 9 s BTT window).
-        if !self.broadcast_queue.is_empty() {
-            self.prune_btt(now_us);
-            for item in &mut self.broadcast_queue {
-                if item.enqueued_at_us.is_none() {
-                    item.enqueued_at_us = Some(now_us);
-                }
-            }
-            let eligible_idx = self
-                .broadcast_queue
-                .iter()
-                .position(|item| self.broadcast_item_eligible_at_us(item, now_us) <= now_us);
-            if let Some(idx) = eligible_idx {
-                if let Some(item) = self.broadcast_queue.remove(idx) {
-                    if item.class == BroadcastClass::LinkStatus1Hop {
-                        self.last_any_bcast_us = Some(now_us);
-                    } else {
-                        self.record_multihop_bcast(now_us);
-                    }
-                    self.stats.broadcasts_sent += 1;
-                    out.push_broadcast(item.tx);
-                }
-            } else {
                 for idx in 0..self.broadcast_queue.len() {
                     let throttled = !self.broadcast_queue[idx].throttled_counted
                         && self.is_broadcast_btt_throttled(&self.broadcast_queue[idx], now_us);

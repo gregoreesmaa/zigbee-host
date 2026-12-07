@@ -42,7 +42,8 @@ use zigbee_host::{
     MAC_CMD_DATA_REQUEST, MAX_INDIRECT_TX_PER_DEVICE, MGMT_LQI_MAX_ENTRIES_PER_RSP, PROFILE_HA,
     REQUEST_KEY_TYPE_TC_LINK_KEY, SNAPSHOT_FC_SAFETY_JUMP, SNAPSHOT_MAGIC, ZDO_IEEE_ADDR_REQ,
     ZDO_MGMT_LQI_REQ, ZDO_NWK_ADDR_REQ, ZDO_POWER_DESC_REQ, ZDO_SIMPLE_DESC_REQ,
-    ZDO_STATUS_INVALID_EP, ZDO_STATUS_SUCCESS, ZIGBEE_ALLIANCE_09_KEY,
+    ZDO_STATUS_DEVICE_NOT_FOUND, ZDO_STATUS_INVALID_EP, ZDO_STATUS_NOT_ACTIVE, ZDO_STATUS_SUCCESS,
+    ZIGBEE_ALLIANCE_09_KEY,
 };
 
 const TEST_PAN_ID: u16 = 0x1A62;
@@ -963,6 +964,7 @@ fn coordinator_zdo_auto_responses_nwk_ieee_power_simple_and_mgmt_lqi_clamp() {
     assert_eq!(nwk_coord_rsp.nwk_addr, COORD_SHORT);
     assert_eq!(nwk_coord_rsp.ieee_addr, COORD_IEEE);
 
+    // Router neighbor must NOT be proxy-answered; unicast query returns DEVICE_NOT_FOUND.
     let known_neighbor_ieee = 0x0015_8D00_6000_0005u64;
     let nwk_dev_rsp = AddrRsp::parse(&send_zdo(
         ZDO_NWK_ADDR_REQ,
@@ -976,12 +978,12 @@ fn coordinator_zdo_auto_responses_nwk_ieee_power_simple_and_mgmt_lqi_clamp() {
         }
         .encode(),
     ))
-    .expect("NWK_addr_rsp neighbor");
-    assert_eq!(nwk_dev_rsp.status, ZDO_STATUS_SUCCESS);
-    assert_eq!(nwk_dev_rsp.nwk_addr, 0x1005);
-    assert_eq!(nwk_dev_rsp.ieee_addr, known_neighbor_ieee);
+    .expect("NWK_addr_rsp router neighbor miss");
+    assert_eq!(nwk_dev_rsp.status, ZDO_STATUS_DEVICE_NOT_FOUND);
+    assert_eq!(nwk_dev_rsp.nwk_addr, 0xFFFF);
+    assert_eq!(nwk_dev_rsp.ieee_addr, u64::MAX);
 
-    // 4.2 IEEE_addr_req (0x0001) for coordinator and for a known neighbor
+    // 4.2 IEEE_addr_req (0x0001) for coordinator and for a router neighbor (not proxy-answered)
     let ieee_coord_rsp = AddrRsp::parse(&send_zdo(
         ZDO_IEEE_ADDR_REQ,
         12,
@@ -1012,10 +1014,10 @@ fn coordinator_zdo_auto_responses_nwk_ieee_power_simple_and_mgmt_lqi_clamp() {
         }
         .encode(),
     ))
-    .expect("IEEE_addr_rsp neighbor");
-    assert_eq!(ieee_dev_rsp.status, ZDO_STATUS_SUCCESS);
-    assert_eq!(ieee_dev_rsp.ieee_addr, known_neighbor_ieee);
-    assert_eq!(ieee_dev_rsp.nwk_addr, 0x1005);
+    .expect("IEEE_addr_rsp router neighbor miss");
+    assert_eq!(ieee_dev_rsp.status, ZDO_STATUS_DEVICE_NOT_FOUND);
+    assert_eq!(ieee_dev_rsp.ieee_addr, u64::MAX);
+    assert_eq!(ieee_dev_rsp.nwk_addr, 0xFFFF);
 
     // 4.3 Power_Desc_req (0x0003)
     let power_rsp = PowerDescRsp::parse(&send_zdo(
@@ -1056,7 +1058,7 @@ fn coordinator_zdo_auto_responses_nwk_ieee_power_simple_and_mgmt_lqi_clamp() {
     ))
     .expect("Simple_Desc_rsp ep 99");
     assert_eq!(simple_bad.tsn, 16);
-    assert_eq!(simple_bad.status, ZDO_STATUS_INVALID_EP);
+    assert_eq!(simple_bad.status, ZDO_STATUS_NOT_ACTIVE);
     assert_eq!(simple_bad.nwk_addr_of_interest, COORD_SHORT);
     assert!(simple_bad.descriptor.is_none());
 
@@ -1089,6 +1091,18 @@ fn coordinator_zdo_auto_responses_nwk_ieee_power_simple_and_mgmt_lqi_clamp() {
     assert_eq!(lqi_page1.entries.len(), MGMT_LQI_MAX_ENTRIES_PER_RSP);
     assert_eq!(lqi_page1.entries[0].network_addr, 0x1006);
     assert_eq!(lqi_page1.entries[1].network_addr, 0x1007);
+
+    let simple_oob = SimpleDescRsp::parse(&send_zdo(
+        ZDO_SIMPLE_DESC_REQ,
+        19,
+        19,
+        &build_simple_desc_req(19, COORD_SHORT, 0),
+    ))
+    .expect("Simple_Desc_rsp ep 0");
+    assert_eq!(simple_oob.tsn, 19);
+    assert_eq!(simple_oob.status, ZDO_STATUS_INVALID_EP);
+    assert_eq!(simple_oob.nwk_addr_of_interest, COORD_SHORT);
+    assert!(simple_oob.descriptor.is_none());
 }
 
 // ============================================================================
