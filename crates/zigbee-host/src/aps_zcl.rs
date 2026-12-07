@@ -54,13 +54,19 @@ pub const APS_CMD_CONFIRM_KEY: u8 = 0x10;
 pub const TRANSPORT_KEY_TYPE_STANDARD_NWK: u8 = 0x01;
 /// APS Transport-Key / Request-Key / Verify-Key Key Type: Trust Center Link Key (`0x04`).
 pub const TRANSPORT_KEY_TYPE_TC_LINK_KEY: u8 = 0x04;
-/// APS Request-Key Key Type: Application Link Key (`0x02`).
+/// APS Request-Key Key Type: Application Link Key (`0x02`, `05-3474-23` §4.6.3.5.4).
 pub const REQUEST_KEY_TYPE_APP_LINK_KEY: u8 = 0x02;
+/// APS Transport-Key / Verify-Key / Confirm-Key `StandardKeyType`: Application Link Key (`0x03`, `05-3474-23` Table 4-9, p. 431).
+pub const STANDARD_KEY_TYPE_APP_LINK_KEY: u8 = 0x03;
 /// APS Request-Key / Verify-Key / Confirm-Key Key Type: Trust Center Link Key (`0x04`).
 pub const REQUEST_KEY_TYPE_TC_LINK_KEY: u8 = 0x04;
 
 /// APS Security Status: Success (`0x00`).
 pub const APS_STATUS_SUCCESS: u8 = 0x00;
+/// APS Security Status: Illegal Request (`0xA3`, `05-3474-23` §4.4.7.2.3 step 2, p. 448).
+pub const APS_STATUS_ILLEGAL_REQUEST: u8 = 0xA3;
+/// APS Security Status: Not Supported (`0xAA`, `05-3474-23` §4.4.7.2.3 step 3, p. 448).
+pub const APS_STATUS_NOT_SUPPORTED: u8 = 0xAA;
 /// APS Security Status: Security Fail (`0xAD`).
 pub const APS_STATUS_SECURITY_FAIL: u8 = 0xAD;
 
