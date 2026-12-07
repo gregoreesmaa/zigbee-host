@@ -1,0 +1,682 @@
+//! IEEE 802.15.4 MAC & Zigbee PRO Annex D (`05-3474-23` Annex D):
+//! - MAC command RX (`Beacon Request`, `Association Request`, `Data Request`).
+//! - Indirect TX queue (`MAC_TRANSACTION_PERSISTENCE_TIME_US`) and Spinel `SrcMatch` helpers.
+//! - Association Response and Beacon Spinel frame builders.
+
+use alloc::collections::VecDeque;
+use alloc::vec::Vec;
+
+use ieee802154_core::crc::ieee802154_fcs;
+use ieee802154_core::frame::{
+    build_frame, Addr, AddrMode, FrameBuilder, FrameControl, FrameType, FrameVersion, ParsedFrame,
+    MAX_PSDU_LEN,
+};
+use ieee802154_core::spinel::SpinelProp;
+use zeroize::Zeroize;
+
+use super::ch3_nwk::routing::lqi_to_link_cost;
+use super::{
+    HostError, HostEvent, ZigbeeHost, BEACON_COOLDOWN_CLOSED_US, BEACON_COOLDOWN_OPEN_US,
+    COORDINATOR_SHORT_ADDR, DEV_FLAG_HAS_APS_FC, DEV_FLAG_HAS_NWK_FC,
+    MAC_ASSOC_STATUS_PAN_ACCESS_DENIED, MAC_ASSOC_STATUS_PAN_AT_CAPACITY, MAC_ASSOC_STATUS_SUCCESS,
+    MAC_BROADCAST_ADDR, MAC_CMD_ASSOCIATION_REQUEST, MAC_CMD_ASSOCIATION_RESPONSE,
+    MAC_CMD_BEACON_REQUEST, MAC_CMD_DATA_REQUEST, MAC_TRANSACTION_PERSISTENCE_TIME_US,
+    MAX_DENIED_ASSOC_INDIRECT_DEVICES, MAX_INDIRECT_TX_DEVICES, MAX_INDIRECT_TX_PER_DEVICE,
+    MAX_REJOIN_POLL_ALIASES,
+};
+use crate::fxhash::insertion_sort_by_key;
+use crate::nwk::{encode_zigbee_beacon_payload, DeviceType, NeighborEntry, ZigbeeBeaconPayload};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::host) struct IndirectTxEntry {
+    pub(in crate::host) enqueued_at_us: u64,
+    pub(in crate::host) aps_counter: Option<u8>,
+    pub(in crate::host) psdu: Vec<u8>,
+}
+
+impl ZigbeeHost {
+    /// Handle an incoming IEEE 802.15.4 MAC Command frame (`Beacon Request`,
+    /// `Association Request`, or `Data Request`) per IEEE 802.15.4 & `05-3474-23` Annex D.
+    pub(in crate::host) fn handle_mac_command_rx(
+        &mut self,
+        mac: &ParsedFrame<'_>,
+        rx_lqi: Option<u8>,
+        incoming_cost: u8,
+        lqi: u8,
+        now_us: u64,
+    ) -> Result<(HostEvent, Option<super::RxApsMeta>), HostError> {
+        if mac.payload.first() == Some(&MAC_CMD_BEACON_REQUEST) {
+            // EDGE-CASE: Dual-rate Beacon Request cooldown (50 ms while Permit-Join is open
+            // for fast commissioning vs 100 ms when closed) prevents scan-storm radio
+            // starvation on MultiPAN.
+            let cooldown_us = if self.is_permit_join_open(now_us) {
+                BEACON_COOLDOWN_OPEN_US
+            } else {
+                BEACON_COOLDOWN_CLOSED_US
+            };
+            if let Some(last) = self.last_beacon_tx_us {
+                if now_us.saturating_sub(last) < cooldown_us {
+                    return Ok((HostEvent::BeaconRequestThrottled, None));
+                }
+            }
+            self.last_beacon_tx_us = Some(now_us);
+            let beacon = ZigbeeBeaconPayload::for_coordinator(
+                self.config.extended_pan_id,
+                self.config.nwk_update_id,
+                self.config.max_end_device_children,
+                self.current_end_device_children,
+            );
+            let beacon_spinel = self.build_beacon_spinel(&beacon, now_us)?;
+            self.immediate_tx.push_back(beacon_spinel);
+            return Ok((HostEvent::BeaconRequestReplied { beacon }, None));
+        }
+        if mac.payload.first() == Some(&MAC_CMD_ASSOCIATION_REQUEST)
+            && mac.payload.len() >= 2
+            && mac.prefix.dst_pan_id == Some(self.config.pan_id)
+            && (matches!(mac.prefix.dst_addr, Addr::Short(COORDINATOR_SHORT_ADDR))
+                || mac.prefix.dst_addr == Addr::Extended(self.config.ext_addr))
+        {
+            if let Addr::Extended(device_ieee) = mac.prefix.src_addr {
+                if device_ieee == self.config.ext_addr
+                    || device_ieee == 0
+                    || device_ieee == u64::MAX
+                {
+                    return Ok((HostEvent::IgnoredMacFrame(FrameType::MacCommand), None));
+                }
+                let (assigned_short, status) = if !self.is_permit_join_open(now_us)
+                    || (self.join_uses_install_code_key
+                        && !self.install_code_keys.contains_key(&device_ieee))
+                {
+                    (MAC_BROADCAST_ADDR, MAC_ASSOC_STATUS_PAN_ACCESS_DENIED)
+                } else {
+                    let capability = mac.payload[1];
+                    let is_ffd = (capability & (1 << 1)) != 0;
+                    let existing_short = self
+                        .ieee_to_short(device_ieee)
+                        .filter(|&s| s != COORDINATOR_SHORT_ADDR && s < 0xFFF8);
+                    let already_end_device_child = self.end_device_children.contains(&device_ieee);
+                    let needs_indirect_slot = !self.indirect_tx_queue.contains_key(&device_ieee)
+                        && self.indirect_tx_queue.len() >= MAX_INDIRECT_TX_DEVICES;
+                    let evict_denied_ieee = if needs_indirect_slot {
+                        self.indirect_tx_queue
+                            .keys()
+                            .copied()
+                            .find(|&ieee| self.ieee_to_short(ieee).is_none())
+                    } else {
+                        None
+                    };
+                    if (!is_ffd
+                        && !already_end_device_child
+                        && self.end_device_children.len()
+                            >= usize::from(self.config.max_end_device_children))
+                        || (needs_indirect_slot && evict_denied_ieee.is_none())
+                    {
+                        (MAC_BROADCAST_ADDR, MAC_ASSOC_STATUS_PAN_AT_CAPACITY)
+                    } else if let Some(short_addr) =
+                        existing_short.or_else(|| self.alloc_router_short_addr())
+                    {
+                        if !self.bind_short_to_ieee(short_addr, device_ieee) {
+                            (MAC_BROADCAST_ADDR, MAC_ASSOC_STATUS_PAN_AT_CAPACITY)
+                        } else {
+                            if let Some(evict_ieee) = evict_denied_ieee {
+                                if self.indirect_tx_queue.remove(&evict_ieee).is_some() {
+                                    if self.indirect_tx_queue.is_empty() {
+                                        self.next_indirect_tx_expiry_us = u64::MAX;
+                                    }
+                                    for frame in self.build_src_match_remove_frames(evict_ieee) {
+                                        self.immediate_tx.push_back(frame);
+                                    }
+                                }
+                            }
+                            self.source_routes.remove(short_addr);
+                            self.aps_dup_table.remove_src(short_addr);
+                            self.shaper.purge_device(short_addr);
+                            if let Some(rec) = self.devices.get_mut(&device_ieee) {
+                                if let Some(ref mut k) = rec.link_key {
+                                    k.zeroize();
+                                }
+                                rec.link_key = None;
+                                rec.incoming_nwk_fc = 0;
+                                rec.incoming_aps_fc = 0;
+                                rec.flags &= !(DEV_FLAG_HAS_NWK_FC | DEV_FLAG_HAS_APS_FC);
+                            }
+                            self.invalidate_tclk_cipher_cache(device_ieee);
+                            self.pending_tclk_keys.remove(&device_ieee);
+                            let rx_on_when_idle = (capability & (1 << 3)) != 0;
+                            let mut child_state_changed = false;
+                            if !is_ffd {
+                                child_state_changed |= self.add_end_device_child(device_ieee);
+                                child_state_changed |=
+                                    self.set_neighbor_rx_on_when_idle(short_addr, rx_on_when_idle);
+                                self.upsert_neighbor(NeighborEntry {
+                                    short_addr,
+                                    ext_addr: Some(device_ieee),
+                                    device_type: DeviceType::EndDevice,
+                                    incoming_cost,
+                                    outgoing_cost: 1,
+                                    age: 0,
+                                    lqi,
+                                    last_seen_us: now_us,
+                                });
+                            } else {
+                                child_state_changed |= self.remove_end_device_child(device_ieee);
+                                child_state_changed |= self.sleepy_neighbors.remove(&short_addr);
+                                child_state_changed |=
+                                    self.end_device_timeouts.remove(&short_addr).is_some();
+                            }
+                            if child_state_changed {
+                                self.addr_table_dirty = true;
+                            }
+                            (short_addr, MAC_ASSOC_STATUS_SUCCESS)
+                        }
+                    } else {
+                        (MAC_BROADCAST_ADDR, MAC_ASSOC_STATUS_PAN_AT_CAPACITY)
+                    }
+                };
+                let should_enqueue = if status == MAC_ASSOC_STATUS_SUCCESS {
+                    true
+                } else {
+                    self.indirect_tx_queue.contains_key(&device_ieee)
+                        || (self.indirect_tx_queue.len() < MAX_INDIRECT_TX_DEVICES
+                            && self
+                                .indirect_tx_queue
+                                .keys()
+                                .filter(|&&ieee| self.ieee_to_short(ieee).is_none())
+                                .count()
+                                < MAX_DENIED_ASSOC_INDIRECT_DEVICES)
+                };
+                if should_enqueue {
+                    let rsp_spinel = self.build_association_response_spinel(
+                        device_ieee,
+                        assigned_short,
+                        status,
+                    )?;
+                    if status == MAC_ASSOC_STATUS_SUCCESS {
+                        self.mark_sent_ext_nonce_ieee(device_ieee);
+                        if self.indirect_tx_queue.remove(&device_ieee).is_some()
+                            && self.indirect_tx_queue.is_empty()
+                        {
+                            self.next_indirect_tx_expiry_us = u64::MAX;
+                        }
+                        for frame in self.remove_rejoin_poll_aliases_for_ieee(device_ieee) {
+                            self.immediate_tx.push_back(frame);
+                        }
+                    }
+                    if rsp_spinel.len() > 3 {
+                        let was_empty = self.indirect_tx_len(device_ieee) == 0;
+                        if self.enqueue_indirect_tx_inner(
+                            device_ieee,
+                            rsp_spinel[3..].to_vec(),
+                            now_us,
+                            None,
+                        ) && was_empty
+                        {
+                            for frame in self.build_src_match_insert_frames(device_ieee) {
+                                self.immediate_tx.push_back(frame);
+                            }
+                        }
+                    }
+                }
+                return Ok((
+                    HostEvent::AssociationResponded {
+                        device_ieee,
+                        assigned_short,
+                        status,
+                    },
+                    None,
+                ));
+            }
+        }
+        let is_coord_data_req = (mac.prefix.dst_pan_id == Some(self.config.pan_id)
+            && (matches!(mac.prefix.dst_addr, Addr::Short(COORDINATOR_SHORT_ADDR))
+                || mac.prefix.dst_addr == Addr::Extended(self.config.ext_addr)))
+            || (matches!(mac.prefix.dst_addr, Addr::None)
+                && mac.prefix.src_pan_id == Some(self.config.pan_id));
+        if mac.payload.first() == Some(&MAC_CMD_DATA_REQUEST) && is_coord_data_req {
+            let polling_ieee = match mac.prefix.src_addr {
+                Addr::Extended(ieee) => Some(ieee),
+                Addr::Short(short) => self
+                    .short_to_ieee
+                    .get(&short)
+                    .or_else(|| self.rejoin_poll_aliases.get(&short))
+                    .copied(),
+                Addr::None => None,
+            };
+            if let Some(device_ieee) = polling_ieee {
+                if let Some(short_addr) = self.ieee_to_short(device_ieee) {
+                    if self
+                        .neighbors
+                        .get(short_addr)
+                        .is_some_and(|n| n.device_type == DeviceType::EndDevice)
+                    {
+                        self.neighbors.touch_with_lqi(
+                            short_addr,
+                            now_us,
+                            rx_lqi.map(|l| (lqi_to_link_cost(l), l)),
+                        );
+                    }
+                }
+                let mut queue_emptied = false;
+                let mut more_pending = false;
+                let next_psdu = match self.indirect_tx_queue.get_mut(&device_ieee) {
+                    Some(queue) => {
+                        let mut popped = None;
+                        while let Some(entry) = queue.pop_front() {
+                            if now_us.saturating_sub(entry.enqueued_at_us)
+                                >= MAC_TRANSACTION_PERSISTENCE_TIME_US
+                            {
+                                continue;
+                            }
+                            popped = Some(entry.psdu);
+                            break;
+                        }
+                        while let Some(front) = queue.front() {
+                            if now_us.saturating_sub(front.enqueued_at_us)
+                                >= MAC_TRANSACTION_PERSISTENCE_TIME_US
+                            {
+                                queue.pop_front();
+                            } else {
+                                break;
+                            }
+                        }
+                        if queue.is_empty() {
+                            self.indirect_tx_queue.remove(&device_ieee);
+                            if self.indirect_tx_queue.is_empty() {
+                                self.next_indirect_tx_expiry_us = u64::MAX;
+                            }
+                            queue_emptied = true;
+                        } else {
+                            more_pending = true;
+                        }
+                        popped
+                    }
+                    None => None,
+                };
+                let frame_sent = if let Some(mut psdu) = next_psdu {
+                    if psdu.len() >= 5 && matches!(psdu[0] & 0x07, 0x01 | 0x03) {
+                        let desired_b0 = if more_pending {
+                            psdu[0] | (1 << 4)
+                        } else {
+                            psdu[0] & !(1 << 4)
+                        };
+                        if desired_b0 != psdu[0] {
+                            let body_len = psdu.len() - 2;
+                            psdu[0] = desired_b0;
+                            let fcs = ieee802154_fcs(&psdu[..body_len]);
+                            psdu[body_len..].copy_from_slice(&fcs.to_le_bytes());
+                        }
+                    }
+                    let spinel = self.encode_spinel_set(SpinelProp::StreamRaw, &psdu);
+                    self.immediate_tx.push_back(spinel);
+                    true
+                } else {
+                    false
+                };
+                if queue_emptied {
+                    for frame in self.build_src_match_remove_frames(device_ieee) {
+                        self.immediate_tx.push_back(frame);
+                    }
+                }
+                return Ok((
+                    HostEvent::IndirectPoll {
+                        device_ieee,
+                        frame_sent,
+                    },
+                    None,
+                ));
+            }
+        }
+        Ok((HostEvent::IgnoredMacFrame(FrameType::MacCommand), None))
+    }
+
+    /// Enqueue an IEEE 802.15.4 PSDU for indirect transmission to `dst_ieee` when it polls
+    /// via MAC `Data Request` (`0x04`), stamped with `now_us` for IEEE 802.15.4
+    /// `macTransactionPersistenceTime` expiration.
+    pub fn enqueue_indirect_tx_at(&mut self, dst_ieee: u64, psdu: Vec<u8>, now_us: u64) {
+        let _ = self.enqueue_indirect_tx_inner(dst_ieee, psdu, now_us, None);
+    }
+
+    pub(in crate::host) fn enqueue_indirect_tx_inner(
+        &mut self,
+        dst_ieee: u64,
+        psdu: Vec<u8>,
+        now_us: u64,
+        aps_counter: Option<u8>,
+    ) -> bool {
+        if !self.indirect_tx_queue.contains_key(&dst_ieee)
+            && self.indirect_tx_queue.len() >= MAX_INDIRECT_TX_DEVICES
+        {
+            return false;
+        }
+        let queue = self.indirect_tx_queue.entry(dst_ieee).or_default();
+        // EDGE-CASE: Cap dead sleepy child indirect queue at MAX_INDIRECT_TX_PER_DEVICE (16)
+        // with oldest-entry eviction so an offline SED cannot cause unbounded memory growth.
+        while queue.len() >= MAX_INDIRECT_TX_PER_DEVICE {
+            queue.pop_front();
+        }
+        queue.push_back(IndirectTxEntry {
+            enqueued_at_us: now_us,
+            aps_counter,
+            psdu,
+        });
+        let expiry = now_us.saturating_add(MAC_TRANSACTION_PERSISTENCE_TIME_US);
+        self.next_indirect_tx_expiry_us = self.next_indirect_tx_expiry_us.min(expiry);
+        true
+    }
+
+    pub(in crate::host) fn enqueue_indirect_spinel_for_ieee(
+        &mut self,
+        device_ieee: u64,
+        spinel_frame: Vec<u8>,
+        now_us: u64,
+    ) {
+        if spinel_frame.len() > 3 {
+            let was_empty = self.indirect_tx_len(device_ieee) == 0;
+            if self.enqueue_indirect_tx_inner(device_ieee, spinel_frame[3..].to_vec(), now_us, None)
+                && was_empty
+            {
+                for frame in self.build_src_match_insert_frames(device_ieee) {
+                    self.immediate_tx.push_back(frame);
+                }
+            }
+        } else {
+            self.immediate_tx.push_back(spinel_frame);
+        }
+    }
+
+    /// Route a protocol reply Spinel frame (`StreamRaw`) through `indirect_tx_queue` +
+    /// `MacSrcMatch` when `dst_short` is a direct sleepy end-device neighbor (`!rx_on_when_idle`),
+    /// or push directly to `immediate_tx` otherwise.
+    pub(in crate::host) fn enqueue_reply_spinel(
+        &mut self,
+        dst_short: u16,
+        spinel_frame: Vec<u8>,
+        now_us: u64,
+    ) {
+        if self.is_sleepy_direct_neighbor(dst_short) && spinel_frame.len() > 3 {
+            if let Some(dst_ieee) = self.short_to_ieee.get(&dst_short).copied() {
+                self.enqueue_indirect_spinel_for_ieee(dst_ieee, spinel_frame, now_us);
+                return;
+            }
+        }
+        self.immediate_tx.push_back(spinel_frame);
+    }
+
+    /// Queue a Spinel `StreamRaw` frame behind any pending indirect TX (e.g. an unpolled MAC
+    /// `Association Response`) or for a sleepy direct neighbor, falling back to `immediate_tx`
+    /// for awake devices with an empty indirect queue.
+    pub fn enqueue_indirect_or_immediate_for_ieee(
+        &mut self,
+        device_ieee: u64,
+        short_addr: u16,
+        spinel_frame: Vec<u8>,
+        now_us: u64,
+    ) {
+        let is_sleepy = self.is_sleepy_direct_neighbor(short_addr);
+        let mut emptied = false;
+        let has_pending = if let Some(queue) = self.indirect_tx_queue.get_mut(&device_ieee) {
+            let had_entries = !queue.is_empty();
+            queue.retain(|e| {
+                now_us.saturating_sub(e.enqueued_at_us) < MAC_TRANSACTION_PERSISTENCE_TIME_US
+            });
+            if queue.is_empty() {
+                emptied = had_entries;
+                false
+            } else {
+                true
+            }
+        } else {
+            false
+        };
+        if !has_pending && self.indirect_tx_queue.remove(&device_ieee).is_some() {
+            if self.indirect_tx_queue.is_empty() {
+                self.next_indirect_tx_expiry_us = u64::MAX;
+            }
+            if emptied && !is_sleepy {
+                for frame in self.build_src_match_remove_frames(device_ieee) {
+                    self.immediate_tx.push_back(frame);
+                }
+            }
+        }
+        if (has_pending || is_sleepy) && spinel_frame.len() > 3 {
+            self.enqueue_indirect_spinel_for_ieee(device_ieee, spinel_frame, now_us);
+            return;
+        }
+        self.immediate_tx.push_back(spinel_frame);
+    }
+
+    pub(in crate::host) fn has_unexpired_indirect_aps_counter(
+        &self,
+        dst_ieee: u64,
+        aps_counter: u8,
+        now_us: u64,
+    ) -> bool {
+        self.indirect_tx_queue.get(&dst_ieee).is_some_and(|queue| {
+            queue.iter().any(|e| {
+                e.aps_counter == Some(aps_counter)
+                    && now_us.saturating_sub(e.enqueued_at_us) < MAC_TRANSACTION_PERSISTENCE_TIME_US
+            })
+        })
+    }
+
+    /// Return the number of buffered indirect TX frames currently queued for `dst_ieee`.
+    pub fn indirect_tx_len(&self, dst_ieee: u64) -> usize {
+        self.indirect_tx_queue
+            .get(&dst_ieee)
+            .map_or(0, VecDeque::len)
+    }
+
+    /// Enqueue an IEEE 802.15.4 PSDU for indirect transmission to `dst_ieee` when it polls
+    /// via MAC `Data Request` (`0x04`), stamped with the host's latest observed timestamp
+    /// (`last_tick_us`).
+    pub fn enqueue_indirect_tx(&mut self, dst_ieee: u64, psdu: Vec<u8>) {
+        let now_us = self.last_tick_us;
+        self.enqueue_indirect_tx_at(dst_ieee, psdu, now_us);
+    }
+
+    /// Purge any indirect TX entries whose age at `now_us` has reached or exceeded
+    /// [`MAC_TRANSACTION_PERSISTENCE_TIME_US`].
+    ///
+    /// Whenever a child's indirect TX queue becomes empty due to expiration, emits Spinel
+    /// `PropValueRemove` frames for `MacSrcMatchShortEntries` (when the child's short address
+    /// is known) and `MacSrcMatchExtEntries` so the RCP clears `FPB = 1`.
+    #[inline(never)]
+    pub fn expire_indirect_tx(&mut self, now_us: u64) -> Vec<Vec<u8>> {
+        let mut emptied_children = Vec::new();
+        let mut next_expiry = u64::MAX;
+        self.indirect_tx_queue.retain(|&dst_ieee, queue| {
+            let had_entries = !queue.is_empty();
+            queue.retain(|entry| {
+                let keep = now_us.saturating_sub(entry.enqueued_at_us)
+                    < MAC_TRANSACTION_PERSISTENCE_TIME_US;
+                if keep {
+                    next_expiry = next_expiry.min(
+                        entry
+                            .enqueued_at_us
+                            .saturating_add(MAC_TRANSACTION_PERSISTENCE_TIME_US),
+                    );
+                }
+                keep
+            });
+            if had_entries && queue.is_empty() {
+                emptied_children.push(dst_ieee);
+                false
+            } else {
+                !queue.is_empty()
+            }
+        });
+        self.next_indirect_tx_expiry_us = next_expiry;
+        insertion_sort_by_key(&mut emptied_children, |&x| x);
+        let mut frames = Vec::new();
+        for dst_ieee in emptied_children {
+            frames.extend(self.build_src_match_remove_frames(dst_ieee));
+        }
+        frames
+    }
+
+    pub(in crate::host) fn register_rejoin_poll_alias(&mut self, old_short: u16, device_ieee: u64) {
+        if old_short == COORDINATOR_SHORT_ADDR
+            || old_short >= 0xFFF8
+            || self.short_to_ieee.contains_key(&old_short)
+        {
+            return;
+        }
+        if !self.rejoin_poll_aliases.contains_key(&old_short)
+            && self.rejoin_poll_aliases.len() >= MAX_REJOIN_POLL_ALIASES
+        {
+            return;
+        }
+        if self
+            .rejoin_poll_aliases
+            .insert(old_short, device_ieee)
+            .is_none()
+        {
+            let frame = self.encode_spinel_insert(
+                SpinelProp::MacSrcMatchShortEntries,
+                &old_short.to_le_bytes(),
+            );
+            self.immediate_tx.push_back(frame);
+        }
+    }
+
+    pub(in crate::host) fn remove_rejoin_poll_aliases_for_ieee(
+        &mut self,
+        device_ieee: u64,
+    ) -> Vec<Vec<u8>> {
+        if self.rejoin_poll_aliases.is_empty() {
+            return Vec::new();
+        }
+        let mut old_shorts = Vec::new();
+        self.rejoin_poll_aliases.retain(|&s, &mut ieee| {
+            if ieee == device_ieee {
+                old_shorts.push(s);
+                false
+            } else {
+                true
+            }
+        });
+        let mut frames = Vec::with_capacity(old_shorts.len());
+        for s in old_shorts {
+            frames.push(
+                self.encode_spinel_remove(SpinelProp::MacSrcMatchShortEntries, &s.to_le_bytes()),
+            );
+        }
+        frames
+    }
+
+    pub(in crate::host) fn build_src_match_remove_frames(&mut self, dst_ieee: u64) -> Vec<Vec<u8>> {
+        let short_opt = self.ieee_to_short(dst_ieee);
+        let mut frames = Vec::with_capacity(usize::from(short_opt.is_some()) + 1);
+        if let Some(short_addr) = short_opt {
+            frames.push(self.encode_spinel_remove(
+                SpinelProp::MacSrcMatchShortEntries,
+                &short_addr.to_le_bytes(),
+            ));
+        }
+        frames.push(
+            self.encode_spinel_remove(SpinelProp::MacSrcMatchExtEntries, &dst_ieee.to_be_bytes()),
+        );
+        frames.extend(self.remove_rejoin_poll_aliases_for_ieee(dst_ieee));
+        frames
+    }
+
+    pub(in crate::host) fn build_src_match_insert_frames(&mut self, dst_ieee: u64) -> Vec<Vec<u8>> {
+        let short_opt = self.ieee_to_short(dst_ieee);
+        let mut frames = Vec::with_capacity(usize::from(short_opt.is_some()) + 1);
+        if let Some(short_addr) = short_opt {
+            frames.push(self.encode_spinel_insert(
+                SpinelProp::MacSrcMatchShortEntries,
+                &short_addr.to_le_bytes(),
+            ));
+        }
+        frames.push(
+            self.encode_spinel_insert(SpinelProp::MacSrcMatchExtEntries, &dst_ieee.to_be_bytes()),
+        );
+        frames
+    }
+
+    #[inline(never)]
+    pub(in crate::host) fn build_association_response_spinel(
+        &mut self,
+        dst_ieee: u64,
+        assigned_short: u16,
+        status: u8,
+    ) -> Result<Vec<u8>, HostError> {
+        let short_le = assigned_short.to_le_bytes();
+        let payload = [
+            MAC_CMD_ASSOCIATION_RESPONSE,
+            short_le[0],
+            short_le[1],
+            status,
+        ];
+        let builder = FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::MacCommand,
+                security_enabled: false,
+                frame_pending: false,
+                ack_request: true,
+                pan_id_compression: true,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::Extended,
+                frame_version: FrameVersion::Ieee2003,
+                src_addr_mode: AddrMode::Extended,
+            },
+            seq_num: Some(self.alloc_mac_seq()),
+            dst_pan_id: Some(self.config.pan_id),
+            dst_addr: Addr::Extended(dst_ieee),
+            src_pan_id: None,
+            src_addr: Addr::Extended(self.config.ext_addr),
+            aux_security: None,
+            header_ies: &[],
+            payload: &payload,
+        };
+        let mut psdu = [0u8; MAX_PSDU_LEN];
+        let len = build_frame(&builder, &mut psdu)?;
+        Ok(self.encode_spinel_set(SpinelProp::StreamRaw, &psdu[..len]))
+    }
+
+    #[inline(never)]
+    pub(in crate::host) fn build_beacon_spinel(
+        &mut self,
+        beacon: &ZigbeeBeaconPayload,
+        now_us: u64,
+    ) -> Result<Vec<u8>, HostError> {
+        let zigbee_payload = encode_zigbee_beacon_payload(beacon);
+        let assoc_permit = self.is_permit_join_open(now_us);
+        // Superframe Spec: BO=15, SO=15, FinalCAP=15, PAN Coordinator=1 (bit 14), AssocPermit (bit 15)
+        let superframe: u16 = 0x0FFF | (1 << 14) | ((assoc_permit as u16) << 15);
+
+        let mut mac_payload = [0u8; 19];
+        mac_payload[0..2].copy_from_slice(&superframe.to_le_bytes());
+        mac_payload[2] = 0x00; // GTS spec
+        mac_payload[3] = 0x00; // Pending address spec
+        mac_payload[4..19].copy_from_slice(&zigbee_payload);
+
+        let builder = FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::Beacon,
+                security_enabled: false,
+                frame_pending: false,
+                ack_request: false,
+                pan_id_compression: false,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::None,
+                frame_version: FrameVersion::Ieee2003,
+                src_addr_mode: AddrMode::Short,
+            },
+            seq_num: Some(self.alloc_mac_seq()),
+            dst_pan_id: None,
+            dst_addr: Addr::None,
+            src_pan_id: Some(self.config.pan_id),
+            src_addr: Addr::Short(COORDINATOR_SHORT_ADDR),
+            aux_security: None,
+            header_ies: &[],
+            payload: &mac_payload,
+        };
+        let mut psdu = [0u8; MAX_PSDU_LEN];
+        let len = build_frame(&builder, &mut psdu)?;
+        Ok(self.encode_spinel_set(SpinelProp::StreamRaw, &psdu[..len]))
+    }
+}

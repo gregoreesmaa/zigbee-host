@@ -1,0 +1,1065 @@
+//! Zigbee PRO Network Layer (NWK) (`05-3474-23` §3.2–3.4):
+//! - NWK RX decryption, replay checking, multi-hop forwarding, and NWK command dispatch.
+//! - `NWK Leave`, secured and unsecured (Trust Center) `Rejoin Request` / `Rejoin Response`.
+//! - Outbound NWK data & command Spinel frame builders.
+//! - Submodules: `routing` (§3.6.3), `broadcast` (§3.6.5), `child_aging` (§3.6.11).
+
+pub(in crate::host) mod broadcast;
+pub(in crate::host) mod child_aging;
+pub(in crate::host) mod routing;
+
+use alloc::vec::Vec;
+
+use ieee802154_core::frame::{Addr, FrameError, FrameType, ParsedFrame, MAX_PSDU_LEN};
+
+use self::routing::lqi_to_link_cost;
+use super::ch4_security::DIAG_DEV_LEAVE;
+use super::{
+    HostError, HostEvent, RxApsMeta, ZigbeeHost, COORDINATOR_SHORT_ADDR, DEV_FLAG_HAS_NWK_FC,
+    DEV_FLAG_SENT_EXT_NONCE, MAC_ASSOC_STATUS_PAN_ACCESS_DENIED, MAC_ASSOC_STATUS_PAN_AT_CAPACITY,
+    MAC_ASSOC_STATUS_SUCCESS, MAC_BROADCAST_ADDR, MAX_PENDING_REJOIN_SLEEPY,
+    PENDING_REJOIN_SLEEPY_TTL_US, UNSECURED_REJOIN_COOLDOWN_CAP,
+    UNSECURED_REJOIN_GLOBAL_MAX_PER_SEC, UNSECURED_REJOIN_GLOBAL_WINDOW_US,
+    UNSECURED_REJOIN_PER_IEEE_COOLDOWN_US,
+};
+use crate::aps_zcl::{
+    build_transport_key_aps, build_transport_key_aps_with_cipher, TransportKeyCommand,
+};
+use crate::nwk::{
+    build_network_status_cmd, build_rejoin_response_cmd, decrypt_nwk_frame_into,
+    encrypt_nwk_frame_into, encrypt_nwk_frame_with_relays_parts_into, parse_leave_cmd,
+    parse_rejoin_request_cmd, DeviceType, NeighborEntry, NetworkStatusCmd, NwkAuxSecHeader,
+    NwkDiscoverRoute, NwkError, NwkFrameControl, NwkFrameType, NwkHeader, RejoinResponseCmd,
+    SourceRouteSubframe, ZigbeeKeyType, NWK_CMD_END_DEVICE_TIMEOUT_REQ, NWK_CMD_LEAVE,
+    NWK_CMD_LINK_STATUS, NWK_CMD_NETWORK_STATUS, NWK_CMD_REJOIN_REQUEST, NWK_CMD_ROUTE_RECORD,
+    NWK_CMD_ROUTE_REQUEST, NWK_STATUS_NO_ROUTE_AVAILABLE,
+};
+
+impl ZigbeeHost {
+    /// Process an incoming IEEE 802.15.4 Data frame carrying a Zigbee PRO NWK frame
+    /// (`05-3474-23` §3.2–3.4), dispatching NWK commands or handing off to APS (`ch2_aps`).
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::host) fn handle_nwk_data_frame_rx(
+        &mut self,
+        mac: &ParsedFrame<'_>,
+        rx_lqi: Option<u8>,
+        incoming_cost: u8,
+        lqi: u8,
+        now_us: u64,
+        capture_meta: bool,
+        raw_zcl_only: bool,
+    ) -> Result<(HostEvent, Option<RxApsMeta>), HostError> {
+        if mac.prefix.dst_pan_id != Some(self.config.pan_id) {
+            return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
+        }
+        if !matches!(
+            mac.prefix.dst_addr,
+            Addr::Short(COORDINATOR_SHORT_ADDR) | Addr::Short(MAC_BROADCAST_ADDR)
+        ) && mac.prefix.dst_addr != Addr::Extended(self.config.ext_addr)
+        {
+            return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
+        }
+        // Fast pre-decrypt drop of echoed coordinator NWK broadcasts/frames:
+        // NWK FCF bit 9 = security enabled, bytes 4..6 = nwk_src_addr.
+        if mac.payload.len() >= 8 {
+            let nwk_fcf = u16::from_le_bytes([mac.payload[0], mac.payload[1]]);
+            let nwk_src = u16::from_le_bytes([mac.payload[4], mac.payload[5]]);
+            if (nwk_fcf & (1 << 9)) != 0 && nwk_src == COORDINATOR_SHORT_ADDR {
+                return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
+            }
+        }
+        let fallback_ieee = match mac.prefix.src_addr {
+            Addr::Extended(e) => Some(e),
+            Addr::Short(s) => self.short_to_ieee.get(&s).copied(),
+            Addr::None => None,
+        };
+        let mut plaintext = [0u8; MAX_PSDU_LEN];
+        let (nwk_header, aux_sec, payload_len) =
+            decrypt_nwk_frame_into(mac.payload, &self.nwk_cipher, fallback_ieee, &mut plaintext)?;
+        let nwk_payload = &plaintext[..payload_len];
+
+        if !nwk_header.frame_ctrl.security {
+            // EDGE-CASE: COTS Trust Center Rejoin sends unsecured NWK Rejoin Request
+            // (0x06) without NWK-layer security so a device that lost or rotated its
+            // NWK key can recover it via APS-encrypted Transport-Key. Reject every other
+            // unsecured NWK frame immediately with SecurityNotEnabled.
+            if nwk_header.frame_ctrl.frame_type == NwkFrameType::Command
+                && nwk_payload.first() == Some(&NWK_CMD_REJOIN_REQUEST)
+            {
+                return self.handle_unsecured_nwk_rejoin_request_rx(
+                    &nwk_header,
+                    mac.prefix.src_addr,
+                    fallback_ieee,
+                    nwk_payload,
+                    incoming_cost,
+                    lqi,
+                    now_us,
+                );
+            }
+            return Err(HostError::Nwk(NwkError::SecurityNotEnabled));
+        }
+        let aux = aux_sec.ok_or(HostError::Nwk(NwkError::SecurityNotEnabled))?;
+        if aux.key_type != ZigbeeKeyType::NetworkKey {
+            return Err(HostError::Nwk(NwkError::InvalidKeyType(aux.key_type as u8)));
+        }
+        if aux.key_seq_num != Some(self.config.network_key_seq_num) {
+            return Err(HostError::Nwk(NwkError::InvalidKeySeqNum(
+                aux.key_seq_num.unwrap_or(0),
+            )));
+        }
+        let auth_src_ieee = aux
+            .source_ieee
+            .or(fallback_ieee)
+            .or(nwk_header.src_ieee)
+            .ok_or(HostError::Nwk(NwkError::MissingSourceIeee))?;
+        if auth_src_ieee == self.config.ext_addr {
+            return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
+        }
+        let Some(rec) = self.ensure_device_entry_mut(auth_src_ieee) else {
+            return Err(HostError::Nwk(NwkError::ReplayDetected));
+        };
+        let had_fc = rec.has_nwk_fc();
+        let prev_fc = rec.incoming_nwk_fc;
+        if had_fc && aux.frame_counter <= prev_fc {
+            // Zigbee PRO §4.3.1.2 & AES-CCM* nonce uniqueness: enforce strict
+            // monotonicity under the same key sequence number (reject u32::MAX -> 0 wrap).
+            return Err(HostError::Nwk(NwkError::ReplayDetected));
+        }
+        rec.incoming_nwk_fc = aux.frame_counter;
+        rec.flags |= DEV_FLAG_HAS_NWK_FC;
+        if !had_fc || (aux.frame_counter >> 6) != (prev_fc >> 6) {
+            self.rx_fc_dirty = true;
+        }
+
+        let src_addr = nwk_header.src_addr;
+        if nwk_header.dst_addr != COORDINATOR_SHORT_ADDR && nwk_header.dst_addr < 0xFFF8 {
+            if nwk_header.radius > 1 {
+                let fwd_target: Option<(u16, Option<SourceRouteSubframe>)> =
+                    if self.neighbors.get(nwk_header.dst_addr).is_some() {
+                        Some((nwk_header.dst_addr, None))
+                    } else if let Some(sr) = nwk_header.source_route.as_ref().filter(|sr| {
+                        !sr.relays.is_empty() && usize::from(sr.relay_index) < sr.relays.len()
+                    }) {
+                        if sr.relay_index == 0 {
+                            Some((nwk_header.dst_addr, None))
+                        } else {
+                            let mut sr = sr.clone();
+                            sr.relay_index -= 1;
+                            let mac_dst = sr.relays[usize::from(sr.relay_index)];
+                            Some((mac_dst, Some(sr)))
+                        }
+                    } else if let Some(relays) = self
+                        .source_routes
+                        .get_relays(nwk_header.dst_addr)
+                        .filter(|r| !r.is_empty())
+                    {
+                        let mac_dst = relays[relays.len() - 1];
+                        let sr = SourceRouteSubframe {
+                            relay_index: (relays.len() - 1) as u8,
+                            relays: relays.to_vec(),
+                        };
+                        Some((mac_dst, Some(sr)))
+                    } else {
+                        None
+                    };
+                let fwd_target = fwd_target
+                    .filter(|&(mac_dst, _)| mac_dst != COORDINATOR_SHORT_ADDR && mac_dst < 0xFFF8);
+                if let Some((mac_dst, fwd_sr)) = fwd_target {
+                    let nwk_fc = self.alloc_nwk_frame_counter()?;
+                    let mut fwd_hdr = nwk_header;
+                    fwd_hdr.radius -= 1;
+                    fwd_hdr.frame_ctrl.source_route = fwd_sr.is_some();
+                    if fwd_hdr.frame_ctrl.source_route {
+                        fwd_hdr.frame_ctrl.discover_route = NwkDiscoverRoute::Suppress;
+                    }
+                    fwd_hdr.source_route = fwd_sr;
+                    let fwd_aux = NwkAuxSecHeader::network_key(
+                        nwk_fc,
+                        self.config.ext_addr,
+                        self.config.network_key_seq_num,
+                    );
+                    let mut nwk_buf = [0u8; MAX_PSDU_LEN];
+                    if let Ok(nwk_len) = encrypt_nwk_frame_into(
+                        &fwd_hdr,
+                        &fwd_aux,
+                        nwk_payload,
+                        &self.nwk_cipher,
+                        &mut nwk_buf,
+                    ) {
+                        if let Ok(frame) =
+                            self.wrap_mac_data_spinel(mac_dst, true, &nwk_buf[..nwk_len])
+                        {
+                            self.mark_sent_ext_nonce_short(mac_dst);
+                            self.enqueue_reply_spinel(mac_dst, frame, now_us);
+                        }
+                    }
+                    return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
+                }
+            }
+            let is_net_status = nwk_header.frame_ctrl.frame_type == NwkFrameType::Command
+                && nwk_payload.first() == Some(&NWK_CMD_NETWORK_STATUS);
+            if !is_net_status
+                && nwk_header.radius > 1
+                && src_addr != COORDINATOR_SHORT_ADDR
+                && src_addr < 0xFFF8
+            {
+                let status_bytes = build_network_status_cmd(&NetworkStatusCmd {
+                    status_code: NWK_STATUS_NO_ROUTE_AVAILABLE,
+                    target_addr: nwk_header.dst_addr,
+                });
+                let mac_dst = match mac.prefix.src_addr {
+                    Addr::Short(s) => s,
+                    _ => src_addr,
+                };
+                if mac_dst != COORDINATOR_SHORT_ADDR && mac_dst < 0xFFF8 {
+                    if let Ok(frame) =
+                        self.build_encrypted_nwk_command_spinel(src_addr, mac_dst, &status_bytes)
+                    {
+                        self.enqueue_reply_spinel(mac_dst, frame, now_us);
+                    }
+                }
+            }
+            return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
+        }
+        if let (Addr::Short(mac_src), Some(aux_ieee)) = (mac.prefix.src_addr, aux.source_ieee) {
+            if mac_src == src_addr
+                && mac_src != COORDINATOR_SHORT_ADDR
+                && mac_src < 0xFFF8
+                && fallback_ieee != Some(aux_ieee)
+            {
+                self.bind_short_to_ieee(mac_src, aux_ieee);
+            }
+        }
+        if src_addr != COORDINATOR_SHORT_ADDR && src_addr < 0xFFF8 {
+            if let Some(nwk_ieee) = nwk_header.src_ieee {
+                if mac.prefix.src_addr != Addr::Short(src_addr) || nwk_ieee == auth_src_ieee {
+                    self.bind_short_to_ieee(src_addr, nwk_ieee);
+                }
+            }
+            if mac.prefix.src_addr == Addr::Short(src_addr)
+                && self.neighbors.get(src_addr).is_some()
+            {
+                self.neighbors.touch_with_lqi(
+                    src_addr,
+                    now_us,
+                    rx_lqi.map(|l| (lqi_to_link_cost(l), l)),
+                );
+            }
+            // EDGE-CASE: Fallback source-route seeding from mac.src_short on routed
+            // incoming frames when no explicit Route Record has been received yet.
+            // Skip for NWK_CMD_ROUTE_RECORD so we don't pollute the backup route cache
+            // with a 1-hop stub right before inserting the explicit full relay path.
+            let is_route_record = nwk_header.frame_ctrl.frame_type == NwkFrameType::Command
+                && nwk_payload.first() == Some(&NWK_CMD_ROUTE_RECORD);
+            if !is_route_record && nwk_header.dst_addr == COORDINATOR_SHORT_ADDR {
+                if let Addr::Short(mac_src) = mac.prefix.src_addr {
+                    if mac_src != src_addr
+                        && mac_src != COORDINATOR_SHORT_ADDR
+                        && mac_src < 0xFFF8
+                        && self.neighbors.get(src_addr).is_none()
+                        && self.source_routes.get_relays(src_addr).is_none()
+                    {
+                        self.source_routes
+                            .insert_slice(src_addr, &[mac_src], now_us);
+                    }
+                }
+            }
+        }
+
+        if nwk_header.frame_ctrl.frame_type == NwkFrameType::Command {
+            let cmd_id = *nwk_payload.first().ok_or(NwkError::TooShort)?;
+            match cmd_id {
+                NWK_CMD_ROUTE_RECORD => {
+                    self.handle_nwk_route_record_rx(src_addr, nwk_payload, now_us)?;
+                }
+                NWK_CMD_ROUTE_REQUEST => {
+                    self.handle_nwk_route_request_rx(
+                        src_addr,
+                        mac.prefix.src_addr,
+                        nwk_payload,
+                        incoming_cost,
+                        now_us,
+                    )?;
+                }
+                NWK_CMD_NETWORK_STATUS => {
+                    self.handle_nwk_network_status_rx(nwk_payload, now_us)?;
+                }
+                NWK_CMD_LINK_STATUS => {
+                    self.handle_nwk_link_status_rx(
+                        src_addr,
+                        mac.prefix.src_addr,
+                        nwk_payload,
+                        rx_lqi,
+                        incoming_cost,
+                        lqi,
+                        now_us,
+                    )?;
+                }
+                NWK_CMD_END_DEVICE_TIMEOUT_REQ => {
+                    if let Some(res) = self.handle_nwk_end_device_timeout_req_rx(
+                        &nwk_header,
+                        mac.prefix.src_addr,
+                        &aux,
+                        auth_src_ieee,
+                        nwk_payload,
+                        rx_lqi,
+                        incoming_cost,
+                        lqi,
+                        now_us,
+                    )? {
+                        return Ok(res);
+                    }
+                }
+                NWK_CMD_REJOIN_REQUEST => {
+                    return self.handle_secured_nwk_rejoin_request_rx(
+                        &nwk_header,
+                        mac.prefix.src_addr,
+                        &aux,
+                        auth_src_ieee,
+                        nwk_payload,
+                        incoming_cost,
+                        lqi,
+                        now_us,
+                    );
+                }
+                NWK_CMD_LEAVE => {
+                    return self.handle_nwk_leave_rx(
+                        &nwk_header,
+                        mac.prefix.src_addr,
+                        &aux,
+                        auth_src_ieee,
+                        nwk_payload,
+                        now_us,
+                    );
+                }
+                _ => {}
+            }
+            return Ok((HostEvent::NwkCommand { src_addr, cmd_id }, None));
+        }
+
+        self.handle_aps_rx(
+            &nwk_header,
+            mac.prefix.src_addr,
+            &aux,
+            auth_src_ieee,
+            nwk_payload,
+            now_us,
+            incoming_cost,
+            lqi,
+            capture_meta,
+            raw_zcl_only,
+        )
+    }
+
+    /// Handle an unsecured (Trust Center) NWK `Rejoin Request` (`0x06`) per `05-3474-23` §3.6.1.4.2.
+    #[allow(clippy::too_many_arguments)]
+    fn handle_unsecured_nwk_rejoin_request_rx(
+        &mut self,
+        nwk_header: &NwkHeader,
+        mac_src: Addr,
+        fallback_ieee: Option<u64>,
+        nwk_payload: &[u8],
+        incoming_cost: u8,
+        lqi: u8,
+        now_us: u64,
+    ) -> Result<(HostEvent, Option<RxApsMeta>), HostError> {
+        let req = parse_rejoin_request_cmd(nwk_payload)?;
+        let src_addr = nwk_header.src_addr;
+        let device_ieee = nwk_header
+            .src_ieee
+            .or(fallback_ieee)
+            .ok_or(HostError::Nwk(NwkError::MissingSourceIeee))?;
+        if device_ieee == self.config.ext_addr || device_ieee == 0 || device_ieee == u64::MAX {
+            return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
+        }
+        // Per-IEEE 5 s cooldown and global 4/s rate limit on unsecured NWK Rejoin
+        // Requests BEFORE allocating aps_frame_counter or transmitting responses.
+        if let Some(&last_us) = self.unsecured_rejoin_last_us.get(&device_ieee) {
+            if now_us.saturating_sub(last_us) < UNSECURED_REJOIN_PER_IEEE_COOLDOWN_US {
+                return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
+            }
+        }
+        if self.unsecured_rejoin_window_count > 0
+            && now_us.saturating_sub(self.unsecured_rejoin_window_start_us)
+                < UNSECURED_REJOIN_GLOBAL_WINDOW_US
+        {
+            if self.unsecured_rejoin_window_count >= UNSECURED_REJOIN_GLOBAL_MAX_PER_SEC {
+                return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
+            }
+        } else {
+            self.unsecured_rejoin_window_start_us = now_us;
+            self.unsecured_rejoin_window_count = 0;
+        }
+        if !self.unsecured_rejoin_last_us.contains_key(&device_ieee)
+            && self.unsecured_rejoin_last_us.len() >= UNSECURED_REJOIN_COOLDOWN_CAP
+        {
+            self.unsecured_rejoin_last_us.retain(|_, &mut ts| {
+                now_us.saturating_sub(ts) < UNSECURED_REJOIN_PER_IEEE_COOLDOWN_US
+            });
+            if self.unsecured_rejoin_last_us.len() >= UNSECURED_REJOIN_COOLDOWN_CAP {
+                if let Some(oldest_ieee) = self
+                    .unsecured_rejoin_last_us
+                    .iter()
+                    .min_by_key(|(_, &ts)| ts)
+                    .map(|(&k, _)| k)
+                {
+                    self.unsecured_rejoin_last_us.remove(&oldest_ieee);
+                }
+            }
+        }
+        self.unsecured_rejoin_last_us.insert(device_ieee, now_us);
+        self.unsecured_rejoin_window_count = self.unsecured_rejoin_window_count.saturating_add(1);
+
+        let is_known = self.device_custom_link_key_ref(device_ieee).is_some();
+        let permit_open = self.is_permit_join_open(now_us);
+        let (assigned_short, status) = if !is_known
+            && (!permit_open || self.join_uses_install_code_key)
+        {
+            // Unknown device (or device without a unique link key) with
+            // Permit-Join closed or install-code-only mode active: deny
+            // without poisoning tables or leaking the Network Key under
+            // public ZigBeeAlliance09.
+            (MAC_BROADCAST_ADDR, MAC_ASSOC_STATUS_PAN_ACCESS_DENIED)
+        } else {
+            let is_ffd = req.is_ffd();
+            let already_end_device_child = self.end_device_children.contains(&device_ieee);
+            if !is_ffd
+                && !already_end_device_child
+                && self.end_device_children.len()
+                    >= usize::from(self.config.max_end_device_children)
+            {
+                (MAC_BROADCAST_ADDR, MAC_ASSOC_STATUS_PAN_AT_CAPACITY)
+            } else {
+                let candidate = self
+                    .ieee_to_short(device_ieee)
+                    .filter(|&s| s != COORDINATOR_SHORT_ADDR && s < 0xFFF8)
+                    .or_else(|| {
+                        (src_addr != COORDINATOR_SHORT_ADDR
+                            && src_addr < 0xFFF8
+                            && self
+                                .short_to_ieee
+                                .get(&src_addr)
+                                .is_none_or(|&i| i == device_ieee))
+                        .then_some(src_addr)
+                    })
+                    .or_else(|| self.alloc_router_short_addr());
+                if let Some(short_addr) = candidate {
+                    // Unauthenticated Rejoin Request: do NOT wipe incoming_frame_counters,
+                    // source_routes, aps_dup_table, or overwrite neighbors!
+                    if !self.bind_short_to_ieee(short_addr, device_ieee) {
+                        (MAC_BROADCAST_ADDR, MAC_ASSOC_STATUS_PAN_AT_CAPACITY)
+                    } else {
+                        if let Some(rec) = self.devices.get_mut(&device_ieee) {
+                            rec.flags &= !DEV_FLAG_SENT_EXT_NONCE;
+                        }
+                        // Do NOT mutate end_device_children or sleepy_neighbors for
+                        // already-known devices; only record child/sleepy state for
+                        // brand-new joins when Permit-Join is open.
+                        if !is_known && permit_open {
+                            let rx_on_when_idle = (req.capability & (1 << 3)) != 0;
+                            let mut child_state_changed = false;
+                            if is_ffd {
+                                child_state_changed |= self.remove_end_device_child(device_ieee);
+                                child_state_changed |= self.sleepy_neighbors.remove(&short_addr);
+                                child_state_changed |=
+                                    self.end_device_timeouts.remove(&short_addr).is_some();
+                            } else {
+                                child_state_changed |= self.add_end_device_child(device_ieee);
+                                child_state_changed |=
+                                    self.set_neighbor_rx_on_when_idle(short_addr, rx_on_when_idle);
+                                self.upsert_neighbor(NeighborEntry {
+                                    short_addr,
+                                    ext_addr: Some(device_ieee),
+                                    device_type: DeviceType::EndDevice,
+                                    incoming_cost,
+                                    outgoing_cost: 1,
+                                    age: 0,
+                                    lqi,
+                                    last_seen_us: now_us,
+                                });
+                            }
+                            if child_state_changed {
+                                self.addr_table_dirty = true;
+                            }
+                        }
+                        (short_addr, MAC_ASSOC_STATUS_SUCCESS)
+                    }
+                } else {
+                    (MAC_BROADCAST_ADDR, MAC_ASSOC_STATUS_PAN_AT_CAPACITY)
+                }
+            }
+        };
+        let rsp_bytes = build_rejoin_response_cmd(&RejoinResponseCmd {
+            network_addr: assigned_short,
+            status,
+        });
+        let nwk_dst = if src_addr != COORDINATOR_SHORT_ADDR && src_addr < 0xFFF8 {
+            src_addr
+        } else {
+            assigned_short
+        };
+        let mac_dst = match mac_src {
+            Addr::Short(s) => s,
+            _ => nwk_dst,
+        };
+        let sleepy_rejoin = status == MAC_ASSOC_STATUS_SUCCESS && (req.capability & (1 << 3)) == 0;
+        if sleepy_rejoin {
+            if !self.end_device_children.contains(&device_ieee)
+                && !self
+                    .neighbors
+                    .get(assigned_short)
+                    .is_some_and(|n| n.device_type == DeviceType::Router)
+            {
+                self.record_pending_rejoin_sleepy(device_ieee, now_us);
+            }
+        } else if status == MAC_ASSOC_STATUS_SUCCESS {
+            self.pending_rejoin_sleepy.remove(&device_ieee);
+        }
+        if mac_dst != COORDINATOR_SHORT_ADDR && mac_dst < 0xFFF8 {
+            if let Ok(frame) = self.build_unsecured_nwk_rejoin_response_spinel(
+                nwk_dst,
+                mac_dst,
+                device_ieee,
+                &rsp_bytes,
+            ) {
+                if status == MAC_ASSOC_STATUS_SUCCESS {
+                    self.mark_sent_ext_nonce_ieee(device_ieee);
+                    let removed_indirect = self.indirect_tx_queue.remove(&device_ieee).is_some();
+                    if removed_indirect && self.indirect_tx_queue.is_empty() {
+                        self.next_indirect_tx_expiry_us = u64::MAX;
+                    }
+                    if removed_indirect
+                        && !sleepy_rejoin
+                        && !self.is_sleepy_direct_neighbor(assigned_short)
+                    {
+                        for frame in self.build_src_match_remove_frames(device_ieee) {
+                            self.immediate_tx.push_back(frame);
+                        }
+                    }
+                    for frame in self.remove_rejoin_poll_aliases_for_ieee(device_ieee) {
+                        self.immediate_tx.push_back(frame);
+                    }
+                }
+                if sleepy_rejoin {
+                    self.enqueue_indirect_spinel_for_ieee(device_ieee, frame, now_us);
+                    if mac_dst != assigned_short && self.indirect_tx_len(device_ieee) > 0 {
+                        self.register_rejoin_poll_alias(mac_dst, device_ieee);
+                    }
+                } else {
+                    let reply_dst = if status == MAC_ASSOC_STATUS_SUCCESS {
+                        assigned_short
+                    } else {
+                        mac_dst
+                    };
+                    self.enqueue_reply_spinel(reply_dst, frame, now_us);
+                    if status == MAC_ASSOC_STATUS_SUCCESS
+                        && mac_dst != assigned_short
+                        && self.indirect_tx_len(device_ieee) > 0
+                    {
+                        self.register_rejoin_poll_alias(mac_dst, device_ieee);
+                    }
+                }
+            }
+        }
+        if status == MAC_ASSOC_STATUS_SUCCESS {
+            let aps_fc = self.alloc_aps_frame_counter()?;
+            let cmd = TransportKeyCommand {
+                network_key: self.config.network_key,
+                key_seq_num: self.config.network_key_seq_num,
+                dst_ieee: device_ieee,
+                src_ieee: self.config.ext_addr,
+            };
+            let aps_cnt = self.shaper.alloc_aps_counter();
+            let aps_res = if let Some(custom_key) = self.device_custom_link_key_ref(device_ieee) {
+                build_transport_key_aps(&cmd, aps_cnt, aps_fc, custom_key)
+            } else {
+                build_transport_key_aps_with_cipher(
+                    &cmd,
+                    aps_cnt,
+                    aps_fc,
+                    &self.well_known_ktk_cipher,
+                )
+            };
+            if let Ok(aps_bytes) = aps_res {
+                if let Ok(tk_frame) =
+                    self.wrap_transport_key_spinel(assigned_short, device_ieee, &aps_bytes)
+                {
+                    if sleepy_rejoin {
+                        self.enqueue_indirect_or_immediate_for_ieee(
+                            device_ieee,
+                            assigned_short,
+                            tk_frame,
+                            now_us,
+                        );
+                    } else {
+                        self.enqueue_reply_spinel(assigned_short, tk_frame, now_us);
+                    }
+                }
+            }
+        }
+        return Ok((
+            HostEvent::RejoinResponded {
+                device_ieee,
+                assigned_short,
+                status,
+            },
+            None,
+        ));
+    }
+
+    /// Handle a NWK-secured `Rejoin Request` (`0x06`) per `05-3474-23` §3.6.1.4.2.
+    #[allow(clippy::too_many_arguments)]
+    fn handle_secured_nwk_rejoin_request_rx(
+        &mut self,
+        nwk_header: &NwkHeader,
+        mac_src: Addr,
+        aux: &NwkAuxSecHeader,
+        auth_src_ieee: u64,
+        nwk_payload: &[u8],
+        incoming_cost: u8,
+        lqi: u8,
+        now_us: u64,
+    ) -> Result<(HostEvent, Option<RxApsMeta>), HostError> {
+        let src_addr = nwk_header.src_addr;
+        let cmd_id = NWK_CMD_REJOIN_REQUEST;
+        let req = parse_rejoin_request_cmd(nwk_payload)?;
+        let device_ieee = nwk_header
+            .src_ieee
+            .or(aux.source_ieee)
+            .or_else(|| self.short_to_ieee.get(&src_addr).copied())
+            .unwrap_or(auth_src_ieee);
+        let is_direct_hop =
+            mac_src == Addr::Short(src_addr) || mac_src == Addr::Extended(device_ieee);
+        if !is_direct_hop || device_ieee != auth_src_ieee {
+            return Ok((HostEvent::NwkCommand { src_addr, cmd_id }, None));
+        }
+        let is_ffd = req.is_ffd();
+        let already_end_device_child = self.end_device_children.contains(&device_ieee);
+        let (assigned_short, status) = if !is_ffd
+            && !already_end_device_child
+            && self.end_device_children.len() >= usize::from(self.config.max_end_device_children)
+        {
+            (MAC_BROADCAST_ADDR, MAC_ASSOC_STATUS_PAN_AT_CAPACITY)
+        } else {
+            let candidate = self
+                .ieee_to_short(device_ieee)
+                .filter(|&s| s != COORDINATOR_SHORT_ADDR && s < 0xFFF8)
+                .or_else(|| {
+                    (src_addr != COORDINATOR_SHORT_ADDR
+                        && src_addr < 0xFFF8
+                        && self
+                            .short_to_ieee
+                            .get(&src_addr)
+                            .is_none_or(|&i| i == device_ieee))
+                    .then_some(src_addr)
+                })
+                .or_else(|| self.alloc_router_short_addr());
+            if let Some(short_addr) = candidate {
+                if !self.bind_short_to_ieee(short_addr, device_ieee) {
+                    (MAC_BROADCAST_ADDR, MAC_ASSOC_STATUS_PAN_AT_CAPACITY)
+                } else {
+                    self.pending_rejoin_sleepy.remove(&device_ieee);
+                    self.source_routes.remove(short_addr);
+                    let rx_on_when_idle = (req.capability & (1 << 3)) != 0;
+                    let mut child_state_changed = false;
+                    let dev_type = if is_ffd {
+                        child_state_changed |= self.remove_end_device_child(device_ieee);
+                        child_state_changed |= self.sleepy_neighbors.remove(&short_addr);
+                        child_state_changed |=
+                            self.end_device_timeouts.remove(&short_addr).is_some();
+                        DeviceType::Router
+                    } else {
+                        child_state_changed |= self.add_end_device_child(device_ieee);
+                        child_state_changed |=
+                            self.set_neighbor_rx_on_when_idle(short_addr, rx_on_when_idle);
+                        DeviceType::EndDevice
+                    };
+                    if child_state_changed {
+                        self.addr_table_dirty = true;
+                    }
+                    self.upsert_neighbor(NeighborEntry {
+                        short_addr,
+                        ext_addr: Some(device_ieee),
+                        device_type: dev_type,
+                        incoming_cost,
+                        outgoing_cost: 1,
+                        age: 0,
+                        lqi,
+                        last_seen_us: now_us,
+                    });
+                    (short_addr, MAC_ASSOC_STATUS_SUCCESS)
+                }
+            } else {
+                (MAC_BROADCAST_ADDR, MAC_ASSOC_STATUS_PAN_AT_CAPACITY)
+            }
+        };
+        let rsp_bytes = build_rejoin_response_cmd(&RejoinResponseCmd {
+            network_addr: assigned_short,
+            status,
+        });
+        let nwk_dst = if src_addr != COORDINATOR_SHORT_ADDR && src_addr < 0xFFF8 {
+            src_addr
+        } else {
+            assigned_short
+        };
+        let mac_dst = match mac_src {
+            Addr::Short(s) => s,
+            _ => nwk_dst,
+        };
+        if mac_dst != COORDINATOR_SHORT_ADDR && mac_dst < 0xFFF8 {
+            if let Ok(frame) = self.build_encrypted_nwk_rejoin_response_spinel(
+                nwk_dst,
+                mac_dst,
+                device_ieee,
+                &rsp_bytes,
+            ) {
+                if status == MAC_ASSOC_STATUS_SUCCESS {
+                    self.mark_sent_ext_nonce_ieee(device_ieee);
+                    let removed_indirect = self.indirect_tx_queue.remove(&device_ieee).is_some();
+                    if removed_indirect && self.indirect_tx_queue.is_empty() {
+                        self.next_indirect_tx_expiry_us = u64::MAX;
+                    }
+                    if removed_indirect && !self.is_sleepy_direct_neighbor(assigned_short) {
+                        for frame in self.build_src_match_remove_frames(device_ieee) {
+                            self.immediate_tx.push_back(frame);
+                        }
+                    }
+                    for frame in self.remove_rejoin_poll_aliases_for_ieee(device_ieee) {
+                        self.immediate_tx.push_back(frame);
+                    }
+                }
+                let reply_dst = if status == MAC_ASSOC_STATUS_SUCCESS {
+                    assigned_short
+                } else {
+                    mac_dst
+                };
+                self.enqueue_reply_spinel(reply_dst, frame, now_us);
+                if status == MAC_ASSOC_STATUS_SUCCESS
+                    && mac_dst != assigned_short
+                    && self.indirect_tx_len(device_ieee) > 0
+                {
+                    self.register_rejoin_poll_alias(mac_dst, device_ieee);
+                }
+            }
+        }
+        return Ok((
+            HostEvent::RejoinResponded {
+                device_ieee,
+                assigned_short,
+                status,
+            },
+            None,
+        ));
+    }
+
+    /// Handle an incoming NWK `Leave` (`0x04`) indication per `05-3474-23` §3.4.4.
+    fn handle_nwk_leave_rx(
+        &mut self,
+        nwk_header: &NwkHeader,
+        mac_src: Addr,
+        aux: &NwkAuxSecHeader,
+        auth_src_ieee: u64,
+        nwk_payload: &[u8],
+        now_us: u64,
+    ) -> Result<(HostEvent, Option<RxApsMeta>), HostError> {
+        let src_addr = nwk_header.src_addr;
+        let cmd_id = NWK_CMD_LEAVE;
+        let leave = parse_leave_cmd(nwk_payload)?;
+        if leave.request {
+            return Ok((HostEvent::NwkCommand { src_addr, cmd_id }, None));
+        }
+        let device_ieee = nwk_header
+            .src_ieee
+            .or_else(|| self.short_to_ieee.get(&src_addr).copied())
+            .or(aux.source_ieee)
+            .unwrap_or(auth_src_ieee);
+        let is_direct_hop =
+            mac_src == Addr::Short(src_addr) || mac_src == Addr::Extended(device_ieee);
+        if !is_direct_hop || device_ieee != auth_src_ieee {
+            return Ok((HostEvent::NwkCommand { src_addr, cmd_id }, None));
+        }
+        if !leave.rejoin {
+            self.purge_device_state(src_addr, device_ieee);
+        } else {
+            self.source_routes.remove(src_addr);
+        }
+        self.record_tclk_diag(
+            DIAG_DEV_LEAVE,
+            u8::from(leave.rejoin),
+            src_addr,
+            (device_ieee & 0xFFFF) as u16,
+            now_us,
+        );
+        return Ok((
+            HostEvent::DeviceLeft {
+                short_addr: src_addr,
+                ieee: device_ieee,
+                rejoin: leave.rejoin,
+            },
+            None,
+        ));
+    }
+
+    pub(in crate::host) fn record_pending_rejoin_sleepy(&mut self, device_ieee: u64, now_us: u64) {
+        if !self.pending_rejoin_sleepy.contains_key(&device_ieee)
+            && self.pending_rejoin_sleepy.len() >= MAX_PENDING_REJOIN_SLEEPY
+        {
+            self.pending_rejoin_sleepy
+                .retain(|_, &mut ts| now_us.saturating_sub(ts) <= PENDING_REJOIN_SLEEPY_TTL_US);
+            if self.pending_rejoin_sleepy.len() >= MAX_PENDING_REJOIN_SLEEPY {
+                if let Some((&oldest_ieee, _)) = self
+                    .pending_rejoin_sleepy
+                    .iter()
+                    .min_by_key(|&(&ieee, &ts)| (ts, ieee))
+                {
+                    self.pending_rejoin_sleepy.remove(&oldest_ieee);
+                }
+            }
+        }
+        self.pending_rejoin_sleepy.insert(device_ieee, now_us);
+    }
+
+    pub(in crate::host) fn build_encrypted_nwk_data_spinel_into(
+        &mut self,
+        nwk_dst: u16,
+        is_unicast: bool,
+        aps_payload: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, HostError> {
+        self.build_encrypted_nwk_data_spinel_with_ieee_into(
+            nwk_dst,
+            None,
+            None,
+            is_unicast,
+            aps_payload,
+            out,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::host) fn build_encrypted_nwk_data_spinel_with_ieee_into(
+        &mut self,
+        nwk_dst: u16,
+        dst_ieee: Option<u64>,
+        src_ieee: Option<u64>,
+        is_unicast: bool,
+        aps_payload: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, HostError> {
+        let nwk_seq = self.alloc_nwk_seq();
+        let nwk_fc = self.alloc_nwk_frame_counter()?;
+
+        let sr_relays = if is_unicast {
+            self.source_routes.get_relays(nwk_dst)
+        } else {
+            None
+        };
+        let mut nwk_fcf = NwkFrameControl::data_secured();
+        nwk_fcf.source_route = sr_relays.is_some();
+        nwk_fcf.dst_ieee = dst_ieee.is_some();
+        nwk_fcf.src_ieee = src_ieee.is_some();
+        if !is_unicast || sr_relays.is_some() {
+            nwk_fcf.discover_route = NwkDiscoverRoute::Suppress;
+        }
+
+        let mac_dst = if !is_unicast {
+            MAC_BROADCAST_ADDR
+        } else if let Some(relays) = sr_relays {
+            *relays.last().unwrap_or(&nwk_dst)
+        } else {
+            nwk_dst
+        };
+
+        let nwk_hdr = NwkHeader {
+            frame_ctrl: nwk_fcf,
+            dst_addr: nwk_dst,
+            src_addr: COORDINATOR_SHORT_ADDR,
+            radius: 30,
+            seq_num: nwk_seq,
+            dst_ieee,
+            src_ieee,
+            multicast_ctrl: None,
+            source_route: None,
+        };
+        // EDGE-CASE: Only omit extended_nonce on unicast to an established next-hop
+        // (has_nwk_fc && sent_ext_nonce); initial/unestablished peers always receive the full
+        // 8-byte source_ieee.
+        let use_compact = self.config.compact_unicast_nonce
+            && is_unicast
+            && self.is_established_next_hop(mac_dst);
+        let aux = if use_compact {
+            NwkAuxSecHeader::network_key_compact(
+                nwk_fc,
+                self.config.ext_addr,
+                self.config.network_key_seq_num,
+            )
+        } else {
+            NwkAuxSecHeader::network_key(
+                nwk_fc,
+                self.config.ext_addr,
+                self.config.network_key_seq_num,
+            )
+        };
+        let sr_arg = sr_relays.map(|relays| ((relays.len() - 1) as u8, relays));
+
+        let mut nwk_buf = [0u8; MAX_PSDU_LEN];
+        let nwk_len = encrypt_nwk_frame_with_relays_parts_into(
+            &nwk_hdr,
+            sr_arg,
+            &aux,
+            aps_payload,
+            &[],
+            &self.nwk_cipher,
+            &mut nwk_buf,
+        )?;
+        let total_len =
+            self.wrap_mac_data_spinel_into(mac_dst, is_unicast, &nwk_buf[..nwk_len], out)?;
+        if is_unicast && !use_compact {
+            self.mark_sent_ext_nonce_short(mac_dst);
+        }
+        Ok(total_len)
+    }
+
+    pub(in crate::host) fn build_encrypted_nwk_data_spinel(
+        &mut self,
+        nwk_dst: u16,
+        is_unicast: bool,
+        aps_payload: &[u8],
+    ) -> Result<Vec<u8>, HostError> {
+        let mut buf = [0u8; 3 + MAX_PSDU_LEN];
+        let len =
+            self.build_encrypted_nwk_data_spinel_into(nwk_dst, is_unicast, aps_payload, &mut buf)?;
+        Ok(buf[..len].to_vec())
+    }
+
+    pub(in crate::host) fn build_encrypted_nwk_data_spinel_with_ieee(
+        &mut self,
+        nwk_dst: u16,
+        dst_ieee: Option<u64>,
+        src_ieee: Option<u64>,
+        is_unicast: bool,
+        aps_payload: &[u8],
+    ) -> Result<Vec<u8>, HostError> {
+        let mut buf = [0u8; 3 + MAX_PSDU_LEN];
+        let len = self.build_encrypted_nwk_data_spinel_with_ieee_into(
+            nwk_dst,
+            dst_ieee,
+            src_ieee,
+            is_unicast,
+            aps_payload,
+            &mut buf,
+        )?;
+        Ok(buf[..len].to_vec())
+    }
+
+    #[inline(never)]
+    pub(in crate::host) fn build_unsecured_nwk_rejoin_response_spinel(
+        &mut self,
+        nwk_dst: u16,
+        mac_dst: u16,
+        dst_ieee: u64,
+        nwk_cmd_payload: &[u8],
+    ) -> Result<Vec<u8>, HostError> {
+        let nwk_seq = self.alloc_nwk_seq();
+        let mut nwk_fcf = NwkFrameControl::command_secured();
+        nwk_fcf.security = false;
+        nwk_fcf.dst_ieee = true;
+        nwk_fcf.src_ieee = true;
+        let nwk_hdr = NwkHeader {
+            frame_ctrl: nwk_fcf,
+            dst_addr: nwk_dst,
+            src_addr: COORDINATOR_SHORT_ADDR,
+            radius: 30,
+            seq_num: nwk_seq,
+            dst_ieee: Some(dst_ieee),
+            src_ieee: Some(self.config.ext_addr),
+            multicast_ctrl: None,
+            source_route: None,
+        };
+        let mut nwk_buf = [0u8; MAX_PSDU_LEN];
+        let hdr_len = nwk_hdr.encoded_len();
+        let total = hdr_len + nwk_cmd_payload.len();
+        if total > MAX_PSDU_LEN {
+            return Err(HostError::Frame(FrameError::BufferTooSmall));
+        }
+        nwk_hdr.try_encode_into(&mut nwk_buf[..hdr_len])?;
+        nwk_buf[hdr_len..total].copy_from_slice(nwk_cmd_payload);
+        self.wrap_mac_data_spinel(mac_dst, true, &nwk_buf[..total])
+    }
+
+    #[inline(never)]
+    pub(in crate::host) fn build_encrypted_nwk_rejoin_response_spinel(
+        &mut self,
+        nwk_dst: u16,
+        mac_dst: u16,
+        dst_ieee: u64,
+        nwk_cmd_payload: &[u8],
+    ) -> Result<Vec<u8>, HostError> {
+        let nwk_seq = self.alloc_nwk_seq();
+        let nwk_fc = self.alloc_nwk_frame_counter()?;
+        let mut nwk_fcf = NwkFrameControl::command_secured();
+        nwk_fcf.dst_ieee = true;
+        nwk_fcf.src_ieee = true;
+        let nwk_hdr = NwkHeader {
+            frame_ctrl: nwk_fcf,
+            dst_addr: nwk_dst,
+            src_addr: COORDINATOR_SHORT_ADDR,
+            radius: 30,
+            seq_num: nwk_seq,
+            dst_ieee: Some(dst_ieee),
+            src_ieee: Some(self.config.ext_addr),
+            multicast_ctrl: None,
+            source_route: None,
+        };
+        let aux = NwkAuxSecHeader::network_key(
+            nwk_fc,
+            self.config.ext_addr,
+            self.config.network_key_seq_num,
+        );
+        let mut nwk_buf = [0u8; MAX_PSDU_LEN];
+        let nwk_len = encrypt_nwk_frame_into(
+            &nwk_hdr,
+            &aux,
+            nwk_cmd_payload,
+            &self.nwk_cipher,
+            &mut nwk_buf,
+        )?;
+        self.wrap_mac_data_spinel(mac_dst, true, &nwk_buf[..nwk_len])
+    }
+
+    #[inline(never)]
+    pub(in crate::host) fn build_encrypted_nwk_command_spinel(
+        &mut self,
+        nwk_dst: u16,
+        mac_dst: u16,
+        nwk_cmd_payload: &[u8],
+    ) -> Result<Vec<u8>, HostError> {
+        let nwk_seq = self.alloc_nwk_seq();
+        let nwk_fc = self.alloc_nwk_frame_counter()?;
+        let nwk_hdr = NwkHeader {
+            frame_ctrl: NwkFrameControl::command_secured(),
+            dst_addr: nwk_dst,
+            src_addr: COORDINATOR_SHORT_ADDR,
+            radius: 30,
+            seq_num: nwk_seq,
+            dst_ieee: None,
+            src_ieee: None,
+            multicast_ctrl: None,
+            source_route: None,
+        };
+        let aux = NwkAuxSecHeader::network_key(
+            nwk_fc,
+            self.config.ext_addr,
+            self.config.network_key_seq_num,
+        );
+        let mut nwk_buf = [0u8; MAX_PSDU_LEN];
+        let nwk_len = encrypt_nwk_frame_into(
+            &nwk_hdr,
+            &aux,
+            nwk_cmd_payload,
+            &self.nwk_cipher,
+            &mut nwk_buf,
+        )?;
+        self.wrap_mac_data_spinel(mac_dst, true, &nwk_buf[..nwk_len])
+    }
+}

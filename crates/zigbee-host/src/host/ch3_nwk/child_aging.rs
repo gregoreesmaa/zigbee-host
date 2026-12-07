@@ -1,0 +1,234 @@
+//! Zigbee PRO End Device Child Aging (`05-3474-23` §3.6.11):
+//! - `End_Device_Timeout_Req` / `End_Device_Timeout_Rsp` negotiation.
+//! - Direct child table tracking, sleepy neighbor flags, and roamed-child cleanup.
+
+use ieee802154_core::frame::Addr;
+
+use super::super::{
+    HostError, HostEvent, RxApsMeta, ZigbeeHost, COORDINATOR_SHORT_ADDR,
+    PENDING_REJOIN_SLEEPY_TTL_US,
+};
+use super::routing::lqi_to_link_cost;
+use crate::nwk::{
+    build_end_device_timeout_rsp_cmd, end_device_timeout_secs, parse_end_device_timeout_req_cmd,
+    DeviceType, EndDeviceTimeoutRspCmd, NeighborEntry, NwkAuxSecHeader, NwkHeader,
+    ED_TIMEOUT_PARENT_END_DEVICE_TIMEOUT_REQ_KEEPALIVE, ED_TIMEOUT_PARENT_MAC_DATA_POLL_KEEPALIVE,
+    ED_TIMEOUT_STATUS_INCORRECT_VALUE, ED_TIMEOUT_STATUS_SUCCESS, NWK_CMD_END_DEVICE_TIMEOUT_REQ,
+};
+
+/// Default Zigbee PRO Table 3-54 End Device Timeout duration when not explicitly negotiated
+/// (index `8` = `256` minutes = `15_360` seconds).
+pub(in crate::host) const DEFAULT_END_DEVICE_TIMEOUT_SECS: u64 = 15_360;
+
+impl ZigbeeHost {
+    pub(in crate::host) fn add_end_device_child(&mut self, device_ieee: u64) -> bool {
+        let inserted = if !self.end_device_children.contains(&device_ieee) {
+            self.end_device_children.push(device_ieee);
+            true
+        } else {
+            false
+        };
+        self.current_end_device_children =
+            self.end_device_children.len().min(u8::MAX as usize) as u8;
+        inserted
+    }
+
+    pub(in crate::host) fn remove_end_device_child(&mut self, device_ieee: u64) -> bool {
+        if let Some(pos) = self
+            .end_device_children
+            .iter()
+            .position(|&x| x == device_ieee)
+        {
+            self.end_device_children.swap_remove(pos);
+            self.current_end_device_children =
+                self.end_device_children.len().min(u8::MAX as usize) as u8;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(in crate::host) fn rebase_restored_children(&mut self, now_us: u64) {
+        if !self.restored_children_need_rebase {
+            return;
+        }
+        self.restored_children_need_rebase = false;
+        for i in 0..self.end_device_children.len() {
+            let child_ieee = self.end_device_children[i];
+            if let Some(short_addr) = self.ieee_to_short(child_ieee) {
+                self.neighbors.touch_with_lqi(short_addr, now_us, None);
+            }
+        }
+    }
+
+    /// Return the negotiated Zigbee PRO Table 3-54 End Device Timeout index (`0..=14`) for `short_addr`.
+    pub fn end_device_timeout(&self, short_addr: u16) -> Option<u8> {
+        self.end_device_timeouts.get(&short_addr).copied()
+    }
+
+    /// Return the negotiated End Device Timeout duration in seconds for `short_addr`.
+    pub fn end_device_timeout_secs(&self, short_addr: u16) -> Option<u64> {
+        self.end_device_timeout(short_addr)
+            .and_then(end_device_timeout_secs)
+    }
+
+    /// Record whether direct neighbor `short_addr` keeps its receiver on when idle.
+    /// Returns `true` iff `sleepy_neighbors` membership actually changed.
+    pub fn set_neighbor_rx_on_when_idle(&mut self, short_addr: u16, rx_on_when_idle: bool) -> bool {
+        if rx_on_when_idle {
+            self.sleepy_neighbors.remove(&short_addr)
+        } else {
+            self.sleepy_neighbors.insert(short_addr)
+        }
+    }
+
+    /// Return `true` iff `short_addr` is a direct `EndDevice` neighbor with
+    /// `rx_on_when_idle == false` (no multi-hop source route), eligible for automatic indirect TX
+    /// buffering.
+    pub fn is_sleepy_direct_neighbor(&self, short_addr: u16) -> bool {
+        self.neighbors
+            .get(short_addr)
+            .is_some_and(|n| n.device_type == DeviceType::EndDevice)
+            && self.sleepy_neighbors.contains(&short_addr)
+            && self.source_routes.get_relays(short_addr).is_none()
+    }
+
+    /// Process an incoming APS `Update-Device` (`0x06`) command from `parent_short`.
+    #[inline(never)]
+    /// Clean up coordinator direct-child state when a device joins or rejoins under a remote
+    /// router parent (`parent_short != COORDINATOR_SHORT_ADDR`).
+    pub(in crate::host) fn handle_direct_child_roamed(
+        &mut self,
+        parent_short: u16,
+        device_short: u16,
+        device_ieee: u64,
+    ) {
+        if parent_short == COORDINATOR_SHORT_ADDR {
+            return;
+        }
+        let was_direct_child = self.remove_end_device_child(device_ieee);
+        let mut child_state_changed = was_direct_child;
+        if self.indirect_tx_queue.remove(&device_ieee).is_some() {
+            if self.indirect_tx_queue.is_empty() {
+                self.next_indirect_tx_expiry_us = u64::MAX;
+            }
+            for frame in self.build_src_match_remove_frames(device_ieee) {
+                self.immediate_tx.push_back(frame);
+            }
+        }
+        if device_short != COORDINATOR_SHORT_ADDR && device_short < 0xFFF8 {
+            self.source_routes.remove(device_short);
+            child_state_changed |= self.sleepy_neighbors.remove(&device_short);
+            child_state_changed |= self.end_device_timeouts.remove(&device_short).is_some();
+            if was_direct_child {
+                self.neighbors.remove(device_short);
+                self.neighbor_link_costs.remove(&device_short);
+            }
+        }
+        if child_state_changed {
+            self.addr_table_dirty = true;
+        }
+    }
+
+    /// Handle incoming NWK `End Device Timeout Request` (`0x0B`) per `05-3474-23` §3.6.11.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::host) fn handle_nwk_end_device_timeout_req_rx(
+        &mut self,
+        nwk_header: &NwkHeader,
+        mac_src: Addr,
+        aux: &NwkAuxSecHeader,
+        auth_src_ieee: u64,
+        nwk_payload: &[u8],
+        rx_lqi: Option<u8>,
+        incoming_cost: u8,
+        lqi: u8,
+        now_us: u64,
+    ) -> Result<Option<(HostEvent, Option<RxApsMeta>)>, HostError> {
+        let src_addr = nwk_header.src_addr;
+        let cmd_id = NWK_CMD_END_DEVICE_TIMEOUT_REQ;
+        let req = parse_end_device_timeout_req_cmd(nwk_payload)?;
+        let is_direct_hop = mac_src == Addr::Short(src_addr);
+        let child_ieee = nwk_header
+            .src_ieee
+            .or_else(|| self.short_to_ieee.get(&src_addr).copied())
+            .or(aux.source_ieee);
+        if !is_direct_hop || child_ieee != Some(auth_src_ieee) {
+            return Ok(Some((HostEvent::NwkCommand { src_addr, cmd_id }, None)));
+        }
+        let ieee = auth_src_ieee;
+        let valid_req = req.requested_timeout <= 14 && req.end_device_config == 0;
+        let is_known_router = self
+            .neighbors
+            .get(src_addr)
+            .is_some_and(|n| n.device_type == DeviceType::Router);
+        if valid_req && !is_known_router && src_addr != COORDINATOR_SHORT_ADDR && src_addr < 0xFFF8
+        {
+            let already = self.end_device_children.contains(&ieee);
+            if self.config.max_end_device_children > 0
+                && (already
+                    || self.end_device_children.len()
+                        < usize::from(self.config.max_end_device_children))
+            {
+                self.add_end_device_child(ieee);
+                if self.neighbors.get(src_addr).is_none() {
+                    self.upsert_neighbor(NeighborEntry {
+                        short_addr: src_addr,
+                        ext_addr: Some(ieee),
+                        device_type: DeviceType::EndDevice,
+                        incoming_cost,
+                        outgoing_cost: 1,
+                        age: 0,
+                        lqi,
+                        last_seen_us: now_us,
+                    });
+                }
+            }
+            if self.end_device_children.contains(&ieee) {
+                let mut child_state_changed = false;
+                if let Some(hint_us) = self.pending_rejoin_sleepy.remove(&ieee) {
+                    if !already && now_us.saturating_sub(hint_us) <= PENDING_REJOIN_SLEEPY_TTL_US {
+                        child_state_changed |= self.set_neighbor_rx_on_when_idle(src_addr, false);
+                    }
+                }
+                let prev = self
+                    .end_device_timeouts
+                    .insert(src_addr, req.requested_timeout);
+                self.source_routes.remove(src_addr);
+                if !already || prev != Some(req.requested_timeout) || child_state_changed {
+                    self.addr_table_dirty = true;
+                }
+                self.neighbors.touch_with_lqi(
+                    src_addr,
+                    now_us,
+                    rx_lqi.map(|l| (lqi_to_link_cost(l), l)),
+                );
+            }
+        }
+        let rsp = if valid_req && !is_known_router && self.end_device_children.contains(&ieee) {
+            EndDeviceTimeoutRspCmd {
+                status: ED_TIMEOUT_STATUS_SUCCESS,
+                parent_info: ED_TIMEOUT_PARENT_MAC_DATA_POLL_KEEPALIVE
+                    | ED_TIMEOUT_PARENT_END_DEVICE_TIMEOUT_REQ_KEEPALIVE,
+            }
+        } else {
+            EndDeviceTimeoutRspCmd {
+                status: ED_TIMEOUT_STATUS_INCORRECT_VALUE,
+                parent_info: 0,
+            }
+        };
+        let rsp_bytes = build_end_device_timeout_rsp_cmd(&rsp);
+        let mac_dst = match mac_src {
+            Addr::Short(s) => s,
+            _ => src_addr,
+        };
+        if mac_dst != COORDINATOR_SHORT_ADDR && mac_dst < 0xFFF8 {
+            if let Ok(frame) =
+                self.build_encrypted_nwk_command_spinel(src_addr, mac_dst, &rsp_bytes)
+            {
+                self.enqueue_reply_spinel(src_addr, frame, now_us);
+            }
+        }
+
+        Ok(None)
+    }
+}
