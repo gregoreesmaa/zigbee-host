@@ -26,9 +26,9 @@ use zigbee_host::{
     ZCL_CMD_LEVEL_MOVE_TO_LEVEL, ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF,
 };
 use zigbee_znp::nv::{
-    EX_ADDRMGR, EX_APS_KEY_DATA_TABLE, EX_LEGACY_ZNP, EX_NWK_SEC_MATERIAL_TABLE, EX_TCLK_TABLE,
-    NV_APS_LINK_KEY_TABLE, NV_NIB, NV_NWKKEY, NV_NWK_ACTIVE_KEY_INFO, NV_OSAL_SUB_ID, NV_PRECFGKEY,
-    NV_SYS_ID_OSAL, NV_SYS_ID_ZSTACK, NV_TCLK_SEED,
+    EX_ADDRMGR, EX_APS_KEY_DATA_TABLE, EX_DEVICE_LIST, EX_LEGACY_ZNP, EX_NWK_SEC_MATERIAL_TABLE,
+    EX_TCLK_TABLE, NV_APS_LINK_KEY_TABLE, NV_NIB, NV_NWKKEY, NV_NWK_ACTIVE_KEY_INFO,
+    NV_OSAL_SUB_ID, NV_PRECFGKEY, NV_SYS_ID_OSAL, NV_SYS_ID_ZSTACK, NV_TCLK_SEED,
 };
 use zigbee_znp::{
     af_cmd, app_cnf_cmd, bdb_mode, gp_cmd, sys_cmd, zdo_cmd, AfIncomingMsgExtRef, AfIncomingMsgRef,
@@ -80,6 +80,9 @@ const _: () = assert!(
 const SNAPSHOT_FLUSH_INTERVAL_US: u64 = 60_000_000;
 /// Periodic RX frame-counter-only snapshot flush interval in [`ZigbeeNcp::tick`] (30 minutes).
 const RX_FC_SNAPSHOT_FLUSH_INTERVAL_US: u64 = 1_800_000_000;
+/// Delay after coordinator network start before sending the one-shot post-boot Many-to-One
+/// Route Request (`MTORR`) so routers report their `Route Record`s (2 seconds).
+const BOOT_MTORR_DELAY_US: u64 = 2_000_000;
 
 /// OpenThread `SPINEL_STATUS_RESET__*` range (`112..=120`).
 const SPINEL_STATUS_RESET_MIN: u32 = 112;
@@ -279,6 +282,7 @@ pub struct ZigbeeNcp<N: NvStore> {
     rx_fc_snapshot_dirty: bool,
     last_snapshot_save_us: u64,
     last_tick_us: u64,
+    boot_mtorr_due_us: Option<u64>,
     persisted_nwk_fc: u32,
     persisted_aps_fc: u32,
     group_members: BTreeMap<u16, Vec<u16>>,
@@ -320,6 +324,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
             rx_fc_snapshot_dirty: false,
             last_snapshot_save_us: 0,
             last_tick_us: 0,
+            boot_mtorr_due_us: None,
             persisted_nwk_fc: 0,
             persisted_aps_fc: 0,
             group_members: BTreeMap::new(),
@@ -731,7 +736,8 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 None
             };
 
-            let interpan_active = self.server.interpan_channel().is_some();
+            let interpan_channel = self.server.interpan_channel();
+            let interpan_active = interpan_channel.is_some();
             let af_ep_sync = if frame.subsys == MtSubsys::Af && !frame.payload.is_empty() {
                 match frame.cmd1 {
                     af_cmd::REGISTER => Some((true, frame.payload[0])),
@@ -1020,7 +1026,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                                     gp_replay,
                                     spinel_tx,
                                     use_ot_meta,
-                                    interpan_active,
+                                    interpan_channel,
                                     fc_persist_blocked,
                                     last_tick_us,
                                     af_registered_profile_id,
@@ -1180,6 +1186,17 @@ impl<N: NvStore> ZigbeeNcp<N> {
         // (Beacon response, Association response, Rejoin response, APS ACK,
         // ZDO auto-replies, TCLK Transport-Key/Confirm-Key).
         if !self.check_or_retry_fc_persist_blocked() {
+            if let Some(due_us) = self.boot_mtorr_due_us {
+                if now_us >= due_us {
+                    if let Some(host) = self.host.as_mut() {
+                        if host.enqueue_mtorr(true) {
+                            self.boot_mtorr_due_us = None;
+                        }
+                    } else {
+                        self.boot_mtorr_due_us = None;
+                    }
+                }
+            }
             self.flush_host_spinel(now_us);
         }
 
@@ -1218,6 +1235,17 @@ impl<N: NvStore> ZigbeeNcp<N> {
         }
 
         if !self.check_or_retry_fc_persist_blocked() {
+            if let Some(due_us) = self.boot_mtorr_due_us {
+                if now_us >= due_us {
+                    if let Some(host) = self.host.as_mut() {
+                        if host.enqueue_mtorr(true) {
+                            self.boot_mtorr_due_us = None;
+                        }
+                    } else {
+                        self.boot_mtorr_due_us = None;
+                    }
+                }
+            }
             self.flush_host_spinel(now_us);
         }
         self.maybe_persist_host_fc();
@@ -1439,6 +1467,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                     let _ = self.persist_host_fc_now(true);
                 }
                 self.host = None;
+                self.boot_mtorr_due_us = None;
                 self.persisted_nwk_fc = 0;
                 self.persisted_aps_fc = 0;
                 self.permit_join_was_open = false;
@@ -1867,6 +1896,28 @@ impl<N: NvStore> ZigbeeNcp<N> {
                     backup_max_aps_fc.saturating_add(SNAPSHOT_FC_SAFETY_JUMP),
                 );
             }
+            // Restore direct end-device child / sleepy state from EX_DEVICE_LIST
+            // (`associated_devices_t`: shortAddr u16 LE [0..2], addrIdx u16 LE [2..4],
+            // nodeRelation u8 [4] where CHILD_RFD = 1, CHILD_RFD_RX_IDLE = 2).
+            for sub_id in 0u16..256 {
+                let mut dev_buf = [0u8; 5];
+                if self
+                    .server
+                    .nv()
+                    .get_into(NV_SYS_ID_ZSTACK, EX_DEVICE_LIST, sub_id, &mut dev_buf)
+                    .is_some_and(|n| n >= 5)
+                {
+                    let short_addr = u16::from_le_bytes([dev_buf[0], dev_buf[1]]);
+                    let node_relation = dev_buf[4];
+                    if short_addr != COORD_SHORT_ADDR && short_addr < 0xFFF8 {
+                        if node_relation == 0x01 {
+                            host.mark_backup_end_device(short_addr, false);
+                        } else if node_relation == 0x02 {
+                            host.mark_backup_end_device(short_addr, true);
+                        }
+                    }
+                }
+            }
         }
 
         // Sync any AF endpoints already registered in ZnpServer into ZigbeeHost so OTA
@@ -1919,6 +1970,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
         self.push_spinel_set(SpinelProp::MacRawStreamEnabled, &[1]);
 
         self.host = Some(host);
+        self.boot_mtorr_due_us = Some(now_us.saturating_add(BOOT_MTORR_DELAY_US));
         self.permit_join_was_open = false;
         if !restored || channel_changed {
             self.save_snapshot_now(now_us);
@@ -2921,6 +2973,15 @@ fn push_znp_nv_read_with_fc_overlay(
 }
 
 fn push_spinel_tx_into(spinel_tx: &mut FrameQueue, use_ot_stream_raw_meta: bool, frame: &[u8]) {
+    push_spinel_tx_with_channel_into(spinel_tx, use_ot_stream_raw_meta, 0, frame);
+}
+
+fn push_spinel_tx_with_channel_into(
+    spinel_tx: &mut FrameQueue,
+    use_ot_stream_raw_meta: bool,
+    channel: u8,
+    frame: &[u8],
+) {
     if use_ot_stream_raw_meta {
         if let Ok(sp) = decode_spinel_frame(frame) {
             if sp.cmd == SpinelCmd::PropValueSet && sp.prop == Some(SpinelProp::StreamRaw) {
@@ -2932,17 +2993,27 @@ fn push_spinel_tx_into(spinel_tx: &mut FrameQueue, use_ot_stream_raw_meta: bool,
                     );
                     let ack_req = psdu.first().is_some_and(|b| (b & (1 << 5)) != 0);
                     // Trimmed OpenThread StreamRaw TX metadata written directly into spinel_tx:
-                    // - ack_req == true:  [hdr, cmd, prop, psdu_len_le(2), psdu]
-                    // - ack_req == false: [hdr, cmd, prop, psdu_len_le(2), psdu, 0, 4, 0]
-                    let total_len = 5 + psdu.len() + if ack_req { 0 } else { 3 };
+                    // - ack_req == true,  channel == 0: [hdr, cmd, prop, psdu_len_le(2), psdu]
+                    // - ack_req == true,  channel != 0: [hdr, cmd, prop, psdu_len_le(2), psdu, channel]
+                    // - ack_req == false:               [hdr, cmd, prop, psdu_len_le(2), psdu, channel, 4, 0]
+                    let tail_len = if !ack_req {
+                        3
+                    } else if channel != 0 {
+                        1
+                    } else {
+                        0
+                    };
+                    let total_len = 5 + psdu.len() + tail_len;
                     spinel_tx.push_with(total_len, |out| {
                         out[0] = SpinelHeader::new(Iid::Zigbee, 0).to_byte();
                         out[1] = SpinelCmd::PropValueSet as u8;
                         out[2] = SpinelProp::StreamRaw.to_u32() as u8;
                         out[3..5].copy_from_slice(&(psdu.len() as u16).to_le_bytes());
                         out[5..5 + psdu.len()].copy_from_slice(psdu);
-                        if !ack_req {
-                            out[5 + psdu.len()..total_len].copy_from_slice(&[0, 4, 0]);
+                        match tail_len {
+                            3 => out[5 + psdu.len()..total_len].copy_from_slice(&[channel, 4, 0]),
+                            1 => out[5 + psdu.len()] = channel,
+                            _ => {}
                         }
                         Some(total_len)
                     });
@@ -3045,13 +3116,14 @@ fn handle_send_af_data(
     gp_replay: &mut Option<Box<GpReplayTable>>,
     spinel_tx: &mut FrameQueue,
     use_ot_stream_raw_meta: bool,
-    interpan_active: bool,
+    interpan_channel: Option<u8>,
     fc_persist_blocked: bool,
     last_tick_us: u64,
     registered_profile_id: Option<u16>,
     req: AfSendRequestRef<'_>,
     now_us: u64,
 ) -> (u8, bool) {
+    let interpan_active = interpan_channel.is_some();
     let Some(host) = host else {
         return (ZnpStatus::Failure.as_u8(), false);
     };
@@ -3083,7 +3155,12 @@ fn handle_send_af_data(
             &mut spinel_buf,
         ) {
             Ok(len) => {
-                push_spinel_tx_into(spinel_tx, use_ot_stream_raw_meta, &spinel_buf[..len]);
+                push_spinel_tx_with_channel_into(
+                    spinel_tx,
+                    use_ot_stream_raw_meta,
+                    interpan_channel.unwrap_or(0),
+                    &spinel_buf[..len],
+                );
                 ZnpStatus::Success.as_u8()
             }
             Err(_) => ZnpStatus::BufferFull.as_u8(),

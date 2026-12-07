@@ -8,8 +8,8 @@ use ieee802154_core::frame::{
     MAX_PSDU_LEN,
 };
 use ieee802154_core::spinel::{
-    decode_spinel_frame, encode_spinel_frame, encode_stream_raw_rx, Iid, SpinelCmd, SpinelFrame,
-    SpinelHeader, SpinelProp, StreamRawRxMeta,
+    decode_spinel_frame, decode_stream_raw_tx, encode_spinel_frame, encode_stream_raw_rx, Iid,
+    SpinelCmd, SpinelFrame, SpinelHeader, SpinelProp, StreamRawRxMeta,
 };
 use zigbee_host::{
     decrypt_nwk_frame, encode_gp_frame_into, encrypt_nwk_frame, ApsDeliveryMode, ApsFrameType,
@@ -943,4 +943,140 @@ fn ep242_from_ha_src_ep1_forces_gp_profile_and_src_ep242() {
     assert_eq!(inc.dst_endpoint, ENDPOINT_GREEN_POWER);
     assert_eq!(inc.cluster_id, CLUSTER_GREEN_POWER);
     assert_eq!(inc.data, read_rsp_zcl);
+}
+
+#[test]
+fn interpan_touchlink_ot_stream_raw_meta_carries_interpan_channel() {
+    let mut ncp = form_test_network();
+    ncp.set_ot_stream_raw_meta(true);
+
+    // 1. Register Inter-PAN proxy endpoint 12 and set Touchlink channel 25.
+    let reg_rsps = send_znp(
+        &mut ncp,
+        &AfInterPanCtlReq {
+            cmd: InterPanCtlCmd::Reg.as_u8(),
+            data: [12, 0, 0, 0],
+            data_len: 1,
+        }
+        .to_frame(),
+        10_000,
+    );
+    assert_eq!(reg_rsps.len(), 1);
+    assert_eq!(reg_rsps[0].payload, vec![ZnpStatus::Success.as_u8()]);
+
+    let set_rsps = send_znp(
+        &mut ncp,
+        &AfInterPanCtlReq {
+            cmd: InterPanCtlCmd::Set.as_u8(),
+            data: [25, 0, 0, 0],
+            data_len: 1,
+        }
+        .to_frame(),
+        20_000,
+    );
+    assert_eq!(set_rsps.len(), 1);
+    assert_eq!(set_rsps[0].payload, vec![ZnpStatus::Success.as_u8()]);
+    let _ = ncp.drain_spinel_tx(); // PhyChan(25)
+
+    // 2. Broadcast Touchlink Scan Request (!ack_req) -> meta.channel == 25, max_frame_retries == 0.
+    let scan_req_zcl = vec![0x11, 0x01, 0x00, 0xDE, 0xAD, 0xBE, 0xEF, 0x02, 0x12];
+    let mut bcast_addr = [0u8; 8];
+    bcast_addr[..2].copy_from_slice(&0xFFFFu16.to_le_bytes());
+    let _ = send_znp(
+        &mut ncp,
+        &AfDataRequestExt {
+            dst_addr_mode: 0x02,
+            dst_addr: bcast_addr,
+            dst_endpoint: 0xFE,
+            dst_pan_id: 0xFFFF,
+            src_endpoint: 12,
+            cluster_id: CLUSTER_TOUCHLINK,
+            trans_id: 0x41,
+            options: 0x00,
+            radius: 30,
+            data: scan_req_zcl.clone(),
+        }
+        .to_frame(),
+        30_000,
+    );
+    let spinel_bcast = ncp.drain_spinel_tx();
+    assert_eq!(spinel_bcast.len(), 1);
+    let sp_bcast = decode_spinel_frame(&spinel_bcast[0]).unwrap();
+    assert_eq!(sp_bcast.cmd, SpinelCmd::PropValueSet);
+    assert_eq!(sp_bcast.prop, Some(SpinelProp::StreamRaw));
+    let (psdu_bcast, meta_bcast) = decode_stream_raw_tx(sp_bcast.payload).unwrap();
+    assert_eq!(meta_bcast.channel, 25);
+    assert_eq!(meta_bcast.max_csma_backoffs, 4);
+    assert_eq!(meta_bcast.max_frame_retries, 0);
+    let mac_bcast = parse_frame(psdu_bcast).unwrap();
+    assert!(!mac_bcast.prefix.fcf.ack_request);
+    assert_eq!(mac_bcast.prefix.dst_addr, Addr::Short(0xFFFF));
+
+    // 3. Unicast Touchlink Identify (ack_req) -> meta.channel == 25, default csma/retries (4, 3).
+    let identify_zcl = vec![0x11, 0x02, 0x06, 0xDE, 0xAD, 0xBE, 0xEF, 0x05, 0x00];
+    let _ = send_znp(
+        &mut ncp,
+        &AfDataRequestExt {
+            dst_addr_mode: 0x03,
+            dst_addr: BULB_IEEE.to_le_bytes(),
+            dst_endpoint: 0xFE,
+            dst_pan_id: 0xFFFF,
+            src_endpoint: 12,
+            cluster_id: CLUSTER_TOUCHLINK,
+            trans_id: 0x42,
+            options: 0x00,
+            radius: 30,
+            data: identify_zcl.clone(),
+        }
+        .to_frame(),
+        40_000,
+    );
+    let spinel_uni = ncp.drain_spinel_tx();
+    assert_eq!(spinel_uni.len(), 1);
+    let sp_uni = decode_spinel_frame(&spinel_uni[0]).unwrap();
+    assert_eq!(sp_uni.cmd, SpinelCmd::PropValueSet);
+    assert_eq!(sp_uni.prop, Some(SpinelProp::StreamRaw));
+    let (psdu_uni, meta_uni) = decode_stream_raw_tx(sp_uni.payload).unwrap();
+    assert_eq!(meta_uni.channel, 25);
+    assert_eq!(meta_uni.max_csma_backoffs, 4);
+    assert_eq!(meta_uni.max_frame_retries, 3);
+    let mac_uni = parse_frame(psdu_uni).unwrap();
+    assert!(mac_uni.prefix.fcf.ack_request);
+    assert_eq!(mac_uni.prefix.dst_addr, Addr::Extended(BULB_IEEE));
+
+    // 4. After AF_INTER_PAN_CTL(Clr), Inter-PAN TX falls back to meta.channel == 0.
+    let _ = send_znp(
+        &mut ncp,
+        &AfInterPanCtlReq {
+            cmd: InterPanCtlCmd::Clr.as_u8(),
+            data: [0; 4],
+            data_len: 0,
+        }
+        .to_frame(),
+        50_000,
+    );
+    let _ = ncp.drain_spinel_tx(); // PhyChan(TEST_CHANNEL)
+
+    let _ = send_znp(
+        &mut ncp,
+        &AfDataRequestExt {
+            dst_addr_mode: 0x03,
+            dst_addr: BULB_IEEE.to_le_bytes(),
+            dst_endpoint: 0xFE,
+            dst_pan_id: 0xFFFF,
+            src_endpoint: 12,
+            cluster_id: CLUSTER_TOUCHLINK,
+            trans_id: 0x43,
+            options: 0x00,
+            radius: 30,
+            data: identify_zcl,
+        }
+        .to_frame(),
+        60_000,
+    );
+    let spinel_clr = ncp.drain_spinel_tx();
+    assert_eq!(spinel_clr.len(), 1);
+    let sp_clr = decode_spinel_frame(&spinel_clr[0]).unwrap();
+    let (_, meta_clr) = decode_stream_raw_tx(sp_clr.payload).unwrap();
+    assert_eq!(meta_clr.channel, 0);
 }

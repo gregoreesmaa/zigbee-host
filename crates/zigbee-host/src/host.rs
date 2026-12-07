@@ -130,6 +130,14 @@ pub const MAX_DENIED_ASSOC_INDIRECT_DEVICES: usize = 4;
 /// while an indirect `Rejoin Response` is awaiting a `Data Request` poll on the old short address.
 const MAX_REJOIN_POLL_ALIASES: usize = 16;
 
+/// Maximum temporary pending sleepy-rejoin hints (`device_ieee -> timestamp_us`) tracked
+/// between an unsecured TC `Rejoin Request` with `rx_on_when_idle == false` and the
+/// subsequent NWK-secured `End Device Timeout Request` (`0x0B`).
+const MAX_PENDING_REJOIN_SLEEPY: usize = 16;
+
+/// TTL for pending sleepy-rejoin hints (`30 s`).
+const PENDING_REJOIN_SLEEPY_TTL_US: u64 = 30_000_000;
+
 /// Safety offset added to restored outgoing NWK/APS frame counters on [`ZigbeeHost::restore_snapshot`]
 /// (Zigbee PRO §4.4.4) so frames transmitted between the last NV write and a crash can never
 /// cause AES-CCM* nonce reuse or replay rejection by peers.
@@ -560,6 +568,9 @@ const DEV_FLAG_HAS_APS_FC: u8 = 1 << 1;
 const DEV_FLAG_SENT_EXT_NONCE: u8 = 1 << 2;
 /// Maximum number of expanded per-device custom TCLK AES-128 ciphers cached in SRAM.
 const TCLK_CIPHER_CACHE_CAP: usize = 4;
+/// Minimum interval between automatic MTORR broadcasts triggered by route failover
+/// when no cached source route remains for a destination (30 seconds).
+const ROUTE_FAILOVER_MTORR_COOLDOWN_US: u64 = 30_000_000;
 
 /// Consolidated per-IEEE device state (replaces 4 separate dense `BTreeMap`s).
 struct DeviceRecord {
@@ -642,6 +653,7 @@ pub struct ZigbeeHost {
     rx_fc_dirty: bool,
     indirect_tx_queue: FxHashMap<u64, VecDeque<IndirectTxEntry>>,
     rejoin_poll_aliases: FxHashMap<u16, u64>,
+    pending_rejoin_sleepy: FxHashMap<u64, u64>,
     next_indirect_tx_expiry_us: u64,
     aps_dup_table: ApsDupTable,
     end_device_timeouts: FxHashMap<u16, u8>,
@@ -669,6 +681,7 @@ pub struct ZigbeeHost {
     last_link_status_tx_us: Option<u64>,
     next_link_status_due_us: Option<u64>,
     last_beacon_tx_us: Option<u64>,
+    last_failover_mtorr_us: Option<u64>,
     last_tick_us: u64,
     immediate_tx: VecDeque<Vec<u8>>,
     scheduled_scratch: Vec<HostScheduledTx>,
@@ -721,6 +734,7 @@ impl ZigbeeHost {
             rx_fc_dirty: false,
             indirect_tx_queue: FxHashMap::default(),
             rejoin_poll_aliases: FxHashMap::default(),
+            pending_rejoin_sleepy: FxHashMap::default(),
             next_indirect_tx_expiry_us: u64::MAX,
             aps_dup_table: ApsDupTable::new(APS_DUP_TTL_US),
             end_device_timeouts: FxHashMap::default(),
@@ -748,6 +762,7 @@ impl ZigbeeHost {
             last_link_status_tx_us: None,
             next_link_status_due_us: None,
             last_beacon_tx_us: None,
+            last_failover_mtorr_us: None,
             last_tick_us: 0,
             immediate_tx: VecDeque::new(),
             scheduled_scratch: Vec::new(),
@@ -854,6 +869,42 @@ impl ZigbeeHost {
         }
     }
 
+    /// Mark a previously imported backup device (`short_addr` already present in `short_to_ieee`)
+    /// as a direct end-device child with the given `rx_on_when_idle` capability (e.g. from
+    /// Z-Stack `EX_DEVICE_LIST` during a cold backup restore).
+    pub fn mark_backup_end_device(&mut self, short_addr: u16, rx_on_when_idle: bool) -> bool {
+        if short_addr == COORDINATOR_SHORT_ADDR || short_addr >= 0xFFF8 {
+            return false;
+        }
+        let Some(&ieee) = self.short_to_ieee.get(&short_addr) else {
+            return false;
+        };
+        let mut child_state_changed = self.add_end_device_child(ieee);
+        self.source_routes.remove(short_addr);
+        child_state_changed |= self.set_neighbor_rx_on_when_idle(short_addr, rx_on_when_idle);
+        if child_state_changed {
+            self.addr_table_dirty = true;
+        }
+        if self
+            .neighbors
+            .get(short_addr)
+            .is_none_or(|n| n.device_type != DeviceType::EndDevice)
+        {
+            self.upsert_neighbor(NeighborEntry {
+                short_addr,
+                ext_addr: Some(ieee),
+                device_type: DeviceType::EndDevice,
+                incoming_cost: 1,
+                outgoing_cost: 1,
+                age: 0,
+                lqi: 255,
+                last_seen_us: self.last_tick_us,
+            });
+        }
+        self.restored_children_need_rebase = true;
+        true
+    }
+
     /// Iterate over all known `(short_addr, ieee, verified_tclk)` device entries for backup
     /// export (e.g., Z-Stack `EX_ADDRMGR` / `EX_TCLK_TABLE` overlay).
     pub fn export_device_entries(
@@ -870,12 +921,16 @@ impl ZigbeeHost {
         &self.nwk_cipher
     }
 
-    fn add_end_device_child(&mut self, device_ieee: u64) {
-        if !self.end_device_children.contains(&device_ieee) {
+    fn add_end_device_child(&mut self, device_ieee: u64) -> bool {
+        let inserted = if !self.end_device_children.contains(&device_ieee) {
             self.end_device_children.push(device_ieee);
-        }
+            true
+        } else {
+            false
+        };
         self.current_end_device_children =
             self.end_device_children.len().min(u8::MAX as usize) as u8;
+        inserted
     }
 
     fn remove_end_device_child(&mut self, device_ieee: u64) -> bool {
@@ -1010,12 +1065,56 @@ impl ZigbeeHost {
         spinel_frame: Vec<u8>,
         now_us: u64,
     ) {
-        let has_pending = self.indirect_tx_len(device_ieee) > 0;
-        if (has_pending || self.is_sleepy_direct_neighbor(short_addr)) && spinel_frame.len() > 3 {
+        let is_sleepy = self.is_sleepy_direct_neighbor(short_addr);
+        let mut emptied = false;
+        let has_pending = if let Some(queue) = self.indirect_tx_queue.get_mut(&device_ieee) {
+            let had_entries = !queue.is_empty();
+            queue.retain(|e| {
+                now_us.saturating_sub(e.enqueued_at_us) < MAC_TRANSACTION_PERSISTENCE_TIME_US
+            });
+            if queue.is_empty() {
+                emptied = had_entries;
+                false
+            } else {
+                true
+            }
+        } else {
+            false
+        };
+        if !has_pending && self.indirect_tx_queue.remove(&device_ieee).is_some() {
+            if self.indirect_tx_queue.is_empty() {
+                self.next_indirect_tx_expiry_us = u64::MAX;
+            }
+            if emptied && !is_sleepy {
+                for frame in self.build_src_match_remove_frames(device_ieee) {
+                    self.immediate_tx.push_back(frame);
+                }
+            }
+        }
+        if (has_pending || is_sleepy) && spinel_frame.len() > 3 {
             self.enqueue_indirect_spinel_for_ieee(device_ieee, spinel_frame, now_us);
             return;
         }
         self.immediate_tx.push_back(spinel_frame);
+    }
+
+    fn record_pending_rejoin_sleepy(&mut self, device_ieee: u64, now_us: u64) {
+        if !self.pending_rejoin_sleepy.contains_key(&device_ieee)
+            && self.pending_rejoin_sleepy.len() >= MAX_PENDING_REJOIN_SLEEPY
+        {
+            self.pending_rejoin_sleepy
+                .retain(|_, &mut ts| now_us.saturating_sub(ts) <= PENDING_REJOIN_SLEEPY_TTL_US);
+            if self.pending_rejoin_sleepy.len() >= MAX_PENDING_REJOIN_SLEEPY {
+                if let Some((&oldest_ieee, _)) = self
+                    .pending_rejoin_sleepy
+                    .iter()
+                    .min_by_key(|&(&ieee, &ts)| (ts, ieee))
+                {
+                    self.pending_rejoin_sleepy.remove(&oldest_ieee);
+                }
+            }
+        }
+        self.pending_rejoin_sleepy.insert(device_ieee, now_us);
     }
 
     fn has_unexpired_indirect_aps_counter(
@@ -1408,16 +1507,19 @@ impl ZigbeeHost {
                 }
             }
             for (child_ieee, short_opt) in expired_children {
-                self.remove_end_device_child(child_ieee);
+                let mut child_state_changed = self.remove_end_device_child(child_ieee);
                 self.indirect_tx_queue.remove(&child_ieee);
                 for frame in self.build_src_match_remove_frames(child_ieee) {
                     self.immediate_tx.push_back(frame);
                 }
                 if let Some(short_addr) = short_opt {
                     self.neighbors.remove(short_addr);
-                    self.sleepy_neighbors.remove(&short_addr);
-                    self.end_device_timeouts.remove(&short_addr);
+                    child_state_changed |= self.sleepy_neighbors.remove(&short_addr);
+                    child_state_changed |= self.end_device_timeouts.remove(&short_addr).is_some();
                     self.neighbor_link_costs.remove(&short_addr);
+                }
+                if child_state_changed {
+                    self.addr_table_dirty = true;
                 }
             }
         }
@@ -1436,18 +1538,22 @@ impl ZigbeeHost {
     }
 
     /// Record whether direct neighbor `short_addr` keeps its receiver on when idle.
-    pub fn set_neighbor_rx_on_when_idle(&mut self, short_addr: u16, rx_on_when_idle: bool) {
+    /// Returns `true` iff `sleepy_neighbors` membership actually changed.
+    pub fn set_neighbor_rx_on_when_idle(&mut self, short_addr: u16, rx_on_when_idle: bool) -> bool {
         if rx_on_when_idle {
-            self.sleepy_neighbors.remove(&short_addr);
+            self.sleepy_neighbors.remove(&short_addr)
         } else {
-            self.sleepy_neighbors.insert(short_addr);
+            self.sleepy_neighbors.insert(short_addr)
         }
     }
 
-    /// Return `true` iff `short_addr` is a direct neighbor with `rx_on_when_idle == false`
-    /// (no multi-hop source route), eligible for automatic indirect TX buffering.
+    /// Return `true` iff `short_addr` is a direct `EndDevice` neighbor with
+    /// `rx_on_when_idle == false` (no multi-hop source route), eligible for automatic indirect TX
+    /// buffering.
     pub fn is_sleepy_direct_neighbor(&self, short_addr: u16) -> bool {
-        self.neighbors.get(short_addr).is_some()
+        self.neighbors
+            .get(short_addr)
+            .is_some_and(|n| n.device_type == DeviceType::EndDevice)
             && self.sleepy_neighbors.contains(&short_addr)
             && self.source_routes.get_relays(short_addr).is_none()
     }
@@ -1562,7 +1668,11 @@ impl ZigbeeHost {
                 self.add_end_device_child(dev.ieee_addr);
                 if has_valid_short {
                     self.set_neighbor_rx_on_when_idle(dev.short_addr, dev.rx_on_when_idle);
-                    if self.neighbors.get(dev.short_addr).is_none() {
+                    if self
+                        .neighbors
+                        .get(dev.short_addr)
+                        .is_none_or(|n| n.device_type != DeviceType::EndDevice)
+                    {
                         self.upsert_neighbor(NeighborEntry {
                             short_addr: dev.short_addr,
                             ext_addr: Some(dev.ieee_addr),
@@ -2198,6 +2308,17 @@ impl ZigbeeHost {
         })
     }
 
+    /// Enqueue a Many-to-One Route Request (`MTORR`) for route failover/recovery,
+    /// rate-limited by `ROUTE_FAILOVER_MTORR_COOLDOWN_US`.
+    fn maybe_enqueue_failover_mtorr(&mut self, now_us: u64) {
+        let cooldown_elapsed = self
+            .last_failover_mtorr_us
+            .is_none_or(|last| now_us.saturating_sub(last) >= ROUTE_FAILOVER_MTORR_COOLDOWN_US);
+        if cooldown_elapsed && self.enqueue_mtorr(true) {
+            self.last_failover_mtorr_us = Some(now_us);
+        }
+    }
+
     /// Enqueue a Zigbee PRO `Link Status` (`0x08`) broadcast built from the Top-20 FFD router table
     /// sorted ascending by short address (Zigbee PRO §3.4.8).
     pub fn enqueue_link_status(&mut self) -> bool {
@@ -2326,7 +2447,10 @@ impl ZigbeeHost {
                     }
                 }
                 HostScheduledTx::RouteFailover(dst_addr) => {
-                    self.source_routes.failover(dst_addr);
+                    let has_backup = self.source_routes.failover(dst_addr);
+                    if !has_backup && !self.is_sleepy_direct_neighbor(dst_addr) {
+                        self.maybe_enqueue_failover_mtorr(now_us);
+                    }
                 }
                 HostScheduledTx::InFlightUnicast {
                     dst_addr,
@@ -2552,9 +2676,11 @@ impl ZigbeeHost {
                                     }
                                     self.invalidate_tclk_cipher_cache(device_ieee);
                                     let rx_on_when_idle = (capability & (1 << 3)) != 0;
+                                    let mut child_state_changed = false;
                                     if !is_ffd {
-                                        self.add_end_device_child(device_ieee);
-                                        self.set_neighbor_rx_on_when_idle(
+                                        child_state_changed |=
+                                            self.add_end_device_child(device_ieee);
+                                        child_state_changed |= self.set_neighbor_rx_on_when_idle(
                                             short_addr,
                                             rx_on_when_idle,
                                         );
@@ -2569,8 +2695,15 @@ impl ZigbeeHost {
                                             last_seen_us: now_us,
                                         });
                                     } else {
-                                        self.remove_end_device_child(device_ieee);
-                                        self.sleepy_neighbors.remove(&short_addr);
+                                        child_state_changed |=
+                                            self.remove_end_device_child(device_ieee);
+                                        child_state_changed |=
+                                            self.sleepy_neighbors.remove(&short_addr);
+                                        child_state_changed |=
+                                            self.end_device_timeouts.remove(&short_addr).is_some();
+                                    }
+                                    if child_state_changed {
+                                        self.addr_table_dirty = true;
                                     }
                                     (short_addr, MAC_ASSOC_STATUS_SUCCESS)
                                 }
@@ -2649,11 +2782,17 @@ impl ZigbeeHost {
                     };
                     if let Some(device_ieee) = polling_ieee {
                         if let Some(short_addr) = self.ieee_to_short(device_ieee) {
-                            self.neighbors.touch_with_lqi(
-                                short_addr,
-                                now_us,
-                                rx_lqi.map(|l| (lqi_to_link_cost(l), l)),
-                            );
+                            if self
+                                .neighbors
+                                .get(short_addr)
+                                .is_some_and(|n| n.device_type == DeviceType::EndDevice)
+                            {
+                                self.neighbors.touch_with_lqi(
+                                    short_addr,
+                                    now_us,
+                                    rx_lqi.map(|l| (lqi_to_link_cost(l), l)),
+                                );
+                            }
                         }
                         let mut queue_emptied = false;
                         let mut more_pending = false;
@@ -2964,15 +3103,24 @@ impl ZigbeeHost {
                                         // brand-new joins when Permit-Join is open.
                                         if !is_known && permit_open {
                                             let rx_on_when_idle = (req.capability & (1 << 3)) != 0;
+                                            let mut child_state_changed = false;
                                             if is_ffd {
-                                                self.remove_end_device_child(device_ieee);
-                                                self.sleepy_neighbors.remove(&short_addr);
+                                                child_state_changed |=
+                                                    self.remove_end_device_child(device_ieee);
+                                                child_state_changed |=
+                                                    self.sleepy_neighbors.remove(&short_addr);
+                                                child_state_changed |= self
+                                                    .end_device_timeouts
+                                                    .remove(&short_addr)
+                                                    .is_some();
                                             } else {
-                                                self.add_end_device_child(device_ieee);
-                                                self.set_neighbor_rx_on_when_idle(
-                                                    short_addr,
-                                                    rx_on_when_idle,
-                                                );
+                                                child_state_changed |=
+                                                    self.add_end_device_child(device_ieee);
+                                                child_state_changed |= self
+                                                    .set_neighbor_rx_on_when_idle(
+                                                        short_addr,
+                                                        rx_on_when_idle,
+                                                    );
                                                 self.upsert_neighbor(NeighborEntry {
                                                     short_addr,
                                                     ext_addr: Some(device_ieee),
@@ -2983,6 +3131,9 @@ impl ZigbeeHost {
                                                     lqi,
                                                     last_seen_us: now_us,
                                                 });
+                                            }
+                                            if child_state_changed {
+                                                self.addr_table_dirty = true;
                                             }
                                         }
                                         (short_addr, MAC_ASSOC_STATUS_SUCCESS)
@@ -3007,6 +3158,18 @@ impl ZigbeeHost {
                         };
                         let sleepy_rejoin =
                             status == MAC_ASSOC_STATUS_SUCCESS && (req.capability & (1 << 3)) == 0;
+                        if sleepy_rejoin {
+                            if !self.end_device_children.contains(&device_ieee)
+                                && !self
+                                    .neighbors
+                                    .get(assigned_short)
+                                    .is_some_and(|n| n.device_type == DeviceType::Router)
+                            {
+                                self.record_pending_rejoin_sleepy(device_ieee, now_us);
+                            }
+                        } else if status == MAC_ASSOC_STATUS_SUCCESS {
+                            self.pending_rejoin_sleepy.remove(&device_ieee);
+                        }
                         if mac_dst != COORDINATOR_SHORT_ADDR && mac_dst < 0xFFF8 {
                             if let Ok(frame) = self.build_unsecured_nwk_rejoin_response_spinel(
                                 nwk_dst,
@@ -3351,7 +3514,12 @@ impl ZigbeeHost {
                                     | NWK_STATUS_SOURCE_ROUTE_FAILURE
                                     | NWK_STATUS_MANY_TO_ONE_ROUTE_FAILURE
                             ) {
-                                self.source_routes.failover(status.target_addr);
+                                let has_backup = self.source_routes.failover(status.target_addr);
+                                if status.status_code == NWK_STATUS_MANY_TO_ONE_ROUTE_FAILURE
+                                    || !has_backup
+                                {
+                                    self.maybe_enqueue_failover_mtorr(now_us);
+                                }
                             }
                         }
                         NWK_CMD_LINK_STATUS => {
@@ -3418,32 +3586,57 @@ impl ZigbeeHost {
                             let ieee = auth_src_ieee;
                             let valid_req =
                                 req.requested_timeout <= 14 && req.end_device_config == 0;
-                            if valid_req && src_addr != COORDINATOR_SHORT_ADDR && src_addr < 0xFFF8
+                            let is_known_router = self
+                                .neighbors
+                                .get(src_addr)
+                                .is_some_and(|n| n.device_type == DeviceType::Router);
+                            if valid_req
+                                && !is_known_router
+                                && src_addr != COORDINATOR_SHORT_ADDR
+                                && src_addr < 0xFFF8
                             {
-                                if self.config.max_end_device_children > 0 {
-                                    let already = self.end_device_children.contains(&ieee);
-                                    if already
+                                let already = self.end_device_children.contains(&ieee);
+                                if self.config.max_end_device_children > 0
+                                    && (already
                                         || self.end_device_children.len()
-                                            < usize::from(self.config.max_end_device_children)
-                                    {
-                                        self.add_end_device_child(ieee);
-                                        if self.neighbors.get(src_addr).is_none() {
-                                            self.upsert_neighbor(NeighborEntry {
-                                                short_addr: src_addr,
-                                                ext_addr: Some(ieee),
-                                                device_type: DeviceType::EndDevice,
-                                                incoming_cost,
-                                                outgoing_cost: 1,
-                                                age: 0,
-                                                lqi,
-                                                last_seen_us: now_us,
-                                            });
-                                        }
+                                            < usize::from(self.config.max_end_device_children))
+                                {
+                                    self.add_end_device_child(ieee);
+                                    if self.neighbors.get(src_addr).is_none() {
+                                        self.upsert_neighbor(NeighborEntry {
+                                            short_addr: src_addr,
+                                            ext_addr: Some(ieee),
+                                            device_type: DeviceType::EndDevice,
+                                            incoming_cost,
+                                            outgoing_cost: 1,
+                                            age: 0,
+                                            lqi,
+                                            last_seen_us: now_us,
+                                        });
                                     }
                                 }
                                 if self.end_device_children.contains(&ieee) {
-                                    self.end_device_timeouts
+                                    let mut child_state_changed = false;
+                                    if let Some(hint_us) = self.pending_rejoin_sleepy.remove(&ieee)
+                                    {
+                                        if !already
+                                            && now_us.saturating_sub(hint_us)
+                                                <= PENDING_REJOIN_SLEEPY_TTL_US
+                                        {
+                                            child_state_changed |=
+                                                self.set_neighbor_rx_on_when_idle(src_addr, false);
+                                        }
+                                    }
+                                    let prev = self
+                                        .end_device_timeouts
                                         .insert(src_addr, req.requested_timeout);
+                                    self.source_routes.remove(src_addr);
+                                    if !already
+                                        || prev != Some(req.requested_timeout)
+                                        || child_state_changed
+                                    {
+                                        self.addr_table_dirty = true;
+                                    }
                                     self.neighbors.touch_with_lqi(
                                         src_addr,
                                         now_us,
@@ -3451,7 +3644,10 @@ impl ZigbeeHost {
                                     );
                                 }
                             }
-                            let rsp = if valid_req && self.end_device_children.contains(&ieee) {
+                            let rsp = if valid_req
+                                && !is_known_router
+                                && self.end_device_children.contains(&ieee)
+                            {
                                 EndDeviceTimeoutRspCmd {
                                     status: ED_TIMEOUT_STATUS_SUCCESS,
                                     parent_info: ED_TIMEOUT_PARENT_MAC_DATA_POLL_KEEPALIVE
@@ -3472,9 +3668,7 @@ impl ZigbeeHost {
                                 if let Ok(frame) = self.build_encrypted_nwk_command_spinel(
                                     src_addr, mac_dst, &rsp_bytes,
                                 ) {
-                                    self.enqueue_indirect_or_immediate_for_ieee(
-                                        ieee, src_addr, frame, now_us,
-                                    );
+                                    self.enqueue_reply_spinel(src_addr, frame, now_us);
                                 }
                             }
                         }
@@ -3485,7 +3679,9 @@ impl ZigbeeHost {
                                 .or(aux.source_ieee)
                                 .or_else(|| self.short_to_ieee.get(&src_addr).copied())
                                 .unwrap_or(auth_src_ieee);
-                            if device_ieee != auth_src_ieee {
+                            let is_direct_hop = mac.prefix.src_addr == Addr::Short(src_addr)
+                                || mac.prefix.src_addr == Addr::Extended(device_ieee);
+                            if !is_direct_hop || device_ieee != auth_src_ieee {
                                 return Ok((HostEvent::NwkCommand { src_addr, cmd_id }, None));
                             }
                             let is_ffd = req.is_ffd();
@@ -3515,20 +3711,33 @@ impl ZigbeeHost {
                                     if !self.bind_short_to_ieee(short_addr, device_ieee) {
                                         (MAC_BROADCAST_ADDR, MAC_ASSOC_STATUS_PAN_AT_CAPACITY)
                                     } else {
+                                        self.pending_rejoin_sleepy.remove(&device_ieee);
                                         self.source_routes.remove(short_addr);
                                         let rx_on_when_idle = (req.capability & (1 << 3)) != 0;
+                                        let mut child_state_changed = false;
                                         let dev_type = if is_ffd {
-                                            self.remove_end_device_child(device_ieee);
-                                            self.sleepy_neighbors.remove(&short_addr);
+                                            child_state_changed |=
+                                                self.remove_end_device_child(device_ieee);
+                                            child_state_changed |=
+                                                self.sleepy_neighbors.remove(&short_addr);
+                                            child_state_changed |= self
+                                                .end_device_timeouts
+                                                .remove(&short_addr)
+                                                .is_some();
                                             DeviceType::Router
                                         } else {
-                                            self.add_end_device_child(device_ieee);
-                                            self.set_neighbor_rx_on_when_idle(
-                                                short_addr,
-                                                rx_on_when_idle,
-                                            );
+                                            child_state_changed |=
+                                                self.add_end_device_child(device_ieee);
+                                            child_state_changed |= self
+                                                .set_neighbor_rx_on_when_idle(
+                                                    short_addr,
+                                                    rx_on_when_idle,
+                                                );
                                             DeviceType::EndDevice
                                         };
+                                        if child_state_changed {
+                                            self.addr_table_dirty = true;
+                                        }
                                         self.upsert_neighbor(NeighborEntry {
                                             short_addr,
                                             ext_addr: Some(device_ieee),
@@ -3621,7 +3830,9 @@ impl ZigbeeHost {
                                 .or_else(|| self.short_to_ieee.get(&src_addr).copied())
                                 .or(aux.source_ieee)
                                 .unwrap_or(auth_src_ieee);
-                            if device_ieee != auth_src_ieee {
+                            let is_direct_hop = mac.prefix.src_addr == Addr::Short(src_addr)
+                                || mac.prefix.src_addr == Addr::Extended(device_ieee);
+                            if !is_direct_hop || device_ieee != auth_src_ieee {
                                 return Ok((HostEvent::NwkCommand { src_addr, cmd_id }, None));
                             }
                             if !leave.rejoin {
@@ -4214,8 +4425,16 @@ impl ZigbeeHost {
                         && annce.ieee_addr != u64::MAX
                     {
                         self.bind_short_to_ieee(annce.nwk_addr, annce.ieee_addr);
+                        let mut child_state_changed = false;
+                        let mut cleared_sleepy = false;
                         let dev_type = if annce.is_ffd() {
-                            self.remove_end_device_child(annce.ieee_addr);
+                            child_state_changed |= self.remove_end_device_child(annce.ieee_addr);
+                            if self.sleepy_neighbors.remove(&annce.nwk_addr) {
+                                child_state_changed = true;
+                                cleared_sleepy = true;
+                            }
+                            child_state_changed |=
+                                self.end_device_timeouts.remove(&annce.nwk_addr).is_some();
                             DeviceType::Router
                         } else {
                             DeviceType::EndDevice
@@ -4226,26 +4445,22 @@ impl ZigbeeHost {
                             || mac_src == Addr::Extended(annce.ieee_addr);
                         if is_direct_hop {
                             let allow_neighbor = if dev_type == DeviceType::EndDevice {
-                                let already_end_device_child =
-                                    self.end_device_children.contains(&annce.ieee_addr);
-                                if already_end_device_child
-                                    || self.end_device_children.len()
-                                        < usize::from(self.config.max_end_device_children)
-                                {
-                                    self.add_end_device_child(annce.ieee_addr);
-                                    true
-                                } else {
-                                    false
-                                }
+                                self.end_device_children.contains(&annce.ieee_addr)
                             } else {
                                 true
                             };
                             if allow_neighbor {
                                 self.source_routes.remove(annce.nwk_addr);
-                                self.set_neighbor_rx_on_when_idle(
-                                    annce.nwk_addr,
-                                    annce.rx_on_when_idle(),
-                                );
+                                let rx_on_when_idle =
+                                    dev_type == DeviceType::Router || annce.rx_on_when_idle();
+                                if self
+                                    .set_neighbor_rx_on_when_idle(annce.nwk_addr, rx_on_when_idle)
+                                {
+                                    child_state_changed = true;
+                                    if rx_on_when_idle {
+                                        cleared_sleepy = true;
+                                    }
+                                }
                                 self.upsert_neighbor(NeighborEntry {
                                     short_addr: annce.nwk_addr,
                                     ext_addr: Some(annce.ieee_addr),
@@ -4257,6 +4472,19 @@ impl ZigbeeHost {
                                     last_seen_us: now_us,
                                 });
                             }
+                        }
+                        if cleared_sleepy
+                            && self.indirect_tx_queue.remove(&annce.ieee_addr).is_some()
+                        {
+                            if self.indirect_tx_queue.is_empty() {
+                                self.next_indirect_tx_expiry_us = u64::MAX;
+                            }
+                            for frame in self.build_src_match_remove_frames(annce.ieee_addr) {
+                                self.immediate_tx.push_back(frame);
+                            }
+                        }
+                        if child_state_changed {
+                            self.addr_table_dirty = true;
                         }
                     }
                     return Ok((HostEvent::DeviceAnnounced(annce), None));
@@ -4861,6 +5089,7 @@ impl ZigbeeHost {
         for frame in self.remove_rejoin_poll_aliases_for_ieee(device_ieee) {
             self.immediate_tx.push_back(frame);
         }
+        self.pending_rejoin_sleepy.remove(&device_ieee);
         let mapped_short = self
             .devices
             .remove(&device_ieee)
@@ -4952,6 +5181,7 @@ impl ZigbeeHost {
             return;
         }
         let was_direct_child = self.remove_end_device_child(device_ieee);
+        let mut child_state_changed = was_direct_child;
         if self.indirect_tx_queue.remove(&device_ieee).is_some() {
             if self.indirect_tx_queue.is_empty() {
                 self.next_indirect_tx_expiry_us = u64::MAX;
@@ -4962,12 +5192,15 @@ impl ZigbeeHost {
         }
         if device_short != COORDINATOR_SHORT_ADDR && device_short < 0xFFF8 {
             self.source_routes.remove(device_short);
-            self.sleepy_neighbors.remove(&device_short);
-            self.end_device_timeouts.remove(&device_short);
+            child_state_changed |= self.sleepy_neighbors.remove(&device_short);
+            child_state_changed |= self.end_device_timeouts.remove(&device_short).is_some();
             if was_direct_child {
                 self.neighbors.remove(device_short);
                 self.neighbor_link_costs.remove(&device_short);
             }
+        }
+        if child_state_changed {
+            self.addr_table_dirty = true;
         }
     }
 

@@ -191,3 +191,158 @@ fn round10_gp_pairing_rejects_zero_and_max_ids() {
         "zero and max GP src_id / IEEE must be rejected and never persisted to GP key table"
     );
 }
+
+#[test]
+fn cold_boot_mtorr_fires_once_after_coordinator_startup() {
+    use ieee802154_core::frame::parse_frame;
+    use ieee802154_core::spinel::{decode_spinel_frame, SpinelProp};
+    use zigbee_host::nwk::NWK_BROADCAST_ROUTERS;
+    use zigbee_host::{decrypt_nwk_frame, NwkFrameType, NWK_CMD_ROUTE_REQUEST};
+
+    let mut ncp = ZigbeeNcp::new(InMemoryNvStore::new(), COORD_IEEE, Some([0x99; 32]));
+    let _ = send_znp(
+        &mut ncp,
+        &SysOsalNvWriteReq {
+            id: NV_PANID,
+            offset: 0,
+            value: TEST_PAN_ID.to_le_bytes().to_vec(),
+        }
+        .to_frame(),
+        1_000,
+    );
+    let _ = send_znp(
+        &mut ncp,
+        &AppCnfBdbSetChannelReq {
+            is_primary: true,
+            channel_mask: 1u32 << TEST_CHANNEL,
+        }
+        .to_frame(),
+        2_000,
+    );
+    let _ = send_znp(
+        &mut ncp,
+        &AppCnfBdbStartCommissioningReq {
+            mode: bdb_mode::NETWORK_FORMATION,
+        }
+        .to_frame(),
+        4_000,
+    );
+    let _ = ncp.drain_spinel_tx();
+    let nwk_key = ncp.host().unwrap().config().network_key;
+
+    let count_mtorr = |frames: &[Vec<u8>]| -> usize {
+        frames
+            .iter()
+            .filter(|raw| {
+                let Ok(sp) = decode_spinel_frame(raw) else {
+                    return false;
+                };
+                if sp.prop != Some(SpinelProp::StreamRaw) {
+                    return false;
+                }
+                let Ok(mac) = parse_frame(sp.payload) else {
+                    return false;
+                };
+                let Ok(nwk) = decrypt_nwk_frame(mac.payload, &nwk_key, Some(COORD_IEEE)) else {
+                    return false;
+                };
+                nwk.header.frame_ctrl.frame_type == NwkFrameType::Command
+                    && nwk.header.dst_addr == NWK_BROADCAST_ROUTERS
+                    && nwk.payload.first() == Some(&NWK_CMD_ROUTE_REQUEST)
+            })
+            .count()
+    };
+
+    // Before 2 s delay: no MTORR yet.
+    ncp.tick(1_500_000);
+    assert_eq!(count_mtorr(&ncp.drain_spinel_tx()), 0);
+
+    // At >= 2 s after startup (4_000 + 2_000_000): one-shot boot MTORR fires.
+    ncp.tick(2_004_000);
+    assert_eq!(
+        count_mtorr(&ncp.drain_spinel_tx()),
+        1,
+        "cold-boot MTORR must fire ~2 s after coordinator startup"
+    );
+
+    // Subsequent ticks must not repeat the one-shot boot MTORR.
+    ncp.tick(5_000_000);
+    assert_eq!(count_mtorr(&ncp.drain_spinel_tx()), 0);
+}
+
+#[test]
+fn backup_restore_ex_device_list_marks_child_rfd_sleepy() {
+    use zigbee_znp::nv::{EX_ADDRMGR, EX_DEVICE_LIST, NV_SYS_ID_ZSTACK};
+    use zigbee_znp::NvStore;
+
+    let mut nv = InMemoryNvStore::new();
+    let sed_short = 0x3333u16;
+    let sed_ieee = 0x0015_8D00_AA00_0001u64;
+    let rtr_short = 0x3334u16;
+    let rtr_ieee = 0x0015_8D00_AA00_0002u64;
+
+    // Seed EX_ADDRMGR[0] (SED) and EX_ADDRMGR[1] (Router).
+    let mut am0 = [0u8; 11];
+    am0[0] = 0x01;
+    am0[1..3].copy_from_slice(&sed_short.to_le_bytes());
+    am0[3..11].copy_from_slice(&sed_ieee.to_le_bytes());
+    nv.set(NV_SYS_ID_ZSTACK, EX_ADDRMGR, 0, &am0);
+
+    let mut am1 = [0u8; 11];
+    am1[0] = 0x01;
+    am1[1..3].copy_from_slice(&rtr_short.to_le_bytes());
+    am1[3..11].copy_from_slice(&rtr_ieee.to_le_bytes());
+    nv.set(NV_SYS_ID_ZSTACK, EX_ADDRMGR, 1, &am1);
+
+    // Seed EX_DEVICE_LIST[0] as CHILD_RFD (node_relation = 0x01) and [1] as CHILD_FFD (0x03).
+    let mut dl0 = [0u8; 28];
+    dl0[0..2].copy_from_slice(&sed_short.to_le_bytes());
+    dl0[2..4].copy_from_slice(&0u16.to_le_bytes());
+    dl0[4] = 0x01; // CHILD_RFD
+    nv.set(NV_SYS_ID_ZSTACK, EX_DEVICE_LIST, 0, &dl0);
+
+    let mut dl1 = [0u8; 28];
+    dl1[0..2].copy_from_slice(&rtr_short.to_le_bytes());
+    dl1[2..4].copy_from_slice(&1u16.to_le_bytes());
+    dl1[4] = 0x03; // CHILD_FFD
+    nv.set(NV_SYS_ID_ZSTACK, EX_DEVICE_LIST, 1, &dl1);
+
+    let mut ncp = ZigbeeNcp::new(nv, COORD_IEEE, Some([0xAA; 32]));
+    let _ = send_znp(
+        &mut ncp,
+        &SysOsalNvWriteReq {
+            id: NV_PANID,
+            offset: 0,
+            value: TEST_PAN_ID.to_le_bytes().to_vec(),
+        }
+        .to_frame(),
+        1_000,
+    );
+    let _ = send_znp(
+        &mut ncp,
+        &AppCnfBdbSetChannelReq {
+            is_primary: true,
+            channel_mask: 1u32 << TEST_CHANNEL,
+        }
+        .to_frame(),
+        2_000,
+    );
+    let _ = send_znp(
+        &mut ncp,
+        &AppCnfBdbStartCommissioningReq {
+            mode: bdb_mode::NETWORK_FORMATION,
+        }
+        .to_frame(),
+        3_000,
+    );
+
+    let host = ncp.host().expect("coordinator started");
+    assert!(
+        host.is_sleepy_direct_neighbor(sed_short),
+        "EX_DEVICE_LIST CHILD_RFD must restore as sleepy direct neighbor"
+    );
+    assert!(
+        !host.is_sleepy_direct_neighbor(rtr_short),
+        "EX_DEVICE_LIST CHILD_FFD must not be marked sleepy"
+    );
+}

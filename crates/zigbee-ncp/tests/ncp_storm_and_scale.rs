@@ -540,6 +540,11 @@ fn fifty_router_link_status_scale_is_valid_bounded_and_sorted() {
         "neighbor table must contain all 50 simulated FFD routers"
     );
 
+    // Flush the one-shot post-boot MTORR (+2 s) so it doesn't share the 15 s Link Status tick.
+    ncp.tick(base_ts + 2_500_000);
+    let _ = ncp.drain_spinel_tx();
+    let _ = ncp.drain_znp_tx();
+
     // Advance tick() past the 15 s ± 1 s jittered periodic Link Status interval.
     let ls_tick_ts = base_ts + LINK_STATUS_PERIOD_US + LINK_STATUS_JITTER_US + 1_000;
     ncp.tick(ls_tick_ts);

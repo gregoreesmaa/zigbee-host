@@ -258,7 +258,13 @@ fn storm_shaper_coalesces_level_and_color_group_commands() {
         ),
     ];
 
-    let mut now_us = 100_000u64;
+    // Drain the one-shot post-boot MTORR (fires at +2 s) and refill broadcast tokens
+    // before measuring groupcast coalescing.
+    ncp.tick(2_500_000);
+    let _ = ncp.drain_spinel_tx();
+    let _ = ncp.drain_znp_tx();
+
+    let mut now_us = 5_000_000u64;
     for (cmd_idx, &(cluster_id, zcl_bytes)) in commands.iter().enumerate() {
         for (i, &bulb) in bulbs.iter().enumerate() {
             let req = AfDataRequest {

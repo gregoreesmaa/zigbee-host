@@ -613,6 +613,8 @@ fn nwk_end_device_timeout_req_rsp_valid_indices_0_to_14_and_invalid_15() {
     let mut host = ZigbeeHost::new(cfg);
     let sed_short = 0x5100;
     let sed_ieee = 0x0015_8D00_3333_0001;
+    host.import_backup_device(sed_short, sed_ieee, None);
+    assert!(host.mark_backup_end_device(sed_short, false));
     let expected_parent_info = ED_TIMEOUT_PARENT_MAC_DATA_POLL_KEEPALIVE
         | ED_TIMEOUT_PARENT_END_DEVICE_TIMEOUT_REQ_KEEPALIVE;
 
@@ -645,10 +647,57 @@ fn nwk_end_device_timeout_req_rsp_valid_indices_0_to_14_and_invalid_15() {
         );
         assert_eq!(host.end_device_timeout(sed_short), Some(idx as u8));
         assert_eq!(host.end_device_timeout_secs(sed_short), Some(secs));
+        assert!(host.is_sleepy_direct_neighbor(sed_short));
+        assert_eq!(host.indirect_tx_len(sed_ieee), 1);
 
-        let tx = host.tick(u64::from(fc) * 100_000);
-        assert_eq!(tx.len(), 1);
-        let (mac_dst, nwk, payload) = decode_outgoing_spinel_nwk(&tx[0]);
+        let t_req = u64::from(fc) * 100_000;
+        let _ = host.tick(t_req);
+        let mut poll_psdu = [0u8; MAX_PSDU_LEN];
+        let poll_len = build_frame(
+            &FrameBuilder {
+                fcf: FrameControl {
+                    frame_type: FrameType::MacCommand,
+                    security_enabled: false,
+                    frame_pending: false,
+                    ack_request: true,
+                    pan_id_compression: true,
+                    seq_num_suppression: false,
+                    ie_present: false,
+                    dst_addr_mode: AddrMode::Short,
+                    frame_version: FrameVersion::Ieee2003,
+                    src_addr_mode: AddrMode::Short,
+                },
+                seq_num: Some(fc as u8),
+                dst_pan_id: Some(TEST_PAN_ID),
+                dst_addr: Addr::Short(0x0000),
+                src_pan_id: None,
+                src_addr: Addr::Short(sed_short),
+                aux_security: None,
+                header_ies: &[],
+                payload: &[0x04],
+            },
+            &mut poll_psdu,
+        )
+        .unwrap();
+        let mut poll_raw = vec![0u8; poll_len + 16];
+        let poll_sp_len = encode_spinel_frame(
+            &SpinelFrame {
+                header: SpinelHeader::new(Iid::Zigbee, 0),
+                cmd: SpinelCmd::PropValueIs,
+                prop: Some(SpinelProp::StreamRaw),
+                payload: &poll_psdu[..poll_len],
+            },
+            &mut poll_raw,
+        )
+        .unwrap();
+        poll_raw.truncate(poll_sp_len);
+        host.handle_spinel_rx(&poll_raw, t_req + 1_000).unwrap();
+        let tx = host.tick(t_req + 1_000);
+        let data_frame = tx
+            .iter()
+            .find(|f| decode_spinel_frame(f).unwrap().prop == Some(SpinelProp::StreamRaw))
+            .expect("EndDeviceTimeoutRsp delivered on MAC poll");
+        let (mac_dst, nwk, payload) = decode_outgoing_spinel_nwk(data_frame);
         assert_eq!(mac_dst, Addr::Short(sed_short));
         assert!(nwk.frame_ctrl.security);
         assert_eq!(nwk.frame_ctrl.frame_type, NwkFrameType::Command);
@@ -687,9 +736,53 @@ fn nwk_end_device_timeout_req_rsp_valid_indices_0_to_14_and_invalid_15() {
         Some(14),
         "invalid index 15 must not overwrite valid timeout"
     );
-    let tx_inv = host.tick(5_000_000);
-    assert_eq!(tx_inv.len(), 1);
-    let (_mac_dst, _nwk, payload_inv) = decode_outgoing_spinel_nwk(&tx_inv[0]);
+    let _ = host.tick(5_000_000);
+    let mut poll_psdu_inv = [0u8; MAX_PSDU_LEN];
+    let poll_len_inv = build_frame(
+        &FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::MacCommand,
+                security_enabled: false,
+                frame_pending: false,
+                ack_request: true,
+                pan_id_compression: true,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::Short,
+                frame_version: FrameVersion::Ieee2003,
+                src_addr_mode: AddrMode::Short,
+            },
+            seq_num: Some(0xAA),
+            dst_pan_id: Some(TEST_PAN_ID),
+            dst_addr: Addr::Short(0x0000),
+            src_pan_id: None,
+            src_addr: Addr::Short(sed_short),
+            aux_security: None,
+            header_ies: &[],
+            payload: &[0x04],
+        },
+        &mut poll_psdu_inv,
+    )
+    .unwrap();
+    let mut poll_raw_inv = vec![0u8; poll_len_inv + 16];
+    let poll_sp_len_inv = encode_spinel_frame(
+        &SpinelFrame {
+            header: SpinelHeader::new(Iid::Zigbee, 0),
+            cmd: SpinelCmd::PropValueIs,
+            prop: Some(SpinelProp::StreamRaw),
+            payload: &poll_psdu_inv[..poll_len_inv],
+        },
+        &mut poll_raw_inv,
+    )
+    .unwrap();
+    poll_raw_inv.truncate(poll_sp_len_inv);
+    host.handle_spinel_rx(&poll_raw_inv, 5_001_000).unwrap();
+    let tx_inv = host.tick(5_001_000);
+    let inv_frame = tx_inv
+        .iter()
+        .find(|f| decode_spinel_frame(f).unwrap().prop == Some(SpinelProp::StreamRaw))
+        .expect("invalid EndDeviceTimeoutRsp delivered on MAC poll");
+    let (_mac_dst, _nwk, payload_inv) = decode_outgoing_spinel_nwk(inv_frame);
     let rsp_inv =
         parse_end_device_timeout_rsp_cmd(&payload_inv).expect("valid End Device Timeout Rsp");
     assert_eq!(rsp_inv.status, ED_TIMEOUT_STATUS_INCORRECT_VALUE);
@@ -800,7 +893,10 @@ fn periodic_15s_link_status_top20_ffds_sorted_excludes_rfds_and_evicts_silent_af
             .expect("router Device_annce succeeds");
     }
     for (i, &e_addr) in host_rfd_addrs.iter().enumerate() {
-        let rx = build_device_annce_spinel(e_addr, 0x0015_8D00_5000_0000 + i as u64, false, 1);
+        let e_ieee = 0x0015_8D00_5000_0000 + i as u64;
+        host.import_backup_device(e_addr, e_ieee, None);
+        assert!(host.mark_backup_end_device(e_addr, false));
+        let rx = build_device_annce_spinel(e_addr, e_ieee, false, 1);
         host.handle_spinel_rx(&rx, 1_000)
             .expect("RFD Device_annce succeeds");
     }
@@ -1041,6 +1137,12 @@ fn source_route_failover_on_nwk_network_status_and_outbound_routing() {
     host.handle_spinel_rx(&ns2_rx, 1_300_000)
         .expect("MTORR failure triggers failover");
     assert_eq!(host.source_routes().get_relays(dst), Some(&[0x1001][..]));
+    // Drain the cooldown-gated MTORR triggered by NWK_STATUS_MANY_TO_ONE_ROUTE_FAILURE.
+    let mtorr_frames = host.tick(1_300_000);
+    assert_eq!(mtorr_frames.len(), 1);
+    let (_mtorr_mac_dst, mtorr_nwk, mtorr_payload) = decode_outgoing_spinel_nwk(&mtorr_frames[0]);
+    assert_eq!(mtorr_nwk.frame_ctrl.frame_type, NwkFrameType::Command);
+    assert_eq!(mtorr_payload.first(), Some(&0x01));
 
     // Failover #3 via NWK_STATUS_NO_ROUTE_AVAILABLE (0x00) -> exhausts cache -> direct TX.
     let ns3 = build_network_status_cmd(&NetworkStatusCmd {
