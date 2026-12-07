@@ -17667,14 +17667,14 @@ mod tests {
         ));
         assert_eq!(shaper.queued_unicast_count(), 4);
 
-        // Absolute commands (Level MoveToLevelWithOnOff 0x04, Color MoveToColorTemp 0x0A) DO coalesce.
+        // Absolute commands with Disable Default Response = 1 (FCF = 0x11) DO coalesce.
         assert!(shaper.enqueue_unicast(
             0x1003,
             1,
             1,
             CLUSTER_LEVEL_CONTROL,
             PROFILE_HA,
-            vec![0x01, 1, 0x04, 100, 10, 0]
+            vec![0x11, 1, 0x04, 100, 10, 0]
         ));
         assert!(shaper.enqueue_unicast(
             0x1003,
@@ -17682,7 +17682,7 @@ mod tests {
             1,
             CLUSTER_LEVEL_CONTROL,
             PROFILE_HA,
-            vec![0x01, 2, 0x04, 200, 10, 0]
+            vec![0x11, 2, 0x04, 200, 10, 0]
         ));
         assert_eq!(shaper.queued_unicast_count(), 5);
 

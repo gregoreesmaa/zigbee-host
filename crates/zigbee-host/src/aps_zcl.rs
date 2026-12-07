@@ -138,6 +138,10 @@ pub const ZCL_CMD_LEVEL_MOVE_TO_LEVEL: u8 = 0x00;
 /// ZCL LevelControl (`0x0008`) Cluster Command: Move to Level (with On/Off) (`0x04`).
 pub const ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF: u8 = 0x04;
 
+/// ZCL ColorControl (`0x0300`) Cluster Command: Move to Hue (`0x00`, ZCL `07-5123-08` §5.2.2.3.4).
+pub const ZCL_CMD_COLOR_MOVE_TO_HUE: u8 = 0x00;
+/// ZCL ColorControl (`0x0300`) Cluster Command: Move to Saturation (`0x03`, ZCL `07-5123-08` §5.2.2.3.7).
+pub const ZCL_CMD_COLOR_MOVE_TO_SATURATION: u8 = 0x03;
 /// ZCL ColorControl (`0x0300`) Cluster Command: Move to Hue and Saturation (`0x06`).
 pub const ZCL_CMD_COLOR_MOVE_TO_HUE_AND_SATURATION: u8 = 0x06;
 /// ZCL ColorControl (`0x0300`) Cluster Command: Move to Color (`0x07`).

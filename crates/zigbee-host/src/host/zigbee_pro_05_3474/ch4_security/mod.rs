@@ -130,7 +130,6 @@ impl ZigbeeHost {
         now_us: u64,
     ) -> Result<(HostEvent, Option<RxApsMeta>), HostError> {
         let src_addr = nwk_header.src_addr;
-        let check_dup = aps.ack_request || aps.delivery_mode != ApsDeliveryMode::Unicast;
         let mut verified_pending_aps_fc: Option<u32> = None;
         if aps.security {
             let mut aps_dec_buf = [0u8; MAX_PSDU_LEN];
@@ -242,8 +241,10 @@ impl ZigbeeHost {
                     self.rx_fc_dirty = true;
                 }
             }
-            if check_dup
-                && !is_tclk_cmd
+            // Per Zigbee PRO `05-3474-23` §2.2.8.4.2 (PDF pp. 101-102), reject duplicate
+            // APS commands unconditionally (including `ack_request == false`), except TCLK
+            // `Request-Key`/`Verify-Key` retries which must re-dispatch.
+            if !is_tclk_cmd
                 && self
                     .aps_dup_table
                     .contains(src_addr, aps.aps_counter, now_us)
@@ -309,16 +310,13 @@ impl ZigbeeHost {
                     return Err(err);
                 }
             };
-            if check_dup {
-                self.aps_dup_table
-                    .check_and_insert(src_addr, aps.aps_counter, now_us);
-            }
+            self.aps_dup_table
+                .check_and_insert(src_addr, aps.aps_counter, now_us);
             Ok(res)
         } else {
             let cmd_id = nwk_payload[aps_len..].first().copied().unwrap_or(0xFF);
             let is_tclk_cmd = matches!(cmd_id, APS_CMD_REQUEST_KEY | APS_CMD_VERIFY_KEY);
-            if check_dup
-                && !is_tclk_cmd
+            if !is_tclk_cmd
                 && self
                     .aps_dup_table
                     .contains(src_addr, aps.aps_counter, now_us)
@@ -362,7 +360,7 @@ impl ZigbeeHost {
                     return Err(err);
                 }
             };
-            if check_dup && !is_tclk_cmd {
+            if !is_tclk_cmd {
                 self.aps_dup_table
                     .check_and_insert(src_addr, aps.aps_counter, now_us);
             }
