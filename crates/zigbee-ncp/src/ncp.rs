@@ -2266,7 +2266,55 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 payload,
             } => {
                 if *src_ep == 0 {
-                    // ZDO message on endpoint 0 -> ZDO_MSG_CB_INCOMING.
+                    // 1. Emit typed MT ZDO response AREQ (0x4580..=0x45B8) for remote
+                    //    0x80xx ZDO responses. `zigbee-herdsman`'s `zStackAdapter.sendZdo()`
+                    //    waits on these typed AREQs rather than `ZDO_MSG_CB_INCOMING`.
+                    if payload.len() >= 2 {
+                        if let Some(cmd1) = zdo_rsp_cluster_to_mt_cmd1(*cluster_id) {
+                            let zdo_body = &payload[1..];
+                            let src = *src_addr;
+                            if matches!(cmd1, zdo_cmd::NWK_ADDR_RSP | zdo_cmd::IEEE_ADDR_RSP) {
+                                // TI Z-Stack MT omits leading SrcAddr for NWK/IEEE_ADDR_RSP
+                                // and places `startindex` before `numassocdev` (bytes 11 & 12
+                                // swapped relative to OTA ZDO).
+                                self.push_znp_frame_with(
+                                    MtCmdType::Areq,
+                                    MtSubsys::Zdo,
+                                    cmd1,
+                                    zdo_body.len(),
+                                    |buf| {
+                                        if zdo_body.len() > buf.len() {
+                                            return None;
+                                        }
+                                        buf[..zdo_body.len()].copy_from_slice(zdo_body);
+                                        if zdo_body.len() >= 13 {
+                                            buf.swap(11, 12);
+                                        }
+                                        Some(zdo_body.len())
+                                    },
+                                );
+                            } else {
+                                let total = 2 + zdo_body.len();
+                                self.push_znp_frame_with(
+                                    MtCmdType::Areq,
+                                    MtSubsys::Zdo,
+                                    cmd1,
+                                    total,
+                                    |buf| {
+                                        if total > buf.len() {
+                                            return None;
+                                        }
+                                        buf[0..2].copy_from_slice(&src.to_le_bytes());
+                                        buf[2..total].copy_from_slice(zdo_body);
+                                        Some(total)
+                                    },
+                                );
+                            }
+                        }
+                    }
+
+                    // 2. Also emit ZDO_MSG_CB_INCOMING (0x45FF) when the host registered
+                    //    a callback for this cluster (matching TI Z-Stack behavior).
                     if self.server.has_zdo_callback(*cluster_id) {
                         let (seq_num, data): (u8, &[u8]) =
                             if let Some((&seq, rest)) = payload.split_first() {
@@ -3626,6 +3674,36 @@ fn sniff_zcl_gp_pairing(
         }
         gp_keys.push((key_id, key));
         true
+    }
+}
+
+/// Map a Zigbee ZDO response cluster ID (`0x80xx`) to its typed TI Z-Stack MT
+/// `ZDO` (`0x45`) AREQ `cmd1`, or `None` if the cluster has no typed MT AREQ.
+const fn zdo_rsp_cluster_to_mt_cmd1(cluster_id: u16) -> Option<u8> {
+    match cluster_id {
+        0x8000 => Some(zdo_cmd::NWK_ADDR_RSP),
+        0x8001 => Some(zdo_cmd::IEEE_ADDR_RSP),
+        0x8002 => Some(zdo_cmd::NODE_DESC_RSP),
+        0x8003 => Some(zdo_cmd::POWER_DESC_RSP),
+        0x8004 => Some(zdo_cmd::SIMPLE_DESC_RSP),
+        0x8005 => Some(zdo_cmd::ACTIVE_EP_RSP),
+        0x8006 => Some(zdo_cmd::MATCH_DESC_RSP),
+        0x8010 => Some(zdo_cmd::COMPLEX_DESC_RSP),
+        0x8011 => Some(zdo_cmd::USER_DESC_RSP),
+        0x8014 => Some(zdo_cmd::USER_DESC_CONF),
+        0x8015 => Some(zdo_cmd::SERVER_DISC_RSP),
+        0x8020 => Some(zdo_cmd::END_DEVICE_BIND_RSP),
+        0x8021 => Some(zdo_cmd::BIND_RSP),
+        0x8022 => Some(zdo_cmd::UNBIND_RSP),
+        0x8030 => Some(zdo_cmd::MGMT_NWK_DISC_RSP),
+        0x8031 => Some(zdo_cmd::MGMT_LQI_RSP),
+        0x8032 => Some(zdo_cmd::MGMT_RTG_RSP),
+        0x8033 => Some(zdo_cmd::MGMT_BIND_RSP),
+        0x8034 => Some(zdo_cmd::MGMT_LEAVE_RSP),
+        0x8035 => Some(zdo_cmd::MGMT_DIRECT_JOIN_RSP),
+        0x8036 => Some(zdo_cmd::MGMT_PERMIT_JOIN_RSP),
+        0x8038 => Some(zdo_cmd::MGMT_NWK_UPDATE_NOTIFY),
+        _ => None,
     }
 }
 
