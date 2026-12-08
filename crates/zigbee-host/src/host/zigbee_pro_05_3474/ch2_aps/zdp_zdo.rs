@@ -759,6 +759,8 @@ impl ZigbeeHost {
             Some(ZDO_PARENT_ANNCE) => {
                 let (tsn, _count, child_bytes) = parse_parent_annce_header(aps_payload)?;
                 let mut chunk_buf = [0u64; 7];
+                let max_chunk = (self.max_unicast_payload_len(src_addr).saturating_sub(3) / 8)
+                    .clamp(1, chunk_buf.len());
                 let mut chunk_len = 0usize;
                 let mut any_replied = false;
                 let mut child_state_changed = false;
@@ -779,7 +781,7 @@ impl ZigbeeHost {
                         // announcing router via Parent_annce_rsp (chunked <= 7 IEEEs per frame).
                         chunk_buf[chunk_len] = child_ieee;
                         chunk_len += 1;
-                        if chunk_len == chunk_buf.len() {
+                        if chunk_len == max_chunk {
                             if self.build_zdo_reply_spinel(
                                 src_addr,
                                 ZDO_PARENT_ANNCE_RSP,

@@ -435,6 +435,23 @@ pub(crate) fn handle_send_zdo(
                 );
                 return SendZdoOutcome::LocalRsp(zdo_cmd::IEEE_ADDR_RSP, rsp);
             }
+            if let Some(h) = host.as_deref() {
+                if let Some(child_ieee) = h
+                    .neighbors()
+                    .get(short_addr)
+                    .filter(|n| n.device_type == DeviceType::EndDevice)
+                    .and_then(|n| n.ext_addr.or_else(|| h.short_to_ieee(short_addr)))
+                {
+                    let rsp = build_local_addr_rsp(
+                        Some(h),
+                        child_ieee,
+                        short_addr,
+                        payload[2],
+                        payload[3],
+                    );
+                    return SendZdoOutcome::LocalRsp(zdo_cmd::IEEE_ADDR_RSP, rsp);
+                }
+            }
         }
         // ZDO_BIND_REQ (0x0021) / ZDO_UNBIND_REQ (0x0022): [DstAddr(2), ...]
         0x0021 | 0x0022 if payload.len() >= 16 => {

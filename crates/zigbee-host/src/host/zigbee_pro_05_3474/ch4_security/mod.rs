@@ -282,7 +282,8 @@ impl ZigbeeHost {
                     return Err(HostError::ApsZcl(ApsZclError::ReplayDetected));
                 };
                 if rec.has_aps_fc() && aps_fc <= rec.incoming_aps_fc {
-                    if aps_fc == rec.incoming_aps_fc
+                    if deferred_nwk_fc.is_none()
+                        && aps_fc == rec.incoming_aps_fc
                         && aps.ack_request
                         && self
                             .aps_dup_table
@@ -948,6 +949,14 @@ impl ZigbeeHost {
                     self.prev_nwk_incoming_fc.remove(&upd.device_ieee);
                     self.aps_dup_table.remove_src(upd.device_short);
                     self.shaper.purge_device(upd.device_short);
+                }
+                if !has_unique_key && !is_known_well_known {
+                    self.record_pending_join_timeout(
+                        upd.device_ieee,
+                        parent_short,
+                        upd.device_short,
+                        now_us,
+                    );
                 }
                 let aps_fc = self.alloc_aps_frame_counter()?;
                 let cmd = TransportKeyCommand {

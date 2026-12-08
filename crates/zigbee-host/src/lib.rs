@@ -12742,7 +12742,8 @@ mod tests {
         let act_color = vec![0x11, 6, 0x0A, 0xFA, 0x00, 0x05, 0x00]; // cluster-specific MoveToColorTemp
 
         // 1. cancel_on_off_unicasts via enqueue_light_on_off:
-        //    Put global ReadAttributes(OnOff) in-flight AND another queued, plus cluster-specific OnOff.
+        //    Put global ReadAttributes(OnOff) in-flight AND another queued, plus a post-barrier
+        //    cluster-specific OnOff.
         assert!(shaper.enqueue_unicast(
             0x1001,
             1,
@@ -12751,17 +12752,17 @@ mod tests {
             PROFILE_HA,
             read_on_off.clone()
         ));
-        assert!(shaper.enqueue_unicast(0x1001, 1, 1, CLUSTER_ON_OFF, PROFILE_HA, act_on.clone()));
+        assert!(shaper.enqueue_unicast(
+            0x1001,
+            1,
+            1,
+            CLUSTER_ON_OFF,
+            PROFILE_HA,
+            read_on_off.clone()
+        ));
         let t1 = shaper.tick(10_000);
-        assert_eq!(t1.len(), 1); // read_on_off now in-flight; act_on still queued
-        assert!(shaper.enqueue_unicast(
-            0x1001,
-            1,
-            1,
-            CLUSTER_ON_OFF,
-            PROFILE_HA,
-            read_on_off.clone()
-        ));
+        assert_eq!(t1.len(), 1); // first read_on_off now in-flight; second read_on_off still queued
+        assert!(shaper.enqueue_unicast(0x1001, 1, 1, CLUSTER_ON_OFF, PROFILE_HA, act_on.clone()));
 
         // Enqueue light OnOff -> cancels cluster-specific act_on, preserves both global ReadAttributes!
         assert!(shaper.enqueue_light_on_off(0x1001, false, 15_000));

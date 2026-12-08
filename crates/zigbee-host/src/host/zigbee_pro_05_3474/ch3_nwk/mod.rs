@@ -800,10 +800,15 @@ impl ZigbeeHost {
                     &self.nwk_cipher,
                     &mut nwk_buf,
                 ) {
-                    if let Ok(frame) = self.wrap_mac_data_spinel(mac_dst, true, &nwk_buf[..nwk_len])
-                    {
+                    let mut spinel_buf = [0u8; 3 + MAX_PSDU_LEN];
+                    if let Ok(len) = self.wrap_mac_data_spinel_into(
+                        mac_dst,
+                        true,
+                        &nwk_buf[..nwk_len],
+                        &mut spinel_buf,
+                    ) {
                         self.mark_sent_ext_nonce_short(mac_dst);
-                        self.enqueue_reply_spinel(mac_dst, frame, now_us);
+                        self.enqueue_reply_spinel_slice(mac_dst, &spinel_buf[..len], now_us);
                     }
                 }
                 return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
@@ -1640,36 +1645,15 @@ impl ZigbeeHost {
         dst_ieee: u64,
         nwk_cmd_payload: &[u8],
     ) -> Result<Vec<u8>, HostError> {
-        let nwk_seq = self.alloc_nwk_seq();
-        let nwk_fc = self.alloc_nwk_frame_counter()?;
-        let mut nwk_fcf = NwkFrameControl::command_secured();
-        nwk_fcf.dst_ieee = true;
-        nwk_fcf.src_ieee = true;
-        let nwk_hdr = NwkHeader {
-            frame_ctrl: nwk_fcf,
-            dst_addr: nwk_dst,
-            src_addr: COORDINATOR_SHORT_ADDR,
-            radius: 30,
-            seq_num: nwk_seq,
-            dst_ieee: Some(dst_ieee),
-            src_ieee: Some(self.config.ext_addr),
-            multicast_ctrl: None,
-            source_route: None,
-        };
-        let aux = NwkAuxSecHeader::network_key(
-            nwk_fc,
-            self.config.ext_addr,
-            self.config.network_key_seq_num,
-        );
-        let mut nwk_buf = [0u8; MAX_PSDU_LEN];
-        let nwk_len = encrypt_nwk_frame_into(
-            &nwk_hdr,
-            &aux,
+        let src_ieee = self.config.ext_addr;
+        self.build_encrypted_nwk_command_spinel_with_options(
+            nwk_dst,
+            mac_dst,
+            Some(dst_ieee),
+            Some(src_ieee),
+            30,
             nwk_cmd_payload,
-            &self.nwk_cipher,
-            &mut nwk_buf,
-        )?;
-        self.wrap_mac_data_spinel(mac_dst, true, &nwk_buf[..nwk_len])
+        )
     }
 
     /// Build a secured 1-hop NWK `Leave` request Spinel frame per `05-3474-23` §3.4.4.2 (p. 303):
@@ -1687,31 +1671,15 @@ impl ZigbeeHost {
             request: true,
             rejoin,
         });
-        let nwk_seq = self.alloc_nwk_seq();
-        let nwk_fc = self.alloc_nwk_frame_counter()?;
-        let mut nwk_fcf = NwkFrameControl::command_secured();
-        nwk_fcf.dst_ieee = true;
-        nwk_fcf.src_ieee = true;
-        let nwk_hdr = NwkHeader {
-            frame_ctrl: nwk_fcf,
-            dst_addr: dst_short,
-            src_addr: COORDINATOR_SHORT_ADDR,
-            radius: 1,
-            seq_num: nwk_seq,
-            dst_ieee: Some(dst_ieee),
-            src_ieee: Some(self.config.ext_addr),
-            multicast_ctrl: None,
-            source_route: None,
-        };
-        let aux = NwkAuxSecHeader::network_key(
-            nwk_fc,
-            self.config.ext_addr,
-            self.config.network_key_seq_num,
-        );
-        let mut nwk_buf = [0u8; MAX_PSDU_LEN];
-        let nwk_len =
-            encrypt_nwk_frame_into(&nwk_hdr, &aux, &leave_bytes, &self.nwk_cipher, &mut nwk_buf)?;
-        self.wrap_mac_data_spinel(dst_short, true, &nwk_buf[..nwk_len])
+        let src_ieee = self.config.ext_addr;
+        self.build_encrypted_nwk_command_spinel_with_options(
+            dst_short,
+            dst_short,
+            Some(dst_ieee),
+            Some(src_ieee),
+            1,
+            &leave_bytes,
+        )
     }
 
     #[inline(never)]

@@ -581,6 +581,15 @@ impl PendingOnOffMap {
         self.active_len == 0 && self.overflow.is_empty()
     }
 
+    #[inline]
+    fn len(&self) -> usize {
+        if !self.overflow.is_empty() {
+            self.overflow.len()
+        } else {
+            self.active_len
+        }
+    }
+
     fn insert_overflow(&mut self, addr: u16, on: bool) -> bool {
         if let Some(entry) = self.overflow.iter_mut().find(|(k, _)| *k == addr) {
             entry.1 = on;
@@ -1293,60 +1302,120 @@ impl StormShaper {
         true
     }
 
-    fn cancel_on_off_unicasts(&mut self, short_addr: u16) {
-        remove_in_flight_for_addr(
-            &mut self.in_flight,
-            &mut self.next_in_flight_timeout_us,
-            &mut self.canceled_aps_confirms,
-            true,
-            short_addr,
-            |tx| {
-                tx.cluster_id == CLUSTER_ON_OFF
-                    && tx.dst_ep == 1
-                    && Self::is_coalesceable_actuator_zcl(tx.cluster_id, &tx.payload)
-            },
-        );
-        if !self.unicast_queue.is_empty() {
-            let canceled = &mut self.canceled_aps_confirms;
-            self.unicast_queue.retain(|tx| {
-                let remove = tx.dst_addr == short_addr
-                    && tx.cluster_id == CLUSTER_ON_OFF
-                    && tx.dst_ep == 1
-                    && Self::is_coalesceable_actuator_zcl(tx.cluster_id, &tx.payload);
-                if remove && tx.ack_request {
-                    record_canceled_aps_confirm(canceled, tx.dst_addr, tx.aps_counter, true);
+    fn unicast_barrier_start_in(
+        unicast_queue: &VecDeque<UnicastTx>,
+        dst_addr: u16,
+        dst_ep: u8,
+        cluster_id: u16,
+    ) -> usize {
+        unicast_queue
+            .iter()
+            .rposition(|u| {
+                if u.dst_addr != dst_addr || u.dst_ep != dst_ep {
+                    return false;
                 }
-                !remove
-            });
+                if u.cluster_id == cluster_id {
+                    return !Self::is_coalesceable_actuator_zcl(u.cluster_id, &u.payload);
+                }
+                u.payload.len() >= 3
+                    && (u.payload[0] & 0x0F) == 0x01
+                    && match u.cluster_id {
+                        CLUSTER_ON_OFF => {
+                            matches!(u.payload[2], 0x00 | 0x01 | 0x02 | 0x40 | 0x41 | 0x42)
+                        }
+                        CLUSTER_LEVEL_CONTROL => matches!(u.payload[2], 0x04 | 0x05 | 0x06),
+                        _ => false,
+                    }
+            })
+            .map_or(0, |idx| idx + 1)
+    }
+
+    #[inline]
+    fn unicast_barrier_start(&self, dst_addr: u16, dst_ep: u8, cluster_id: u16) -> usize {
+        Self::unicast_barrier_start_in(&self.unicast_queue, dst_addr, dst_ep, cluster_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn cancel_actuator_unicasts_in(
+        unicast_queue: &mut VecDeque<UnicastTx>,
+        in_flight: &mut FxHashMap<(u16, u8), UnicastTx>,
+        next_in_flight_timeout_us: &mut u64,
+        canceled_aps_confirms: &mut Vec<(u16, u8, bool)>,
+        short_addr: u16,
+        cluster_id: u16,
+        pred: impl Fn(&UnicastTx) -> bool,
+    ) {
+        let barrier_start =
+            Self::unicast_barrier_start_in(unicast_queue, short_addr, 1, cluster_id);
+        if barrier_start == 0 {
+            remove_in_flight_for_addr(
+                in_flight,
+                next_in_flight_timeout_us,
+                canceled_aps_confirms,
+                true,
+                short_addr,
+                |tx| {
+                    tx.dst_ep == 1
+                        && tx.cluster_id == cluster_id
+                        && Self::is_coalesceable_actuator_zcl(tx.cluster_id, &tx.payload)
+                        && pred(tx)
+                },
+            );
+        }
+        if barrier_start < unicast_queue.len() {
+            let mut i = barrier_start;
+            while i < unicast_queue.len() {
+                let remove = {
+                    let tx = &unicast_queue[i];
+                    tx.dst_addr == short_addr
+                        && tx.dst_ep == 1
+                        && tx.cluster_id == cluster_id
+                        && Self::is_coalesceable_actuator_zcl(tx.cluster_id, &tx.payload)
+                        && pred(tx)
+                };
+                if remove {
+                    if let Some(removed) = unicast_queue.remove(i) {
+                        if removed.ack_request {
+                            record_canceled_aps_confirm(
+                                canceled_aps_confirms,
+                                removed.dst_addr,
+                                removed.aps_counter,
+                                true,
+                            );
+                        }
+                    }
+                } else {
+                    i += 1;
+                }
+            }
         }
     }
 
-    fn cancel_level_color_unicasts(&mut self, short_addr: u16) {
-        remove_in_flight_for_addr(
+    #[inline]
+    fn cancel_actuator_unicasts_for_cluster(
+        &mut self,
+        short_addr: u16,
+        cluster_id: u16,
+        pred: impl Fn(&UnicastTx) -> bool,
+    ) {
+        Self::cancel_actuator_unicasts_in(
+            &mut self.unicast_queue,
             &mut self.in_flight,
             &mut self.next_in_flight_timeout_us,
             &mut self.canceled_aps_confirms,
-            true,
             short_addr,
-            |tx| {
-                matches!(tx.cluster_id, CLUSTER_LEVEL_CONTROL | CLUSTER_COLOR_CONTROL)
-                    && tx.dst_ep == 1
-                    && Self::is_coalesceable_actuator_zcl(tx.cluster_id, &tx.payload)
-            },
+            cluster_id,
+            pred,
         );
-        if !self.unicast_queue.is_empty() {
-            let canceled = &mut self.canceled_aps_confirms;
-            self.unicast_queue.retain(|tx| {
-                let remove = tx.dst_addr == short_addr
-                    && matches!(tx.cluster_id, CLUSTER_LEVEL_CONTROL | CLUSTER_COLOR_CONTROL)
-                    && tx.dst_ep == 1
-                    && Self::is_coalesceable_actuator_zcl(tx.cluster_id, &tx.payload);
-                if remove && tx.ack_request {
-                    record_canceled_aps_confirm(canceled, tx.dst_addr, tx.aps_counter, true);
-                }
-                !remove
-            });
-        }
+    }
+
+    fn cancel_on_off_unicasts(&mut self, short_addr: u16) {
+        self.cancel_actuator_unicasts_for_cluster(short_addr, CLUSTER_ON_OFF, |_| true);
+    }
+
+    fn cancel_level_color_unicasts(&mut self, short_addr: u16) {
+        self.cancel_actuator_unicasts_for_cluster(short_addr, CLUSTER_LEVEL_CONTROL, |_| true);
+        self.cancel_actuator_unicasts_for_cluster(short_addr, CLUSTER_COLOR_CONTROL, |_| true);
     }
 
     fn cancel_pending_verifications_for(
@@ -1383,65 +1452,16 @@ impl StormShaper {
     }
 
     fn cancel_on_off_unicasts_matching(&mut self, short_addr: u16, cmd_pred: impl Fn(u8) -> bool) {
-        remove_in_flight_for_addr(
-            &mut self.in_flight,
-            &mut self.next_in_flight_timeout_us,
-            &mut self.canceled_aps_confirms,
-            true,
-            short_addr,
-            |tx| {
-                tx.cluster_id == CLUSTER_ON_OFF
-                    && tx.dst_ep == 1
-                    && Self::is_coalesceable_actuator_zcl(tx.cluster_id, &tx.payload)
-                    && cmd_pred(tx.payload[2])
-            },
-        );
-        if !self.unicast_queue.is_empty() {
-            let canceled = &mut self.canceled_aps_confirms;
-            self.unicast_queue.retain(|tx| {
-                let remove = tx.dst_addr == short_addr
-                    && tx.cluster_id == CLUSTER_ON_OFF
-                    && tx.dst_ep == 1
-                    && Self::is_coalesceable_actuator_zcl(tx.cluster_id, &tx.payload)
-                    && cmd_pred(tx.payload[2]);
-                if remove && tx.ack_request {
-                    record_canceled_aps_confirm(canceled, tx.dst_addr, tx.aps_counter, true);
-                }
-                !remove
-            });
-        }
+        self.cancel_actuator_unicasts_for_cluster(short_addr, CLUSTER_ON_OFF, |tx| {
+            cmd_pred(tx.payload[2])
+        });
     }
 
     fn cancel_move_to_level_with_on_off_zero_unicasts(&mut self, short_addr: u16) {
-        remove_in_flight_for_addr(
-            &mut self.in_flight,
-            &mut self.next_in_flight_timeout_us,
-            &mut self.canceled_aps_confirms,
-            true,
-            short_addr,
-            |tx| {
-                tx.cluster_id == CLUSTER_LEVEL_CONTROL
-                    && tx.dst_ep == 1
-                    && Self::is_coalesceable_actuator_zcl(tx.cluster_id, &tx.payload)
-                    && tx.payload[2] == ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF
-                    && tx.payload.get(3) == Some(&0)
-            },
-        );
-        if !self.unicast_queue.is_empty() {
-            let canceled = &mut self.canceled_aps_confirms;
-            self.unicast_queue.retain(|tx| {
-                let remove = tx.dst_addr == short_addr
-                    && tx.cluster_id == CLUSTER_LEVEL_CONTROL
-                    && tx.dst_ep == 1
-                    && Self::is_coalesceable_actuator_zcl(tx.cluster_id, &tx.payload)
-                    && tx.payload[2] == ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF
-                    && tx.payload.get(3) == Some(&0);
-                if remove && tx.ack_request {
-                    record_canceled_aps_confirm(canceled, tx.dst_addr, tx.aps_counter, true);
-                }
-                !remove
-            });
-        }
+        self.cancel_actuator_unicasts_for_cluster(short_addr, CLUSTER_LEVEL_CONTROL, |tx| {
+            tx.payload[2] == ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF
+                && tx.payload.get(3) == Some(&0)
+        });
     }
 
     fn cancel_group_verifications_if(
@@ -1518,27 +1538,7 @@ impl StormShaper {
         {
             return false;
         }
-        let barrier_start = self
-            .unicast_queue
-            .iter()
-            .rposition(|u| {
-                if u.dst_addr != dst_addr || u.dst_ep != dst_ep {
-                    return false;
-                }
-                if u.cluster_id == cluster_id {
-                    return !Self::is_coalesceable_actuator_zcl(u.cluster_id, &u.payload);
-                }
-                u.payload.len() >= 3
-                    && (u.payload[0] & 0x0F) == 0x01
-                    && match u.cluster_id {
-                        CLUSTER_ON_OFF => {
-                            matches!(u.payload[2], 0x00 | 0x01 | 0x02 | 0x40 | 0x41 | 0x42)
-                        }
-                        CLUSTER_LEVEL_CONTROL => matches!(u.payload[2], 0x04 | 0x05 | 0x06),
-                        _ => false,
-                    }
-            })
-            .map_or(0, |idx| idx + 1);
+        let barrier_start = self.unicast_barrier_start(dst_addr, dst_ep, cluster_id);
         self.unicast_queue.iter().skip(barrier_start).any(|u| {
             u.dst_addr == dst_addr
                 && u.dst_ep == dst_ep
@@ -1565,19 +1565,35 @@ impl StormShaper {
             // cross-cluster unicasts BEFORE `enqueue_unicast` so `barrier_start` no
             // longer blocks same-cluster OnOff superseding.
             let incoming_cmd_id = if on { 0x01 } else { 0x00 };
+            let level_barrier = self.unicast_barrier_start(short_addr, 1, CLUSTER_LEVEL_CONTROL);
+            let color_barrier = if !on {
+                self.unicast_barrier_start(short_addr, 1, CLUSTER_COLOR_CONTROL)
+            } else {
+                self.unicast_queue.len()
+            };
             let has_slot = self.unicast_queue.len() < self.config.max_unicast_queue
-                || self.unicast_queue.iter().any(|tx| {
-                    tx.dst_addr == short_addr
-                        && tx.dst_ep == 1
-                        && Self::is_coalesceable_actuator_zcl(tx.cluster_id, &tx.payload)
-                        && if !on {
-                            matches!(tx.cluster_id, CLUSTER_LEVEL_CONTROL | CLUSTER_COLOR_CONTROL)
-                        } else {
-                            tx.cluster_id == CLUSTER_LEVEL_CONTROL
-                                && tx.payload[2] == ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF
-                                && tx.payload.get(3) == Some(&0)
-                        }
-                })
+                || if !on {
+                    self.unicast_queue.iter().skip(level_barrier).any(|tx| {
+                        tx.dst_addr == short_addr
+                            && tx.dst_ep == 1
+                            && tx.cluster_id == CLUSTER_LEVEL_CONTROL
+                            && Self::is_coalesceable_actuator_zcl(tx.cluster_id, &tx.payload)
+                    }) || self.unicast_queue.iter().skip(color_barrier).any(|tx| {
+                        tx.dst_addr == short_addr
+                            && tx.dst_ep == 1
+                            && tx.cluster_id == CLUSTER_COLOR_CONTROL
+                            && Self::is_coalesceable_actuator_zcl(tx.cluster_id, &tx.payload)
+                    })
+                } else {
+                    self.unicast_queue.iter().skip(level_barrier).any(|tx| {
+                        tx.dst_addr == short_addr
+                            && tx.dst_ep == 1
+                            && tx.cluster_id == CLUSTER_LEVEL_CONTROL
+                            && Self::is_coalesceable_actuator_zcl(tx.cluster_id, &tx.payload)
+                            && tx.payload[2] == ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF
+                            && tx.payload.get(3) == Some(&0)
+                    })
+                }
                 || self.has_supersedeable_queued_unicast(
                     short_addr,
                     1,
@@ -1705,9 +1721,14 @@ impl StormShaper {
             let is_level_with_on_off = cmd.cluster_id == CLUSTER_LEVEL_CONTROL
                 && cmd.cmd_id == ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF
                 && cmd.payload_len >= 1;
+            let on_off_barrier = if is_level_with_on_off {
+                self.unicast_barrier_start(short_addr, 1, CLUSTER_ON_OFF)
+            } else {
+                self.unicast_queue.len()
+            };
             let has_slot = self.unicast_queue.len() < self.config.max_unicast_queue
                 || (is_level_with_on_off
-                    && self.unicast_queue.iter().any(|tx| {
+                    && self.unicast_queue.iter().skip(on_off_barrier).any(|tx| {
                         tx.dst_addr == short_addr
                             && tx.cluster_id == CLUSTER_ON_OFF
                             && tx.dst_ep == 1
@@ -1760,34 +1781,11 @@ impl StormShaper {
             }
         }
         // Supersede any stale in-flight or queued unicast for the same (short_addr, ep=1, cluster)
-        // whose command axis is superseded by `cmd` (preserving orthogonal Hue vs Saturation).
-        remove_in_flight_for_addr(
-            &mut self.in_flight,
-            &mut self.next_in_flight_timeout_us,
-            &mut self.canceled_aps_confirms,
-            true,
-            short_addr,
-            |tx| {
-                tx.dst_ep == 1
-                    && tx.cluster_id == cmd.cluster_id
-                    && Self::is_coalesceable_actuator_zcl(tx.cluster_id, &tx.payload)
-                    && Self::zcl_cmd_supersedes(cmd.cluster_id, cmd.cmd_id, tx.payload[2])
-            },
-        );
-        if !self.unicast_queue.is_empty() {
-            let canceled = &mut self.canceled_aps_confirms;
-            self.unicast_queue.retain(|tx| {
-                let remove = tx.dst_addr == short_addr
-                    && tx.dst_ep == 1
-                    && tx.cluster_id == cmd.cluster_id
-                    && Self::is_coalesceable_actuator_zcl(tx.cluster_id, &tx.payload)
-                    && Self::zcl_cmd_supersedes(cmd.cluster_id, cmd.cmd_id, tx.payload[2]);
-                if remove && tx.ack_request {
-                    record_canceled_aps_confirm(canceled, tx.dst_addr, tx.aps_counter, true);
-                }
-                !remove
-            });
-        }
+        // whose command axis is superseded by `cmd` (preserving orthogonal Hue vs Saturation),
+        // respecting per-endpoint ordering barriers.
+        self.cancel_actuator_unicasts_for_cluster(short_addr, cmd.cluster_id, |tx| {
+            Self::zcl_cmd_supersedes(cmd.cluster_id, cmd.cmd_id, tx.payload[2])
+        });
         if self.coalesce_window_start_us.is_none() {
             self.coalesce_window_start_us = Some(now_us);
         }
@@ -2057,6 +2055,245 @@ impl StormShaper {
         }
     }
 
+    fn prune_group_members_for_groupcast(&mut self, sem: GroupcastSemantics) {
+        let Some(members) = self.groups.get(&sem.group_id) else {
+            return;
+        };
+        let mut deduped = 0u64;
+        match sem.kind {
+            GroupcastKind::Off => {
+                if !self.pending_on_off.is_empty() {
+                    let before = self.pending_on_off.len();
+                    for &member in members {
+                        self.pending_on_off.remove(member);
+                    }
+                    deduped += before.saturating_sub(self.pending_on_off.len()) as u64;
+                }
+                if !self.pending_zcl.is_empty() {
+                    let before = self.pending_zcl.len();
+                    self.pending_zcl
+                        .retain(|(addr, _, _)| members.binary_search(addr).is_err());
+                    deduped += before.saturating_sub(self.pending_zcl.len()) as u64;
+                }
+                for &member in members {
+                    Self::cancel_actuator_unicasts_in(
+                        &mut self.unicast_queue,
+                        &mut self.in_flight,
+                        &mut self.next_in_flight_timeout_us,
+                        &mut self.canceled_aps_confirms,
+                        member,
+                        CLUSTER_ON_OFF,
+                        |_| true,
+                    );
+                    Self::cancel_actuator_unicasts_in(
+                        &mut self.unicast_queue,
+                        &mut self.in_flight,
+                        &mut self.next_in_flight_timeout_us,
+                        &mut self.canceled_aps_confirms,
+                        member,
+                        CLUSTER_LEVEL_CONTROL,
+                        |_| true,
+                    );
+                    Self::cancel_actuator_unicasts_in(
+                        &mut self.unicast_queue,
+                        &mut self.in_flight,
+                        &mut self.next_in_flight_timeout_us,
+                        &mut self.canceled_aps_confirms,
+                        member,
+                        CLUSTER_COLOR_CONTROL,
+                        |_| true,
+                    );
+                }
+            }
+            GroupcastKind::On => {
+                if !self.pending_on_off.is_empty() {
+                    let before = self.pending_on_off.len();
+                    for &member in members {
+                        self.pending_on_off.remove(member);
+                    }
+                    deduped += before.saturating_sub(self.pending_on_off.len()) as u64;
+                }
+                if !self.pending_zcl.is_empty() {
+                    let before = self.pending_zcl.len();
+                    self.pending_zcl.retain(|(addr, _, cmd)| {
+                        !(members.binary_search(addr).is_ok()
+                            && cmd.cluster_id == CLUSTER_LEVEL_CONTROL
+                            && cmd.cmd_id == ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF
+                            && cmd.payload_len >= 1
+                            && cmd.payload[0] == 0)
+                    });
+                    deduped += before.saturating_sub(self.pending_zcl.len()) as u64;
+                }
+                for &member in members {
+                    Self::cancel_actuator_unicasts_in(
+                        &mut self.unicast_queue,
+                        &mut self.in_flight,
+                        &mut self.next_in_flight_timeout_us,
+                        &mut self.canceled_aps_confirms,
+                        member,
+                        CLUSTER_ON_OFF,
+                        |_| true,
+                    );
+                    Self::cancel_actuator_unicasts_in(
+                        &mut self.unicast_queue,
+                        &mut self.in_flight,
+                        &mut self.next_in_flight_timeout_us,
+                        &mut self.canceled_aps_confirms,
+                        member,
+                        CLUSTER_LEVEL_CONTROL,
+                        |tx| {
+                            tx.payload[2] == ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF
+                                && tx.payload.get(3) == Some(&0)
+                        },
+                    );
+                }
+            }
+            GroupcastKind::Level { with_on_off: true } => {
+                if !self.pending_on_off.is_empty() {
+                    for &member in members {
+                        if self.pending_on_off.remove_if_off(member) {
+                            deduped += 1;
+                        }
+                    }
+                }
+                if !self.pending_zcl.is_empty() {
+                    let before = self.pending_zcl.len();
+                    self.pending_zcl.retain(|(addr, _, cmd)| {
+                        !(members.binary_search(addr).is_ok()
+                            && cmd.cluster_id == CLUSTER_LEVEL_CONTROL)
+                    });
+                    deduped += before.saturating_sub(self.pending_zcl.len()) as u64;
+                }
+                for &member in members {
+                    Self::cancel_actuator_unicasts_in(
+                        &mut self.unicast_queue,
+                        &mut self.in_flight,
+                        &mut self.next_in_flight_timeout_us,
+                        &mut self.canceled_aps_confirms,
+                        member,
+                        CLUSTER_ON_OFF,
+                        |tx| matches!(tx.payload[2], 0x00 | 0x40),
+                    );
+                    Self::cancel_actuator_unicasts_in(
+                        &mut self.unicast_queue,
+                        &mut self.in_flight,
+                        &mut self.next_in_flight_timeout_us,
+                        &mut self.canceled_aps_confirms,
+                        member,
+                        CLUSTER_LEVEL_CONTROL,
+                        |_| true,
+                    );
+                }
+            }
+            GroupcastKind::Level { with_on_off: false } => {
+                if !self.pending_zcl.is_empty() {
+                    let before = self.pending_zcl.len();
+                    self.pending_zcl.retain(|(addr, _, cmd)| {
+                        !(members.binary_search(addr).is_ok()
+                            && cmd.cluster_id == CLUSTER_LEVEL_CONTROL
+                            && cmd.cmd_id == 0x00)
+                    });
+                    deduped += before.saturating_sub(self.pending_zcl.len()) as u64;
+                }
+                for &member in members {
+                    Self::cancel_actuator_unicasts_in(
+                        &mut self.unicast_queue,
+                        &mut self.in_flight,
+                        &mut self.next_in_flight_timeout_us,
+                        &mut self.canceled_aps_confirms,
+                        member,
+                        CLUSTER_LEVEL_CONTROL,
+                        |tx| tx.payload[2] == 0x00,
+                    );
+                }
+            }
+            GroupcastKind::Color(sub) => {
+                if !self.pending_zcl.is_empty() {
+                    let before = self.pending_zcl.len();
+                    self.pending_zcl.retain(|(addr, _, cmd)| {
+                        !(members.binary_search(addr).is_ok()
+                            && cmd.cluster_id == CLUSTER_COLOR_CONTROL
+                            && ColorSubKind::from_cmd_id(cmd.cmd_id)
+                                .is_some_and(|ext| sub.supersedes(ext)))
+                    });
+                    deduped += before.saturating_sub(self.pending_zcl.len()) as u64;
+                }
+                for &member in members {
+                    Self::cancel_actuator_unicasts_in(
+                        &mut self.unicast_queue,
+                        &mut self.in_flight,
+                        &mut self.next_in_flight_timeout_us,
+                        &mut self.canceled_aps_confirms,
+                        member,
+                        CLUSTER_COLOR_CONTROL,
+                        |tx| {
+                            ColorSubKind::from_cmd_id(tx.payload[2])
+                                .is_some_and(|ext| sub.supersedes(ext))
+                        },
+                    );
+                }
+            }
+        }
+        self.stats.deduped_commands += deduped;
+        if self.pending_on_off.is_empty() && self.pending_zcl.is_empty() {
+            self.coalesce_window_start_us = None;
+        }
+    }
+
+    fn prune_group_members_for_state_mutation(&mut self, gid: u16, expected_on: Option<bool>) {
+        let Some(members) = self.groups.get(&gid) else {
+            return;
+        };
+        let mut deduped = 0u64;
+        if !self.pending_on_off.is_empty() {
+            let before = self.pending_on_off.len();
+            for &member in members {
+                self.pending_on_off.remove(member);
+            }
+            deduped += before.saturating_sub(self.pending_on_off.len()) as u64;
+        }
+        if expected_on == Some(true) {
+            if !self.pending_zcl.is_empty() {
+                let before = self.pending_zcl.len();
+                self.pending_zcl.retain(|(addr, _, cmd)| {
+                    !(members.binary_search(addr).is_ok()
+                        && cmd.cluster_id == CLUSTER_LEVEL_CONTROL
+                        && cmd.cmd_id == ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF
+                        && cmd.payload_len >= 1
+                        && cmd.payload[0] == 0)
+                });
+                deduped += before.saturating_sub(self.pending_zcl.len()) as u64;
+            }
+            for &member in members {
+                Self::cancel_actuator_unicasts_in(
+                    &mut self.unicast_queue,
+                    &mut self.in_flight,
+                    &mut self.next_in_flight_timeout_us,
+                    &mut self.canceled_aps_confirms,
+                    member,
+                    CLUSTER_ON_OFF,
+                    |_| true,
+                );
+                Self::cancel_actuator_unicasts_in(
+                    &mut self.unicast_queue,
+                    &mut self.in_flight,
+                    &mut self.next_in_flight_timeout_us,
+                    &mut self.canceled_aps_confirms,
+                    member,
+                    CLUSTER_LEVEL_CONTROL,
+                    |tx| {
+                        tx.payload[2] == ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF
+                            && tx.payload.get(3) == Some(&0)
+                    },
+                );
+            }
+        }
+        self.stats.deduped_commands += deduped;
+        if self.pending_on_off.is_empty() && self.pending_zcl.is_empty() {
+            self.coalesce_window_start_us = None;
+        }
+    }
+
     /// Enqueue an APS unicast frame with explicit `ack_request` and NWK `radius` options,
     /// returning the assigned `aps_counter` on success or `None` on queue-full backpressure.
     #[allow(clippy::too_many_arguments)]
@@ -2076,27 +2313,7 @@ impl StormShaper {
         let can_supersede = !is_zdo && Self::is_coalesceable_actuator_zcl(cluster_id, &payload);
         if can_supersede {
             let incoming_cmd_id = payload[2];
-            let barrier_start = self
-                .unicast_queue
-                .iter()
-                .rposition(|u| {
-                    if u.dst_addr != dst_addr || u.dst_ep != dst_ep {
-                        return false;
-                    }
-                    if u.cluster_id == cluster_id {
-                        return !Self::is_coalesceable_actuator_zcl(u.cluster_id, &u.payload);
-                    }
-                    u.payload.len() >= 3
-                        && (u.payload[0] & 0x0F) == 0x01
-                        && match u.cluster_id {
-                            CLUSTER_ON_OFF => {
-                                matches!(u.payload[2], 0x00 | 0x01 | 0x02 | 0x40 | 0x41 | 0x42)
-                            }
-                            CLUSTER_LEVEL_CONTROL => matches!(u.payload[2], 0x04 | 0x05 | 0x06),
-                            _ => false,
-                        }
-                })
-                .map_or(0, |idx| idx + 1);
+            let barrier_start = self.unicast_barrier_start(dst_addr, dst_ep, cluster_id);
             let existing_idx = self
                 .unicast_queue
                 .iter()
@@ -3024,6 +3241,7 @@ impl StormShaper {
                     return false;
                 }
             }
+            self.prune_group_members_for_groupcast(sem);
             let seq = self.next_bcast_seq();
             match sem.kind {
                 GroupcastKind::Off => {
@@ -3281,6 +3499,9 @@ impl StormShaper {
         if self.broadcast_queue.len() >= self.config.max_broadcast_queue {
             self.stats.broadcasts_throttled += 1;
             return false;
+        }
+        if let Some((gid, expected_on)) = group_state_mutation {
+            self.prune_group_members_for_state_mutation(gid, expected_on);
         }
 
         let seq = self.next_bcast_seq();
@@ -4010,55 +4231,22 @@ impl StormShaper {
                         self.stats.coalesced_groupcasts += 1;
                         self.stats.coalesced_commands_saved += (matched.saturating_sub(1)) as u64;
                         if let Some(members) = self.groups.get(&gid) {
-                            if !self.in_flight.is_empty() {
-                                for &addr in members {
-                                    remove_in_flight_for_addr(
-                                        &mut self.in_flight,
-                                        &mut self.next_in_flight_timeout_us,
-                                        &mut self.canceled_aps_confirms,
-                                        true,
-                                        addr,
-                                        |tx| {
-                                            tx.dst_ep == 1
-                                                && tx.cluster_id == cmd.cluster_id
-                                                && Self::is_coalesceable_actuator_zcl(
-                                                    tx.cluster_id,
-                                                    &tx.payload,
-                                                )
-                                                && Self::zcl_cmd_supersedes(
-                                                    cmd.cluster_id,
-                                                    cmd.cmd_id,
-                                                    tx.payload[2],
-                                                )
-                                        },
-                                    );
-                                }
-                            }
-                            if !self.unicast_queue.is_empty() {
-                                let canceled = &mut self.canceled_aps_confirms;
-                                self.unicast_queue.retain(|tx| {
-                                    let remove = tx.dst_ep == 1
-                                        && tx.cluster_id == cmd.cluster_id
-                                        && Self::is_coalesceable_actuator_zcl(
-                                            tx.cluster_id,
-                                            &tx.payload,
-                                        )
-                                        && Self::zcl_cmd_supersedes(
+                            for &addr in members {
+                                Self::cancel_actuator_unicasts_in(
+                                    &mut self.unicast_queue,
+                                    &mut self.in_flight,
+                                    &mut self.next_in_flight_timeout_us,
+                                    &mut self.canceled_aps_confirms,
+                                    addr,
+                                    cmd.cluster_id,
+                                    |tx| {
+                                        Self::zcl_cmd_supersedes(
                                             cmd.cluster_id,
                                             cmd.cmd_id,
                                             tx.payload[2],
                                         )
-                                        && members.binary_search(&tx.dst_addr).is_ok();
-                                    if remove && tx.ack_request {
-                                        record_canceled_aps_confirm(
-                                            canceled,
-                                            tx.dst_addr,
-                                            tx.aps_counter,
-                                            true,
-                                        );
-                                    }
-                                    !remove
-                                });
+                                    },
+                                );
                             }
                         }
                         if matched == bucket_targets.len() {
@@ -4176,46 +4364,15 @@ impl StormShaper {
                             {
                                 self.known_light_states.remove(&addr);
                             }
-                        }
-                        if !self.in_flight.is_empty() {
-                            for &addr in members {
-                                remove_in_flight_for_addr(
-                                    &mut self.in_flight,
-                                    &mut self.next_in_flight_timeout_us,
-                                    &mut self.canceled_aps_confirms,
-                                    true,
-                                    addr,
-                                    |tx| {
-                                        tx.cluster_id == CLUSTER_ON_OFF
-                                            && tx.dst_ep == 1
-                                            && Self::is_coalesceable_actuator_zcl(
-                                                tx.cluster_id,
-                                                &tx.payload,
-                                            )
-                                    },
-                                );
-                            }
-                        }
-                        if !self.unicast_queue.is_empty() {
-                            let canceled = &mut self.canceled_aps_confirms;
-                            self.unicast_queue.retain(|tx| {
-                                let remove = tx.cluster_id == CLUSTER_ON_OFF
-                                    && tx.dst_ep == 1
-                                    && Self::is_coalesceable_actuator_zcl(
-                                        tx.cluster_id,
-                                        &tx.payload,
-                                    )
-                                    && members.binary_search(&tx.dst_addr).is_ok();
-                                if remove && tx.ack_request {
-                                    record_canceled_aps_confirm(
-                                        canceled,
-                                        tx.dst_addr,
-                                        tx.aps_counter,
-                                        true,
-                                    );
-                                }
-                                !remove
-                            });
+                            Self::cancel_actuator_unicasts_in(
+                                &mut self.unicast_queue,
+                                &mut self.in_flight,
+                                &mut self.next_in_flight_timeout_us,
+                                &mut self.canceled_aps_confirms,
+                                addr,
+                                CLUSTER_ON_OFF,
+                                |_| true,
+                            );
                         }
                     }
                     if matched == targets.len() {
