@@ -440,6 +440,29 @@ impl<N: NvStore> ZnpServer<N> {
         self.channel
     }
 
+    /// Update the active IEEE 802.15.4 channel (11..=26) and synchronize `NV_CHANLIST` and `NV_NIB[22]`.
+    pub fn set_channel(&mut self, channel: u8) {
+        if !(11..=26).contains(&channel) {
+            return;
+        }
+        let mask = 1u32 << channel;
+        self.channel = channel;
+        self.primary_channel_mask = mask;
+        self.set_osal_if_changed(NV_CHANLIST, &mask.to_le_bytes());
+        let mut nib = [0u8; 110];
+        if self
+            .nv
+            .get_into(NV_SYS_ID_OSAL, NV_NIB, NV_OSAL_SUB_ID, &mut nib)
+            == Some(110)
+            && nib[22] != channel
+        {
+            nib[22] = channel;
+            let _ = self
+                .nv
+                .try_set(NV_SYS_ID_OSAL, NV_NIB, NV_OSAL_SUB_ID, &nib);
+        }
+    }
+
     /// Active Inter-PAN channel if configured via `AF_INTER_PAN_CTL(Set)`.
     #[inline]
     pub const fn interpan_channel(&self) -> Option<u8> {

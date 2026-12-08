@@ -278,15 +278,11 @@ impl ZigbeeHost {
                         .get(&src_addr)
                         .is_some_and(|ieee| self.end_device_children.contains(ieee));
                 if !is_known_child {
-                    let leave_bytes = build_leave_cmd(&LeaveCmd {
-                        remove_children: false,
-                        request: true,
-                        rejoin: true,
-                    });
                     if let Ok(frame) = self.build_encrypted_nwk_leave_request_spinel(
                         src_addr,
                         auth_src_ieee,
-                        &leave_bytes,
+                        false,
+                        true,
                     ) {
                         // Direct TX (`IndirectTx = FALSE`) per `05-3474-23` §3.6.2.2 p. 373.
                         self.push_immediate_tx(frame);
@@ -550,6 +546,8 @@ impl ZigbeeHost {
         now_us: u64,
     ) -> Result<(HostEvent, Option<RxApsMeta>), HostError> {
         let src_addr = nwk_header.src_addr;
+        let is_route_record = nwk_header.frame_ctrl.frame_type == NwkFrameType::Command
+            && nwk_payload.first() == Some(&NWK_CMD_ROUTE_RECORD);
         if nwk_header.radius > 1 {
             let mut relay_buf = [0u16; MAX_SOURCE_ROUTE_HOPS];
             let fwd_target: Option<(u16, Option<(u8, usize)>)> = if self
@@ -600,6 +598,34 @@ impl ZigbeeHost {
             let fwd_target = fwd_target
                 .filter(|&(mac_dst, _)| mac_dst != COORDINATOR_SHORT_ADDR && mac_dst < 0xFFF8);
             if let Some((mac_dst, fwd_sr)) = fwd_target {
+                let mut rr_buf = [0u8; MAX_PSDU_LEN];
+                let fwd_payload: &[u8] = if is_route_record {
+                    // 05-3474-23 §3.6.4.5.5: when forwarding a third-party Route Record,
+                    // increment relay_count and append our own 16-bit address (0x0000);
+                    // discard silently if malformed, already at MAX_SOURCE_ROUTE_HOPS, or overflowing.
+                    if nwk_payload.len() < 2 {
+                        return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
+                    }
+                    let relay_count = usize::from(nwk_payload[1]);
+                    let expected_len =
+                        match relay_count.checked_mul(2).and_then(|n| n.checked_add(2)) {
+                            Some(l) => l,
+                            None => return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None)),
+                        };
+                    if relay_count >= MAX_SOURCE_ROUTE_HOPS
+                        || nwk_payload.len() != expected_len
+                        || expected_len + 2 > MAX_PSDU_LEN
+                    {
+                        return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
+                    }
+                    rr_buf[..expected_len].copy_from_slice(nwk_payload);
+                    rr_buf[1] = (relay_count + 1) as u8;
+                    rr_buf[expected_len..expected_len + 2]
+                        .copy_from_slice(&COORDINATOR_SHORT_ADDR.to_le_bytes());
+                    &rr_buf[..expected_len + 2]
+                } else {
+                    nwk_payload
+                };
                 let nwk_fc = self.alloc_nwk_frame_counter()?;
                 let mut fwd_fcf = nwk_header.frame_ctrl;
                 fwd_fcf.end_device_initiator = false;
@@ -629,7 +655,7 @@ impl ZigbeeHost {
                     &fwd_hdr,
                     sr_arg,
                     &fwd_aux,
-                    nwk_payload,
+                    fwd_payload,
                     &self.nwk_cipher,
                     &mut nwk_buf,
                 ) {
@@ -645,6 +671,7 @@ impl ZigbeeHost {
         let is_net_status = nwk_header.frame_ctrl.frame_type == NwkFrameType::Command
             && nwk_payload.first() == Some(&NWK_CMD_NETWORK_STATUS);
         if !is_net_status
+            && !is_route_record
             && nwk_header.radius > 1
             && src_addr != COORDINATOR_SHORT_ADDR
             && src_addr < 0xFFF8
@@ -913,8 +940,14 @@ impl ZigbeeHost {
                             now_us,
                             use_denied_slot,
                         );
-                        let allow_poll_alias =
-                            permit_open || is_denied || mac_dst == assigned_short;
+                        let allow_poll_alias = permit_open
+                            || is_denied
+                            || mac_dst == assigned_short
+                            || (is_known
+                                && self
+                                    .rejoin_poll_aliases
+                                    .values()
+                                    .all(|&ieee| ieee != device_ieee));
                         if allow_poll_alias
                             && self.indirect_tx_len(device_ieee) > 0
                             && (is_denied
@@ -957,7 +990,7 @@ impl ZigbeeHost {
                 if let Ok(tk_frame) =
                     self.wrap_transport_key_spinel(assigned_short, device_ieee, &aps_bytes)
                 {
-                    if is_known && permit_open {
+                    if has_unique_key || (is_known && permit_open) {
                         self.record_pending_tc_rejoin_fc_reset(device_ieee, now_us);
                     }
                     if sleepy_rejoin {
@@ -1461,12 +1494,18 @@ impl ZigbeeHost {
     /// Build a secured 1-hop NWK `Leave` request Spinel frame per `05-3474-23` §3.4.4.2 (p. 303):
     /// `radius = 1`, `src_ieee` present (coordinator IEEE), `dst_ieee` present (target IEEE).
     #[inline(never)]
-    pub(in crate::host) fn build_encrypted_nwk_leave_request_spinel(
+    pub fn build_encrypted_nwk_leave_request_spinel(
         &mut self,
         dst_short: u16,
         dst_ieee: u64,
-        nwk_cmd_payload: &[u8],
+        remove_children: bool,
+        rejoin: bool,
     ) -> Result<Vec<u8>, HostError> {
+        let leave_bytes = build_leave_cmd(&LeaveCmd {
+            remove_children,
+            request: true,
+            rejoin,
+        });
         let nwk_seq = self.alloc_nwk_seq();
         let nwk_fc = self.alloc_nwk_frame_counter()?;
         let mut nwk_fcf = NwkFrameControl::command_secured();
@@ -1489,13 +1528,8 @@ impl ZigbeeHost {
             self.config.network_key_seq_num,
         );
         let mut nwk_buf = [0u8; MAX_PSDU_LEN];
-        let nwk_len = encrypt_nwk_frame_into(
-            &nwk_hdr,
-            &aux,
-            nwk_cmd_payload,
-            &self.nwk_cipher,
-            &mut nwk_buf,
-        )?;
+        let nwk_len =
+            encrypt_nwk_frame_into(&nwk_hdr, &aux, &leave_bytes, &self.nwk_cipher, &mut nwk_buf)?;
         self.wrap_mac_data_spinel(dst_short, true, &nwk_buf[..nwk_len])
     }
 

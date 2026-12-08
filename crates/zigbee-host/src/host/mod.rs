@@ -278,9 +278,9 @@ pub struct ZigbeeHostConfig {
     /// `MTORR` in [`ZigbeeHost::tick`]; `Some(0)` is also treated as disabled.
     pub mtorr_period_us: Option<u64>,
     /// Trust Center policy `allowRejoinsWithWellKnownKey` (`05-3474-23` §4.7.3 Table 4-42,
-    /// pp. 511–512). When `true` (default, matching EmberZNet/Z-Stack/`zigbee-on-host`),
-    /// already-joined HA 1.2 / non-TCLK devices recorded in `self.devices` may complete
-    /// Trust Center Rejoin while Permit-Join is closed.
+    /// pp. 511–512). Default is `false` per Zigbee 3.0 / `05-3474-23` §4.7.3 Table 4-42;
+    /// when `true`, already-joined HA 1.2 / non-TCLK devices recorded in `self.devices` may
+    /// complete Trust Center Rejoin while Permit-Join is closed.
     pub allow_rejoins_with_well_known_key: bool,
     /// `nwkMaxBroadcastRetries` (`05-3474-23` §3.6.6, pp. 392–395) for locally originated
     /// coordinator broadcasts awaiting passive-ACK from a neighbor router (`nwkPassiveAckTimeout`
@@ -972,6 +972,13 @@ impl ZigbeeHost {
         &self.nwk_cipher
     }
 
+    /// Update the active IEEE 802.15.4 channel (11..=26) in coordinator config.
+    pub fn set_channel(&mut self, channel: u8) {
+        if (11..=26).contains(&channel) {
+            self.config.channel = channel;
+        }
+    }
+
     /// Open or close Zigbee Permit-Join (`0` closes, `1..=254` opens for `duration_secs` seconds;
     /// `255` is clamped to `254` per Zigbee 3.0 / BDB `13-0402` §8.3). Defaults to closed (`None`).
     pub fn permit_join(&mut self, duration_secs: u8, now_us: u64) {
@@ -1212,6 +1219,7 @@ impl ZigbeeHost {
                 self.remove_end_device_child(old_ieee);
                 self.aps_dup_table.remove_src(short_addr);
                 self.shaper.purge_device(short_addr);
+                self.pending_join_timeouts.remove(&old_ieee);
                 self.pending_confirm_key_retries
                     .retain(|r| r.src_short != short_addr);
                 self.last_confirm_keys.retain(|&(s, _)| s != short_addr);
@@ -1232,6 +1240,11 @@ impl ZigbeeHost {
             self.sleepy_neighbors.remove(&old_short);
             self.aps_dup_table.remove_src(old_short);
             self.shaper.purge_device(old_short);
+            if let Some(pjt) = self.pending_join_timeouts.get_mut(&device_ieee) {
+                if pjt.device_short == old_short {
+                    pjt.device_short = short_addr;
+                }
+            }
             self.pending_confirm_key_retries
                 .retain(|r| r.src_short != old_short);
             self.last_confirm_keys.retain(|&(s, _)| s != old_short);
@@ -1632,10 +1645,6 @@ impl ZigbeeHost {
             self.addr_table_dirty = true;
         }
         let mapped_short = removed_rec.and_then(|rec| rec.short_opt());
-        self.pending_confirm_key_retries
-            .retain(|r| r.src_short != short_addr && mapped_short != Some(r.src_short));
-        self.last_confirm_keys
-            .retain(|&(s, _)| s != short_addr && mapped_short != Some(s));
         if let Some(s) = mapped_short {
             self.addr_table_dirty = true;
             self.short_to_ieee.remove(&s);
@@ -1646,6 +1655,9 @@ impl ZigbeeHost {
             self.sleepy_neighbors.remove(&s);
             self.aps_dup_table.remove_src(s);
             self.shaper.purge_device(s);
+            self.pending_confirm_key_retries
+                .retain(|r| r.src_short != s);
+            self.last_confirm_keys.retain(|&(short, _)| short != s);
         }
         if mapped_short != Some(short_addr)
             && self
@@ -1663,6 +1675,10 @@ impl ZigbeeHost {
             self.sleepy_neighbors.remove(&short_addr);
             self.aps_dup_table.remove_src(short_addr);
             self.shaper.purge_device(short_addr);
+            self.pending_confirm_key_retries
+                .retain(|r| r.src_short != short_addr);
+            self.last_confirm_keys
+                .retain(|&(short, _)| short != short_addr);
         }
         self.prev_nwk_incoming_fc.remove(&device_ieee);
         self.pending_tclk_keys.remove(&device_ieee);

@@ -721,6 +721,9 @@ pub(crate) fn encrypt_nwk_frame_with_relays_parts_into(
     if !header.frame_ctrl.security {
         return Err(NwkError::SecurityNotEnabled);
     }
+    if aux.frame_counter == u32::MAX {
+        return Err(NwkError::FrameCounterExhausted);
+    }
     let src_ieee = aux
         .source_ieee
         .or(header.src_ieee)
@@ -811,6 +814,9 @@ pub fn encrypt_nwk_frame_with_cipher(
 ) -> Result<Vec<u8>, NwkError> {
     if !header.frame_ctrl.security {
         return Err(NwkError::SecurityNotEnabled);
+    }
+    if aux.frame_counter == u32::MAX {
+        return Err(NwkError::FrameCounterExhausted);
     }
     let src_ieee = aux
         .source_ieee

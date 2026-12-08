@@ -1365,15 +1365,30 @@ fn incoming_nwk_frame_counter_wrap_to_zero_accepted_once_duplicate_rejected() {
     let dev_ieee = 0x0015_8D00_8888_0001;
 
     // 1. Frame at u32::MAX MUST be rejected with FrameCounterExhausted (05-3474-23 §4.3.1.2).
-    let rx_max = build_secured_nwk_spinel(
-        dev_short,
-        dev_short,
-        dev_ieee,
-        None,
-        NwkFrameType::Data,
-        u32::MAX,
-        &sample_aps_report_payload(1),
-    );
+    let rx_max = {
+        let hdr = NwkHeader {
+            frame_ctrl: NwkFrameControl::data_secured(),
+            dst_addr: COORD_SHORT,
+            src_addr: dev_short,
+            radius: 10,
+            seq_num: 0xFF,
+            dst_ieee: None,
+            src_ieee: None,
+            multicast_ctrl: None,
+            source_route: None,
+        };
+        let aux_valid = NwkAuxSecHeader::network_key(u32::MAX - 1, dev_ieee, 0);
+        let mut enc = encrypt_nwk_frame(
+            &hdr,
+            &aux_valid,
+            &sample_aps_report_payload(1),
+            &TEST_NWK_KEY,
+        )
+        .expect("valid fc encrypts");
+        let fc_off = hdr.encoded_len() + 1;
+        enc[fc_off..fc_off + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        wrap_mac_data_spinel(dev_short, 0xFF, &enc)
+    };
     assert_eq!(
         host.handle_spinel_rx(&rx_max, 100_000),
         Err(HostError::Nwk(NwkError::FrameCounterExhausted))

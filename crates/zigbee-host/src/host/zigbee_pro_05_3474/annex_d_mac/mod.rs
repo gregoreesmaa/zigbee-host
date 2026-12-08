@@ -175,6 +175,8 @@ impl ZigbeeHost {
                                 }
                                 self.invalidate_tclk_cipher_cache(device_ieee);
                                 self.pending_tclk_keys.remove(&device_ieee);
+                            } else {
+                                self.record_pending_tc_rejoin_fc_reset(device_ieee, now_us);
                             }
                             let rx_on_when_idle = (capability & (1 << 3)) != 0;
                             let mut child_state_changed = false;

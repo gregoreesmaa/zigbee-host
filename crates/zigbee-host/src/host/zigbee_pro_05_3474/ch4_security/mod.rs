@@ -21,7 +21,7 @@ use crate::host::bdb_13_0402::sec10_tclk::{
 };
 use crate::host::{
     HostError, HostEvent, RxApsMeta, ZigbeeHost, COORDINATOR_SHORT_ADDR, DEV_FLAG_HAS_APS_FC,
-    DEV_FLAG_HAS_NWK_FC, DEV_FLAG_SENT_EXT_NONCE,
+    DEV_FLAG_HAS_NWK_FC, DEV_FLAG_SENT_EXT_NONCE, PENDING_TC_REJOIN_FC_RESET_TTL_US,
 };
 use crate::nwk::{NwkError, NwkFrameControl, NwkHeader, ZigbeeKeyType, NWK_BROADCAST_RX_ON_IDLE};
 use crate::storm_shaper::BroadcastTx;
@@ -150,62 +150,117 @@ impl ZigbeeHost {
         let mut verified_pending_aps_fc: Option<u32> = None;
         if aps.security {
             let mut aps_dec_buf = Zeroizing::new([0u8; MAX_PSDU_LEN]);
-            let (aps_fc, dec_len, used_pending_key) = match self.decrypt_aps_with_device_key(
-                nwk_payload,
-                aps_len,
-                aps_originator_ieee,
-                aps_dec_buf.as_mut_slice(),
-            ) {
-                Ok((fc, len)) => (fc, len, false),
+            let (aps_fc, dec_len, used_pending_key, used_initial_join_key) = match self
+                .decrypt_aps_with_device_key(
+                    nwk_payload,
+                    aps_len,
+                    aps_originator_ieee,
+                    aps_dec_buf.as_mut_slice(),
+                ) {
+                Ok((fc, len)) => (fc, len, false, false),
                 Err(err) => {
-                    if let Some((_, _, pending_key)) =
+                    let pending_res = if let Some((_, _, pending_key)) =
                         self.pending_tclk_keys.get(&aps_originator_ieee)
                     {
                         let pending_cipher = Aes128::new(pending_key);
-                        match decrypt_aps_command_payload_with_cipher_into(
+                        Some(decrypt_aps_command_payload_with_cipher_into(
                             nwk_payload,
                             aps_len,
                             &pending_cipher,
                             ZigbeeKeyType::DataKey,
                             Some(aps_originator_ieee),
                             aps_dec_buf.as_mut_slice(),
-                        ) {
-                            Ok((fc, len)) => (fc, len, true),
-                            Err(pend_err) => {
-                                let has_custom = self
-                                    .device_custom_link_key_ref(aps_originator_ieee)
-                                    .is_some();
-                                self.record_tclk_diag(
-                                    DIAG_APS_CMD_ERR,
-                                    0x80 | 3 | 0x10 | (u8::from(has_custom) << 5),
-                                    src_addr,
-                                    u16::from(aps.aps_counter),
-                                    now_us,
-                                );
-                                return Err(pend_err.into());
-                            }
-                        }
+                        ))
                     } else {
-                        let has_custom = self
-                            .device_custom_link_key_ref(aps_originator_ieee)
-                            .is_some();
-                        self.record_tclk_diag(
-                            DIAG_APS_CMD_ERR,
-                            0x80 | 3 | (u8::from(has_custom) << 5),
-                            src_addr,
-                            u16::from(aps.aps_counter),
-                            now_us,
-                        );
-                        return Err(err.into());
+                        None
+                    };
+                    if let Some(Ok((fc, len))) = pending_res {
+                        (fc, len, true, false)
+                    } else {
+                        // S12-1: Allow a factory-reset Zigbee 3.0 device whose verified TCLK is
+                        // preserved in `self.devices` to re-pair while `permit_join` is open or
+                        // `pending_tc_rejoin_fc_reset` is active by falling back to its initial
+                        // join key (install-code key if registered, else `ZigBeeAlliance09`)
+                        // strictly for `APS_CMD_REQUEST_KEY`.
+                        let allow_initial_fallback = self
+                            .devices
+                            .get(&aps_originator_ieee)
+                            .and_then(|r| r.link_key.as_ref())
+                            .is_some()
+                            && (self.is_permit_join_open(now_us)
+                                || self
+                                    .pending_tc_rejoin_fc_reset
+                                    .get(&aps_originator_ieee)
+                                    .is_some_and(|&ts| {
+                                        now_us.saturating_sub(ts)
+                                            <= PENDING_TC_REJOIN_FC_RESET_TTL_US
+                                    }));
+                        let initial_fallback = if allow_initial_fallback {
+                            let res = if let Some(ic_key) =
+                                self.install_code_keys.get(&aps_originator_ieee)
+                            {
+                                let ic_cipher = Aes128::new(ic_key);
+                                decrypt_aps_command_payload_with_cipher_into(
+                                    nwk_payload,
+                                    aps_len,
+                                    &ic_cipher,
+                                    ZigbeeKeyType::DataKey,
+                                    Some(aps_originator_ieee),
+                                    aps_dec_buf.as_mut_slice(),
+                                )
+                            } else {
+                                decrypt_aps_command_payload_with_cipher_into(
+                                    nwk_payload,
+                                    aps_len,
+                                    &self.well_known_data_cipher,
+                                    ZigbeeKeyType::DataKey,
+                                    Some(aps_originator_ieee),
+                                    aps_dec_buf.as_mut_slice(),
+                                )
+                            };
+                            match res {
+                                Ok((fc, len))
+                                    if aps_dec_buf[..len].first() == Some(&APS_CMD_REQUEST_KEY) =>
+                                {
+                                    Some((fc, len))
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some((fc, len)) = initial_fallback {
+                            (fc, len, false, true)
+                        } else {
+                            let has_custom = self
+                                .device_custom_link_key_ref(aps_originator_ieee)
+                                .is_some();
+                            let (diag_flags, ret_err) = match pending_res {
+                                Some(Err(pend_err)) => {
+                                    (0x80 | 3 | 0x10 | (u8::from(has_custom) << 5), pend_err)
+                                }
+                                _ => (0x80 | 3 | (u8::from(has_custom) << 5), err),
+                            };
+                            self.record_tclk_diag(
+                                DIAG_APS_CMD_ERR,
+                                diag_flags,
+                                src_addr,
+                                u16::from(aps.aps_counter),
+                                now_us,
+                            );
+                            return Err(ret_err.into());
+                        }
                     }
                 }
             };
             let cmd_id = aps_dec_buf[..dec_len].first().copied().unwrap_or(0xFF);
             let is_tclk_cmd = matches!(cmd_id, APS_CMD_REQUEST_KEY | APS_CMD_VERIFY_KEY);
+            let was_in_devices = self.devices.contains_key(&aps_originator_ieee);
+            let prev_rx_fc_dirty_before_entry = self.rx_fc_dirty;
             let mut aps_fc_rollback: Option<(u32, bool, bool)> = None;
             if used_pending_key {
                 verified_pending_aps_fc = Some(aps_fc);
-            } else {
+            } else if !used_initial_join_key {
                 let prev_rx_fc_dirty = self.rx_fc_dirty;
                 let Some(rec) = self.ensure_device_entry_mut(aps_originator_ieee) else {
                     self.record_tclk_diag(
@@ -269,6 +324,10 @@ impl ZigbeeHost {
                     .aps_dup_table
                     .contains(src_addr, aps.aps_counter, now_us)
             {
+                if !was_in_devices {
+                    self.devices.remove(&aps_originator_ieee);
+                    self.rx_fc_dirty = prev_rx_fc_dirty_before_entry;
+                }
                 self.record_tclk_diag(
                     DIAG_APS_CMD_DUP,
                     0x01,
@@ -290,11 +349,19 @@ impl ZigbeeHost {
                 aps,
                 &aps_dec_buf[..dec_len],
                 aps_originator_ieee,
+                was_in_devices,
+                used_initial_join_key,
                 verified_pending_aps_fc,
                 deferred_nwk_fc,
                 now_us,
             ) {
-                Ok(res) => res,
+                Ok(res) => {
+                    if !was_in_devices && matches!(res.0, HostEvent::IgnoredMacFrame(_)) {
+                        self.devices.remove(&aps_originator_ieee);
+                        self.rx_fc_dirty = prev_rx_fc_dirty_before_entry;
+                    }
+                    res
+                }
                 Err(err @ HostError::MissingPendingTclk(_)) => {
                     self.record_tclk_diag(
                         DIAG_APS_CMD_ERR,
@@ -303,7 +370,11 @@ impl ZigbeeHost {
                         (u16::from(cmd_id) << 8) | u16::from(aps.aps_counter),
                         now_us,
                     );
-                    if let Some((prev_aps_fc, prev_has_aps_fc, prev_rx_fc_dirty)) = aps_fc_rollback
+                    if !was_in_devices {
+                        self.devices.remove(&aps_originator_ieee);
+                        self.rx_fc_dirty = prev_rx_fc_dirty_before_entry;
+                    } else if let Some((prev_aps_fc, prev_has_aps_fc, prev_rx_fc_dirty)) =
+                        aps_fc_rollback
                     {
                         if let Some(rec) = self.devices.get_mut(&aps_originator_ieee) {
                             rec.incoming_aps_fc = prev_aps_fc;
@@ -318,6 +389,10 @@ impl ZigbeeHost {
                     return Err(err);
                 }
                 Err(err) => {
+                    if !was_in_devices {
+                        self.devices.remove(&aps_originator_ieee);
+                        self.rx_fc_dirty = prev_rx_fc_dirty_before_entry;
+                    }
                     if cmd_id != APS_CMD_UPDATE_DEVICE {
                         let code = Self::aps_cmd_err_code(&err);
                         self.record_tclk_diag(
@@ -350,8 +425,10 @@ impl ZigbeeHost {
             Ok(res)
         } else {
             let cmd_id = nwk_payload[aps_len..].first().copied().unwrap_or(0xFF);
-            let is_tclk_cmd = matches!(cmd_id, APS_CMD_REQUEST_KEY | APS_CMD_VERIFY_KEY);
-            if !is_tclk_cmd
+            let bypass_aps_dup = cmd_id == APS_CMD_REQUEST_KEY
+                || (cmd_id == APS_CMD_VERIFY_KEY
+                    && self.pending_tclk_keys.contains_key(&aps_originator_ieee));
+            if !bypass_aps_dup
                 && self
                     .aps_dup_table
                     .contains(src_addr, aps.aps_counter, now_us)
@@ -372,11 +449,14 @@ impl ZigbeeHost {
                     None,
                 ));
             }
+            let was_in_devices = self.devices.contains_key(&aps_originator_ieee);
             let res = match self.dispatch_aps_command_payload(
                 nwk_header,
                 aps,
                 &nwk_payload[aps_len..],
                 aps_originator_ieee,
+                was_in_devices,
+                false,
                 verified_pending_aps_fc,
                 deferred_nwk_fc,
                 now_us,
@@ -396,7 +476,10 @@ impl ZigbeeHost {
                     return Err(err);
                 }
             };
-            if !is_tclk_cmd {
+            let skip_dup_insert = cmd_id == APS_CMD_REQUEST_KEY
+                || (cmd_id == APS_CMD_VERIFY_KEY
+                    && self.pending_tclk_keys.contains_key(&aps_originator_ieee));
+            if !skip_dup_insert {
                 self.aps_dup_table
                     .check_and_insert(src_addr, aps.aps_counter, now_us);
             }
@@ -424,6 +507,8 @@ impl ZigbeeHost {
         aps: &ApsHeader,
         cmd_payload: &[u8],
         aps_originator_ieee: u64,
+        was_in_devices: bool,
+        used_initial_join_key: bool,
         verified_pending_aps_fc: Option<u32>,
         deferred_nwk_fc: Option<(u64, u32)>,
         now_us: u64,
@@ -442,7 +527,7 @@ impl ZigbeeHost {
                         aps.delivery_mode as u8,
                     )));
                 }
-                let is_known_originator = self.devices.contains_key(&aps_originator_ieee)
+                let is_known_originator = was_in_devices
                     || self.short_to_ieee.get(&src_addr) == Some(&aps_originator_ieee);
                 if !is_known_originator {
                     return Err(HostError::ApsZcl(ApsZclError::Crypto(CcmError::AuthFailed)));
@@ -474,7 +559,12 @@ impl ZigbeeHost {
                 {
                     return Err(HostError::ApsZcl(ApsZclError::SecurityNotEnabled));
                 }
-                let event = self.handle_update_device(src_addr, upd, now_us)?;
+                let event = self.handle_update_device_inner(
+                    src_addr,
+                    upd,
+                    originator_has_unique_key,
+                    now_us,
+                )?;
                 self.maybe_enqueue_aps_ack(src_addr, aps, now_us);
                 return Ok((event, None));
             }
@@ -484,6 +574,7 @@ impl ZigbeeHost {
                     aps,
                     cmd_payload,
                     aps_originator_ieee,
+                    used_initial_join_key,
                     now_us,
                 );
             }
@@ -510,6 +601,16 @@ impl ZigbeeHost {
         &mut self,
         parent_short: u16,
         upd: UpdateDeviceCommand,
+        now_us: u64,
+    ) -> Result<HostEvent, HostError> {
+        self.handle_update_device_inner(parent_short, upd, true, now_us)
+    }
+
+    fn handle_update_device_inner(
+        &mut self,
+        parent_short: u16,
+        upd: UpdateDeviceCommand,
+        originator_has_unique_key: bool,
         now_us: u64,
     ) -> Result<HostEvent, HostError> {
         if upd.device_ieee == self.config.ext_addr
@@ -565,24 +666,36 @@ impl ZigbeeHost {
                         now_us,
                     );
                 }
-                let mut remove_rec = false;
-                if let Some(rec) = self.devices.get_mut(&upd.device_ieee) {
-                    if let Some(ref mut k) = rec.link_key {
-                        k.zeroize();
+                let child_has_verified_tclk = self
+                    .devices
+                    .get(&upd.device_ieee)
+                    .and_then(|r| r.link_key)
+                    .is_some();
+                if child_has_verified_tclk && !originator_has_unique_key {
+                    // S11-2: Do not allow a well-known-key router to wipe a Zigbee 3.0
+                    // device's verified TCLK or reset its frame counters; arm pending FC
+                    // reset so a legitimate factory-reset device can re-pair via S12-1.
+                    self.record_pending_tc_rejoin_fc_reset(upd.device_ieee, now_us);
+                } else {
+                    let mut remove_rec = false;
+                    if let Some(rec) = self.devices.get_mut(&upd.device_ieee) {
+                        if let Some(ref mut k) = rec.link_key {
+                            k.zeroize();
+                        }
+                        rec.link_key = None;
+                        rec.incoming_nwk_fc = 0;
+                        rec.incoming_aps_fc = 0;
+                        rec.flags = 0;
+                        self.rx_fc_dirty = true;
+                        remove_rec = rec.is_empty();
                     }
-                    rec.link_key = None;
-                    rec.incoming_nwk_fc = 0;
-                    rec.incoming_aps_fc = 0;
-                    rec.flags = 0;
-                    self.rx_fc_dirty = true;
-                    remove_rec = rec.is_empty();
+                    if remove_rec {
+                        self.devices.remove(&upd.device_ieee);
+                    }
+                    self.prev_nwk_incoming_fc.remove(&upd.device_ieee);
+                    self.invalidate_tclk_cipher_cache(upd.device_ieee);
+                    self.pending_tclk_keys.remove(&upd.device_ieee);
                 }
-                if remove_rec {
-                    self.devices.remove(&upd.device_ieee);
-                }
-                self.prev_nwk_incoming_fc.remove(&upd.device_ieee);
-                self.invalidate_tclk_cipher_cache(upd.device_ieee);
-                self.pending_tclk_keys.remove(&upd.device_ieee);
                 self.aps_dup_table.remove_src(upd.device_short);
                 self.shaper.purge_device(upd.device_short);
                 self.record_pending_join_timeout(
@@ -673,27 +786,43 @@ impl ZigbeeHost {
                 {
                     return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
                 }
-                self.handle_direct_child_roamed(parent_short, upd.device_short, upd.device_ieee);
-                if upd.device_short != COORDINATOR_SHORT_ADDR && upd.device_short < 0xFFF8 {
-                    if !self.bind_short_to_ieee(upd.device_short, upd.device_ieee) {
-                        return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
-                    }
-                    self.seed_fallback_source_route_from_parent(
+                let child_has_verified_tclk = self
+                    .devices
+                    .get(&upd.device_ieee)
+                    .and_then(|r| r.link_key)
+                    .is_some();
+                if child_has_verified_tclk && !originator_has_unique_key {
+                    // S11-2: Do not allow a well-known-key router to reset a Zigbee 3.0
+                    // device's incoming NWK FC or wipe child/neighbor state; require the
+                    // device to prove unique TCLK possession via an APS-secured command.
+                    self.record_pending_tc_rejoin_fc_reset(upd.device_ieee, now_us);
+                } else {
+                    self.handle_direct_child_roamed(
                         parent_short,
                         upd.device_short,
-                        now_us,
+                        upd.device_ieee,
                     );
+                    if upd.device_short != COORDINATOR_SHORT_ADDR && upd.device_short < 0xFFF8 {
+                        if !self.bind_short_to_ieee(upd.device_short, upd.device_ieee) {
+                            return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
+                        }
+                        self.seed_fallback_source_route_from_parent(
+                            parent_short,
+                            upd.device_short,
+                            now_us,
+                        );
+                    }
+                    if let Some(rec) = self.devices.get_mut(&upd.device_ieee) {
+                        // Authenticated router-mediated Trust Center Rejoin: reset incoming
+                        // NWK frame counter so the rejoined device is not locked out by replay checks.
+                        rec.incoming_nwk_fc = 0;
+                        rec.flags &= !(DEV_FLAG_HAS_NWK_FC | DEV_FLAG_SENT_EXT_NONCE);
+                        self.rx_fc_dirty = true;
+                    }
+                    self.prev_nwk_incoming_fc.remove(&upd.device_ieee);
+                    self.aps_dup_table.remove_src(upd.device_short);
+                    self.shaper.purge_device(upd.device_short);
                 }
-                if let Some(rec) = self.devices.get_mut(&upd.device_ieee) {
-                    // Authenticated router-mediated Trust Center Rejoin: reset incoming
-                    // NWK frame counter so the rejoined device is not locked out by replay checks.
-                    rec.incoming_nwk_fc = 0;
-                    rec.flags &= !(DEV_FLAG_HAS_NWK_FC | DEV_FLAG_SENT_EXT_NONCE);
-                    self.rx_fc_dirty = true;
-                }
-                self.prev_nwk_incoming_fc.remove(&upd.device_ieee);
-                self.aps_dup_table.remove_src(upd.device_short);
-                self.shaper.purge_device(upd.device_short);
                 let aps_fc = self.alloc_aps_frame_counter()?;
                 let cmd = TransportKeyCommand {
                     network_key: self.config.network_key,
@@ -926,6 +1055,8 @@ mod tests {
                 &aps_hdr,
                 &payload,
                 unknown_ieee,
+                false,
+                false,
                 None,
                 None,
                 1_000,
@@ -942,6 +1073,8 @@ mod tests {
                 &aps_hdr,
                 &payload,
                 unknown_ieee,
+                true,
+                false,
                 None,
                 None,
                 2_000,

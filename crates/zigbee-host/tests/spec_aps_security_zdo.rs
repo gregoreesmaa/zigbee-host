@@ -1432,25 +1432,7 @@ fn bdb_tclk_retries_not_suppressed_by_aps_dup_table_and_recorded_in_diag() {
     );
     let vtx1 = host.tick(900_000);
     assert_eq!(vtx1.len(), 2);
-
-    let verify_rx2 = build_device_nwk_data_spinel(
-        dev_short,
-        dev_ieee,
-        COORD_SHORT,
-        COORD_SHORT,
-        4,
-        &verify_aps,
-    );
-    assert_eq!(
-        host.handle_spinel_rx(&verify_rx2, 1_300_000)
-            .expect("verify2 retry"),
-        HostEvent::TclkVerified {
-            device_ieee: dev_ieee,
-        }
-    );
-    let vtx2 = host.tick(1_300_000);
-    assert_eq!(vtx2.len(), 2);
-    let (confirm_nwk_hdr, confirm_payload) = decode_outgoing_nwk(&vtx2[1]);
+    let (confirm_nwk_hdr, confirm_payload) = decode_outgoing_nwk(&vtx1[1]);
     assert_eq!(
         confirm_nwk_hdr.src_ieee, None,
         "Confirm-Key omits NWK src_ieee (matches Transport-Key(TCLK) and zigbee-on-host)"
@@ -1472,9 +1454,30 @@ fn bdb_tclk_retries_not_suppressed_by_aps_dup_table_and_recorded_in_diag() {
         &tk1.link_key,
         Some(COORD_IEEE),
     )
-    .expect("Confirm-Key retry decrypts with newly verified TCLK");
+    .expect("Confirm-Key decrypts with newly verified TCLK");
     let confirm = ConfirmKeyCommand::parse(&confirm_dec).expect("confirm");
     assert_eq!(confirm.status, APS_STATUS_SUCCESS);
+
+    // R5 S11-3: Once Verify-Key has promoted the pending TCLK (pending_tclk_keys no longer
+    // contains dev_ieee), a duplicate unsecured Verify-Key with the same aps_counter is
+    // deduplicated by aps_dup_table (Confirm-Key retries are driven by pending_confirm_key_retries).
+    let verify_rx2 = build_device_nwk_data_spinel(
+        dev_short,
+        dev_ieee,
+        COORD_SHORT,
+        COORD_SHORT,
+        4,
+        &verify_aps,
+    );
+    assert_eq!(
+        host.handle_spinel_rx(&verify_rx2, 1_300_000)
+            .expect("verify2 dup"),
+        HostEvent::DuplicateApsFrame {
+            src_addr: dev_short,
+            aps_counter: 8,
+        }
+    );
+    let _ = host.tick(1_300_000);
 
     // Case 2: APS-encrypted Request-Key verbatim retry (same aps_fc, aps_counter, ack_request=true).
     let dev2_short = 0x4303u16;
@@ -1527,7 +1530,8 @@ fn bdb_tclk_retries_not_suppressed_by_aps_dup_table_and_recorded_in_diag() {
         }
     );
     let etx1 = host.tick(2_000_000);
-    assert_eq!(etx1.len(), 2);
+    // 2 frames for dev2 (APS ACK + Transport-Key) + 1 bounded Confirm-Key retry for unACKed dev1.
+    assert_eq!(etx1.len(), 3);
 
     let enc_rx2 = build_device_nwk_data_spinel(
         dev2_short,
@@ -1546,8 +1550,7 @@ fn bdb_tclk_retries_not_suppressed_by_aps_dup_table_and_recorded_in_diag() {
         }
     );
     let etx2 = host.tick(2_400_000);
-    // 2 frames for dev2 (APS ACK + Transport-Key) + 1 bounded Confirm-Key retry for unACKed dev1.
-    assert_eq!(etx2.len(), 3);
+    assert_eq!(etx2.len(), 2);
 
     // Diagnostic ring must contain our chronological events.
     let mut diag = [0u8; 200];

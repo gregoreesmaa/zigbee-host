@@ -570,7 +570,8 @@ fn r4_s11_2_tc_rejoin_fc_reset_requires_key_proof() {
         Err(HostError::Nwk(NwkError::ReplayDetected))
     );
 
-    // 2. Verified Verify-Key with low NWK FC = 2 proves TCLK possession and re-anchors NWK FC = 2!
+    // 2. An APS-unsecured Verify-Key against an already-active TCLK MUST NOT re-anchor
+    // incoming_nwk_fc (R5 S11-1: static HMAC-AES-MMO hash is replayable without APS security).
     let verify = VerifyKeyCommand {
         key_type: REQUEST_KEY_TYPE_TC_LINK_KEY,
         src_ieee: dev_ieee,
@@ -597,10 +598,10 @@ fn r4_s11_2_tc_rejoin_fc_reset_requires_key_proof() {
         }
     );
 
-    // 3. Subsequent Data frame with NWK FC = 3 (> re-anchored 2) is now accepted!
+    // Subsequent Data frame with NWK FC = 3 is STILL rejected because NWK FC was not re-anchored.
     let mut data_aps3 = ApsHeader::unicast_ha(1, 1, CLUSTER_ON_OFF, 4, false).encode();
     data_aps3.extend_from_slice(&zcl_frame);
-    let rx_after = build_nwk_rx(
+    let rx_still_blocked = build_nwk_rx(
         dev_short,
         dev_short,
         COORDINATOR_SHORT_ADDR,
@@ -611,6 +612,46 @@ fn r4_s11_2_tc_rejoin_fc_reset_requires_key_proof() {
         3,
         5,
         &data_aps3,
+    );
+    assert_eq!(
+        host.handle_spinel_rx(&rx_still_blocked, 4_500_000),
+        Err(HostError::Nwk(NwkError::ReplayDetected))
+    );
+
+    // 3. An APS-secured Verify-Key (proving unique TCLK possession with strictly increasing APS FC)
+    // DOES re-anchor incoming_nwk_fc so subsequent Data frames succeed!
+    let verify_sec_aps = encrypt_aps_cmd(5, 1, dev_ieee, &tclk, &verify.encode());
+    let rx_verify_sec = build_nwk_rx(
+        dev_short,
+        dev_short,
+        COORDINATOR_SHORT_ADDR,
+        dev_ieee,
+        Some(dev_ieee),
+        NwkFrameType::Data,
+        30,
+        3,
+        6,
+        &verify_sec_aps,
+    );
+    assert_eq!(
+        host.handle_spinel_rx(&rx_verify_sec, 4_800_000).unwrap(),
+        HostEvent::TclkVerified {
+            device_ieee: dev_ieee
+        }
+    );
+    let mut data_aps4 = ApsHeader::unicast_ha(1, 1, CLUSTER_ON_OFF, 6, false).encode();
+    data_aps4.extend_from_slice(&zcl_frame);
+    let rx_after = build_nwk_rx(
+        dev_short,
+        dev_short,
+        COORDINATOR_SHORT_ADDR,
+        dev_ieee,
+        Some(dev_ieee),
+        NwkFrameType::Data,
+        30,
+        4,
+        7,
+        &data_aps4,
     );
     assert!(host.handle_spinel_rx(&rx_after, 5_000_000).is_ok());
 }
@@ -676,11 +717,24 @@ fn r4_s11_4_closed_permit_join_rejoin_capped_and_no_spoofed_alias() {
         queued_devices <= 4,
         "closed-permit-join unsecured rejoin indirect queue must be capped at 4 (got {queued_devices})"
     );
-    // Polling with spoofed_short 0x6400 MUST NOT resolve via rejoin_poll_aliases!
+    // R5 E7-1: 1 poll alias per accepted known SED IEEE is allowed when permit_join is closed,
+    // so the device's first changed short address 0x6400 can poll its Rejoin Response,
+    // while a second spoofed short address 0x6500 for the same IEEE is refused!
+    let ieee0 = 0x0015_8D00_5400_0001u64;
+    let rx_second_alias = build_unsecured_rejoin_rx(0x6500, 0x6500, ieee0, 0x80, 9);
+    let _ = host.handle_spinel_rx(&rx_second_alias, 6_000_000);
     assert_eq!(
-        host.handle_spinel_rx(&build_mac_data_req_short(0x6400, 10), 20_000)
+        host.handle_spinel_rx(&build_mac_data_req_short(0x6500, 10), 6_020_000)
             .unwrap(),
         HostEvent::IgnoredMacFrame(FrameType::MacCommand)
+    );
+    assert_eq!(
+        host.handle_spinel_rx(&build_mac_data_req_short(0x6400, 11), 6_030_000)
+            .unwrap(),
+        HostEvent::IndirectPoll {
+            device_ieee: ieee0,
+            frame_sent: true,
+        }
     );
 }
 

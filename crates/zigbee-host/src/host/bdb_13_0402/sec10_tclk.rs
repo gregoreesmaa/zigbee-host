@@ -139,9 +139,10 @@ impl ZigbeeHost {
 
     /// Register a pre-derived 16-byte install-code Trust Center Link Key directly for `device_ieee`
     /// (e.g. ZNP `APP_CNF_BDB_ADD_INSTALLCODE` with `format == 0x02`).
-    pub fn register_install_code_key(&mut self, device_ieee: u64, key: [u8; 16]) {
+    pub fn register_install_code_key(&mut self, device_ieee: u64, mut key: [u8; 16]) {
         self.install_code_keys
             .insert(device_ieee, Zeroizing::new(key));
+        key.zeroize();
         self.invalidate_tclk_cipher_cache(device_ieee);
     }
 
@@ -257,11 +258,10 @@ impl ZigbeeHost {
     pub(in crate::host) fn stage_pending_tclk(
         &mut self,
         device_ieee: u64,
-        mut new_tclk: [u8; 16],
+        new_tclk: &[u8; 16],
         now_us: u64,
     ) {
-        let new_tclk_z = Zeroizing::new(new_tclk);
-        new_tclk.zeroize();
+        let new_tclk_z = Zeroizing::new(*new_tclk);
         self.pending_tclk_seq = self.pending_tclk_seq.wrapping_add(1);
         let seq = self.pending_tclk_seq;
         let expires_at_us = if now_us == 0 {
@@ -294,8 +294,9 @@ impl ZigbeeHost {
     /// Must be called before the joining device sends APS `Request-Key` (`0x08`).
     /// The staged key is NOT promoted to `device_link_keys` until `Verify-Key` (`0x0F`)
     /// succeeds with a valid `HMAC-AES-MMO(TCLK, 0x03)` hash.
-    pub fn register_pending_tclk(&mut self, device_ieee: u64, new_tclk: [u8; 16]) {
-        self.stage_pending_tclk(device_ieee, new_tclk, self.last_tick_us);
+    pub fn register_pending_tclk(&mut self, device_ieee: u64, mut new_tclk: [u8; 16]) {
+        self.stage_pending_tclk(device_ieee, &new_tclk, self.last_tick_us);
+        new_tclk.zeroize();
     }
 
     /// Configure a 32-byte CSPRNG seed for automatic per-device TCLK generation when an APS
@@ -428,6 +429,18 @@ impl ZigbeeHost {
         *self.device_link_key_ref(device_ieee)
     }
 
+    /// Return the initial join link key for `device_ieee`: its registered install-code key
+    /// if present, otherwise [`ZIGBEE_ALLIANCE_09_KEY`]. Used for `Transport-Key(NWK)` on
+    /// MAC Association so factory-reset Zigbee 3.0 devices can re-pair while keeping their
+    /// previously verified TCLK intact until `Verify-Key` succeeds.
+    pub fn initial_join_link_key(&self, device_ieee: u64) -> [u8; 16] {
+        *self
+            .install_code_keys
+            .get(&device_ieee)
+            .map(|k| &**k)
+            .unwrap_or(&ZIGBEE_ALLIANCE_09_KEY)
+    }
+
     /// Handle a Zigbee 3.0 TCLK `Request-Key` (`0x08`) using an explicit caller-supplied
     /// unique CSPRNG `new_tclk` (`13-0402-13` §10.3.2).
     ///
@@ -439,14 +452,17 @@ impl ZigbeeHost {
         &mut self,
         src_short: u16,
         device_ieee: u64,
-        new_tclk: [u8; 16],
+        mut new_tclk: [u8; 16],
     ) -> Result<Vec<u8>, HostError> {
-        self.handle_tclk_request_key_with_new_key_at(
+        let res = self.handle_tclk_request_key_with_new_key_at(
             src_short,
             device_ieee,
-            new_tclk,
+            &new_tclk,
             self.last_tick_us,
-        )
+            false,
+        );
+        new_tclk.zeroize();
+        res
     }
 
     #[inline(never)]
@@ -454,26 +470,27 @@ impl ZigbeeHost {
         &mut self,
         src_short: u16,
         device_ieee: u64,
-        mut new_tclk: [u8; 16],
+        new_tclk: &[u8; 16],
         now_us: u64,
+        use_initial_join_key: bool,
     ) -> Result<Vec<u8>, HostError> {
-        let res = (|| {
-            let current_key = self.device_link_key_ref(device_ieee);
-            let is_zero = bool::from(new_tclk.ct_eq(&[0u8; 16]));
-            let is_wk = bool::from(new_tclk.ct_eq(&ZIGBEE_ALLIANCE_09_KEY));
-            let is_same = bool::from(new_tclk.ct_eq(current_key));
-            if is_zero || is_wk || is_same {
-                return Err(HostError::ApsZcl(ApsZclError::Crypto(CcmError::AuthFailed)));
-            }
-            let cmd = TransportLinkKeyCommand {
-                link_key: new_tclk,
-                dst_ieee: device_ieee,
-                src_ieee: self.config.ext_addr,
-            };
-            let aps_cnt = self.shaper.alloc_aps_counter();
-            let aps_fc = self.alloc_aps_frame_counter()?;
-            let aps_bytes = if let Some(custom_key) = self.device_custom_link_key_ref(device_ieee) {
-                build_transport_link_key_aps(&cmd, aps_cnt, aps_fc, custom_key)?
+        let current_key = self.device_link_key_ref(device_ieee);
+        let is_zero = bool::from(new_tclk.ct_eq(&[0u8; 16]));
+        let is_wk = bool::from(new_tclk.ct_eq(&ZIGBEE_ALLIANCE_09_KEY));
+        let is_same = bool::from(new_tclk.ct_eq(current_key));
+        if is_zero || is_wk || is_same {
+            return Err(HostError::ApsZcl(ApsZclError::Crypto(CcmError::AuthFailed)));
+        }
+        let cmd = TransportLinkKeyCommand {
+            link_key: *new_tclk,
+            dst_ieee: device_ieee,
+            src_ieee: self.config.ext_addr,
+        };
+        let aps_cnt = self.shaper.alloc_aps_counter();
+        let aps_fc = self.alloc_aps_frame_counter()?;
+        let aps_bytes = if use_initial_join_key {
+            if let Some(ic_key) = self.install_code_keys.get(&device_ieee) {
+                build_transport_link_key_aps(&cmd, aps_cnt, aps_fc, ic_key)?
             } else {
                 build_transport_link_key_aps_with_cipher(
                     &cmd,
@@ -481,12 +498,19 @@ impl ZigbeeHost {
                     aps_fc,
                     &self.well_known_klk_cipher,
                 )?
-            };
-            self.stage_pending_tclk(device_ieee, new_tclk, now_us);
-            self.build_encrypted_nwk_data_spinel(src_short, true, &aps_bytes)
-        })();
-        new_tclk.zeroize();
-        res
+            }
+        } else if let Some(custom_key) = self.device_custom_link_key_ref(device_ieee) {
+            build_transport_link_key_aps(&cmd, aps_cnt, aps_fc, custom_key)?
+        } else {
+            build_transport_link_key_aps_with_cipher(
+                &cmd,
+                aps_cnt,
+                aps_fc,
+                &self.well_known_klk_cipher,
+            )?
+        };
+        self.stage_pending_tclk(device_ieee, new_tclk, now_us);
+        self.build_encrypted_nwk_data_spinel(src_short, true, &aps_bytes)
     }
 
     /// Handle a Zigbee 3.0 TCLK `Verify-Key` (`0x0F`) by checking `HMAC-AES-MMO(TCLK, 0x03)`
@@ -552,6 +576,7 @@ impl ZigbeeHost {
                     rec.link_key = Some(*promoted);
                     rec.incoming_aps_fc = 0;
                     rec.flags &= !DEV_FLAG_HAS_APS_FC;
+                    self.addr_table_dirty = true;
                     self.rx_fc_dirty = true;
                     self.invalidate_tclk_cipher_cache(cmd.src_ieee);
                 } else {
@@ -605,6 +630,7 @@ impl ZigbeeHost {
         aps: &ApsHeader,
         cmd_payload: &[u8],
         aps_originator_ieee: u64,
+        use_initial_join_key: bool,
         now_us: u64,
     ) -> Result<(HostEvent, Option<RxApsMeta>), HostError> {
         let src_addr = nwk_header.src_addr;
@@ -666,8 +692,9 @@ impl ZigbeeHost {
             let tk_frame = self.handle_tclk_request_key_with_new_key_at(
                 src_addr,
                 aps_originator_ieee,
-                *new_tclk,
+                &new_tclk,
                 now_us,
+                use_initial_join_key,
             )?;
             self.record_tclk_diag(
                 DIAG_TX_TRANSPORT_TCLK,
@@ -763,14 +790,16 @@ impl ZigbeeHost {
                 u16::from(aps.aps_counter),
                 now_us,
             );
-            if let Some((fc_ieee, nwk_fc)) = deferred_nwk_fc {
-                if fc_ieee == verify.src_ieee {
-                    if let Some(rec) = self.ensure_device_entry_mut(fc_ieee) {
-                        rec.incoming_nwk_fc = nwk_fc;
-                        rec.flags |= DEV_FLAG_HAS_NWK_FC;
-                        self.rx_fc_dirty = true;
+            if had_pending || verified_pending_aps_fc.is_some() {
+                if let Some((fc_ieee, nwk_fc)) = deferred_nwk_fc {
+                    if fc_ieee == verify.src_ieee {
+                        if let Some(rec) = self.ensure_device_entry_mut(fc_ieee) {
+                            rec.incoming_nwk_fc = nwk_fc;
+                            rec.flags |= DEV_FLAG_HAS_NWK_FC;
+                            self.rx_fc_dirty = true;
+                        }
+                        self.pending_tc_rejoin_fc_reset.remove(&fc_ieee);
                     }
-                    self.pending_tc_rejoin_fc_reset.remove(&fc_ieee);
                 }
             }
             if let Some(pending_fc) = verified_pending_aps_fc {

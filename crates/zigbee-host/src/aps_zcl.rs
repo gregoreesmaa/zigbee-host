@@ -1274,6 +1274,10 @@ fn encrypt_aps_command_with_cipher(
     cipher: &Aes128,
     payload: &mut [u8],
 ) -> Result<Vec<u8>, ApsZclError> {
+    if aps_frame_counter == u32::MAX {
+        payload.zeroize();
+        return Err(ApsZclError::Nwk(NwkError::FrameCounterExhausted));
+    }
     let aps_hdr = ApsHeader::command(aps_counter, true, ack_request);
     let mut aps_hdr_buf = [0u8; 9];
     let aps_hdr_len = aps_hdr.try_encode_into(&mut aps_hdr_buf)?;

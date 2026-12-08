@@ -312,6 +312,10 @@ pub fn parse_gp_frame<'a>(
             GpDirection::FromZgpd,
         )
     };
+    if auto_commissioning && rx_after_tx {
+        // Per ZGP 14-0563-19 §A.1.4.1.2–3, Auto-Commissioning and RxAfterTx are mutually exclusive.
+        return Err(GpError::InvalidNwkFrameControl(b0));
+    }
 
     let (src_id, src_ieee, endpoint, sec_frame_counter, mic, payload_slice) = match frame_type {
         GpFrameType::Maintenance => {
@@ -402,6 +406,18 @@ fn encode_gp_header_into(frame: &GpFrame<'_>, out: &mut [u8]) -> Result<usize, G
         && !matches!(frame.security_level, GpSecurityLevel::NoSecurity)
     {
         return Err(GpError::InvalidSecurityLevel(frame.security_level as u8));
+    }
+    if !matches!(frame.frame_type, GpFrameType::Maintenance)
+        && frame.auto_commissioning
+        && frame.rx_after_tx
+    {
+        // Per ZGP 14-0563-19 §A.1.4.1.2–3, Auto-Commissioning and RxAfterTx are mutually exclusive.
+        return Err(GpError::InvalidNwkFrameControl(
+            (frame.frame_type as u8)
+                | GP_NWK_FCF_PROTO_VER_GP
+                | GP_NWK_FCF_AUTO_COMM_BIT
+                | GP_NWK_FCF_EXT_BIT,
+        ));
     }
     let hdr_len = frame.header_len();
     if out.len() < hdr_len {

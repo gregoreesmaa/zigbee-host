@@ -18,17 +18,28 @@ impl ZigbeeHost {
         mac: &ParsedFrame<'_>,
         now_us: u64,
     ) -> Result<(HostEvent, Option<RxApsMeta>), HostError> {
+        if mac.prefix.fcf.security_enabled {
+            return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
+        }
         let mac_src_ieee = match mac.prefix.src_addr {
             Addr::Extended(e) => Some(e),
             _ => None,
         };
-        let gp = parse_gp_frame(mac.payload, mac_src_ieee).map_err(|e| match e {
-            GpError::TooShort => HostError::Nwk(NwkError::TooShort),
-            GpError::MissingMacSrcIeee => HostError::Nwk(NwkError::MissingSourceIeee),
-            _ => HostError::Nwk(NwkError::InvalidFrameType(
-                mac.payload.first().copied().unwrap_or(0),
-            )),
-        })?;
+        let gp = match parse_gp_frame(mac.payload, mac_src_ieee) {
+            Ok(gp) => gp,
+            Err(GpError::InvalidNwkFrameControl(_)) => {
+                return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
+            }
+            Err(GpError::TooShort) => return Err(HostError::Nwk(NwkError::TooShort)),
+            Err(GpError::MissingMacSrcIeee) => {
+                return Err(HostError::Nwk(NwkError::MissingSourceIeee));
+            }
+            Err(_) => {
+                return Err(HostError::Nwk(NwkError::InvalidFrameType(
+                    mac.payload.first().copied().unwrap_or(0),
+                )));
+            }
+        };
         // 14-0563-19 §A.1.5.1.1 (p. 44): silently drop frames with Direction = 0b1 (ToZgpd),
         // AutoCommissioning && RxAfterTx, reserved dGP stub command IDs (>= 0xF0), or invalid
         // Data GPDF addressing (SrcID 0 / >=0xFFFF_FFF9, IEEE 0 / u64::MAX, Endpoint 0xF1..=0xFE).

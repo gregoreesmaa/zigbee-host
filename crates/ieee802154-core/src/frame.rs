@@ -921,9 +921,11 @@ pub fn build_frame(frame: &FrameBuilder<'_>, out: &mut [u8]) -> Result<usize, Fr
     if frame.fcf.ie_present && frame.fcf.frame_version != FrameVersion::Ieee2015 {
         return Err(FrameError::InvalidIe);
     }
+    if frame.fcf.seq_num_suppression && frame.fcf.frame_version != FrameVersion::Ieee2015 {
+        return Err(FrameError::InvalidFrameVersion);
+    }
 
-    let seq_suppressed =
-        frame.fcf.frame_version == FrameVersion::Ieee2015 && frame.fcf.seq_num_suppression;
+    let seq_suppressed = frame.fcf.seq_num_suppression;
     let seq = if !seq_suppressed {
         Some(frame.seq_num.ok_or(FrameError::TooShort)?)
     } else {

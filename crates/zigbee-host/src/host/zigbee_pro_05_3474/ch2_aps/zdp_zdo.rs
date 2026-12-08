@@ -894,7 +894,11 @@ impl ZigbeeHost {
                         None,
                     )));
                 } else if !is_broadcast {
-                    let status = self.zdo_non_coord_desc_status(nwk_addr);
+                    let status = if !matches!(endpoint, 1..=240 | 242) {
+                        ZDO_STATUS_INVALID_EP
+                    } else {
+                        self.zdo_non_coord_desc_status(nwk_addr)
+                    };
                     let replied = self.build_zdo_reply_spinel(
                         src_addr,
                         ZDO_SIMPLE_DESC_RSP,

@@ -6,13 +6,9 @@
 
 use alloc::vec::Vec;
 
-use ieee802154_core::frame::{
-    build_frame, Addr, AddrMode, FrameBuilder, FrameControl, FrameType, FrameVersion, MAX_PSDU_LEN,
-};
-use ieee802154_core::spinel::{Iid, SpinelCmd, SpinelHeader, SpinelProp};
+use ieee802154_core::frame::MAX_PSDU_LEN;
 use zigbee_host::{
-    build_leave_cmd, encrypt_nwk_frame_into, ApsDeliveryMode, ApsHeader, DeviceAnnce, DeviceType,
-    LeaveCmd, NwkAuxSecHeader, NwkFrameControl, NwkHeader, RxApsMeta, ZigbeeHost, PROFILE_ZDO,
+    ApsDeliveryMode, ApsHeader, DeviceAnnce, DeviceType, RxApsMeta, ZigbeeHost, PROFILE_ZDO,
 };
 use zigbee_znp::{
     zdo_cmd, MtCmdType, MtFrameRef, MtSubsys, NvStore, ZdoLeaveInd, ZdoMsgCbIncomingRef, ZnpStatus,
@@ -20,8 +16,8 @@ use zigbee_znp::{
 };
 
 use crate::ncp::{
-    flush_host_spinel_into, FrameQueue, ZigbeeNcp, COORD_SHORT_ADDR, MAC_BROADCAST_ADDR,
-    NWK_BROADCAST_RX_ON_IDLE, ZDO_DEVICE_ANNCE_CLUSTER,
+    first_channel_from_mask, flush_host_spinel_into, FrameQueue, ZigbeeNcp, COORD_SHORT_ADDR,
+    MAC_BROADCAST_ADDR, NWK_BROADCAST_RX_ON_IDLE, ZDO_DEVICE_ANNCE_CLUSTER,
 };
 
 impl<N: NvStore> ZigbeeNcp<N> {
@@ -347,8 +343,12 @@ impl<N: NvStore> ZigbeeNcp<N> {
 pub(crate) enum SendZdoOutcome {
     /// Answered locally with a typed MT `ZDO_*_RSP` AREQ `(cmd1, payload)` (no RF TX).
     LocalRsp(u8, Vec<u8>),
-    /// Enqueued an OTA ZDO frame over RF (with optional newly-bumped `nwkUpdateId`).
-    SentRf { bumped_nwk_update_id: Option<u8> },
+    /// Enqueued an OTA ZDO frame over RF (with optional newly-bumped `nwkUpdateId` and
+    /// optional deferred 9 s channel switch target from `ZDO_MGMT_NWK_UPDATE_REQ` `0xFE`).
+    SentRf {
+        bumped_nwk_update_id: Option<u8>,
+        scheduled_channel_switch: Option<u8>,
+    },
     /// Dropped (no host, FC persist blocked, or malformed payload).
     None,
 }
@@ -491,13 +491,9 @@ pub(crate) fn handle_send_zdo(
                             if fc_persist_blocked {
                                 ZnpStatus::Failure.as_u8()
                             } else {
-                                let seq = *zdo_tsn;
-                                *zdo_tsn = zdo_tsn.wrapping_add(1);
-                                match build_encrypted_nwk_leave_spinel(
-                                    host,
+                                match host.build_encrypted_nwk_leave_request_spinel(
                                     child_short,
                                     device_ieee,
-                                    seq,
                                     remove_children,
                                     rejoin,
                                 ) {
@@ -548,6 +544,7 @@ pub(crate) fn handle_send_zdo(
     let mut leave_body = [0u8; 9];
     let mut nwk_upd_body = [0u8; 8];
     let mut bumped_nwk_update_id: Option<u8> = None;
+    let mut scheduled_channel_switch: Option<u8> = None;
     let (dst_short, body): (u16, &[u8]) = match cluster_id {
         // ZDO_NWK_ADDR_REQ (0x0000): MT payload is [IEEE(8), ReqType(1), StartIndex(1)]
         // with no leading DstAddr; broadcast to all rx-on-when-idle devices (0xFFFD).
@@ -629,6 +626,9 @@ pub(crate) fn handle_send_zdo(
                     6
                 }
                 0xFE => {
+                    let channel_mask =
+                        u32::from_le_bytes([payload[3], payload[4], payload[5], payload[6]]);
+                    scheduled_channel_switch = first_channel_from_mask(channel_mask);
                     let new_id = host.bump_nwk_update_id();
                     bumped_nwk_update_id = Some(new_id);
                     nwk_upd_body[5] = new_id;
@@ -677,81 +677,8 @@ pub(crate) fn handle_send_zdo(
     }
     SendZdoOutcome::SentRf {
         bumped_nwk_update_id,
+        scheduled_channel_switch,
     }
-}
-
-/// Build an NWK-encrypted `Leave` command Spinel `StreamRaw` TX frame addressed to a child
-/// when the host sends `ZDO_MGMT_LEAVE_REQ` with `DstAddr == 0x0000` (`05-3474-23` §2.4.3.3.4).
-fn build_encrypted_nwk_leave_spinel(
-    host: &mut ZigbeeHost,
-    dst_short: u16,
-    dst_ieee: u64,
-    seq: u8,
-    remove_children: bool,
-    rejoin: bool,
-) -> Result<Vec<u8>, ()> {
-    let nwk_fc = host.next_nwk_frame_counter().map_err(|_| ())?;
-    let coord_ieee = host.config().ext_addr;
-    let key_seq = host.config().network_key_seq_num;
-    let pan_id = host.config().pan_id;
-    let leave_bytes = build_leave_cmd(&LeaveCmd {
-        remove_children,
-        request: true,
-        rejoin,
-    });
-    let mut nwk_fcf = NwkFrameControl::command_secured();
-    nwk_fcf.dst_ieee = true;
-    nwk_fcf.src_ieee = true;
-    let nwk_hdr = NwkHeader {
-        frame_ctrl: nwk_fcf,
-        dst_addr: dst_short,
-        src_addr: COORD_SHORT_ADDR,
-        radius: 1,
-        seq_num: seq,
-        dst_ieee: Some(dst_ieee),
-        src_ieee: Some(coord_ieee),
-        multicast_ctrl: None,
-        source_route: None,
-    };
-    let aux = NwkAuxSecHeader::network_key(nwk_fc, coord_ieee, key_seq);
-    let mut nwk_buf = [0u8; MAX_PSDU_LEN];
-    let nwk_len = encrypt_nwk_frame_into(
-        &nwk_hdr,
-        &aux,
-        &leave_bytes,
-        host.nwk_cipher(),
-        &mut nwk_buf,
-    )
-    .map_err(|_| ())?;
-    let builder = FrameBuilder {
-        fcf: FrameControl {
-            frame_type: FrameType::Data,
-            security_enabled: false,
-            frame_pending: false,
-            ack_request: dst_short < 0xFFF8,
-            pan_id_compression: true,
-            seq_num_suppression: false,
-            ie_present: false,
-            dst_addr_mode: AddrMode::Short,
-            frame_version: FrameVersion::Ieee2003,
-            src_addr_mode: AddrMode::Short,
-        },
-        seq_num: Some(seq),
-        dst_pan_id: Some(pan_id),
-        dst_addr: Addr::Short(dst_short),
-        src_pan_id: None,
-        src_addr: Addr::Short(COORD_SHORT_ADDR),
-        aux_security: None,
-        header_ies: &[],
-        payload: &nwk_buf[..nwk_len],
-    };
-    let mut out = alloc::vec![0u8; 3 + nwk_len + 11];
-    out[0] = SpinelHeader::new(Iid::Zigbee, 0).to_byte();
-    out[1] = SpinelCmd::PropValueSet as u8;
-    out[2] = SpinelProp::StreamRaw.to_u32() as u8;
-    let psdu_len = build_frame(&builder, &mut out[3..]).map_err(|_| ())?;
-    out.truncate(3 + psdu_len);
-    Ok(out)
 }
 
 /// Build local coordinator `ZDO_NWK_ADDR_RSP` (`0x4580`) or `ZDO_IEEE_ADDR_RSP` (`0x4581`)

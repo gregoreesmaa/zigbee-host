@@ -250,7 +250,15 @@ fn r3_02_reject_max_frame_counter_nwk_and_aps() {
         source_route: None,
     };
     let aux = NwkAuxSecHeader::network_key(u32::MAX, dev_ieee, 0);
-    let enc_nwk = encrypt_nwk_frame(&hdr, &aux, &[0xAA, 0xBB], &TEST_NWK_KEY).unwrap();
+    assert_eq!(
+        encrypt_nwk_frame(&hdr, &aux, &[0xAA, 0xBB], &TEST_NWK_KEY),
+        Err(NwkError::FrameCounterExhausted)
+    );
+    let aux_valid = NwkAuxSecHeader::network_key(u32::MAX - 1, dev_ieee, 0);
+    let mut enc_nwk = encrypt_nwk_frame(&hdr, &aux_valid, &[0xAA, 0xBB], &TEST_NWK_KEY).unwrap();
+    // Patch wire frame_counter bytes (offset hdr.encoded_len() + 1..+5) to u32::MAX to test RX guard.
+    let fc_off = hdr.encoded_len() + 1;
+    enc_nwk[fc_off..fc_off + 4].copy_from_slice(&u32::MAX.to_le_bytes());
     let mut out = [0u8; MAX_PSDU_LEN];
     let aes_nwk = Aes128::new(&TEST_NWK_KEY);
     assert_eq!(
