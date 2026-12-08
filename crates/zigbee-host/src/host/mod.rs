@@ -91,6 +91,10 @@ pub const MAX_INDIRECT_TX_PER_DEVICE: usize = 16;
 /// Maximum distinct destination IEEE addresses buffered simultaneously in `indirect_tx_queue` (`32`).
 pub const MAX_INDIRECT_TX_DEVICES: usize = 32;
 
+/// Maximum distinct unverified pending-join IEEE addresses allowed simultaneously in
+/// `indirect_tx_queue` (`8`), reserving at least `24` slots for already-paired children.
+pub const MAX_PENDING_JOIN_INDIRECT_DEVICES: usize = 8;
+
 /// Maximum distinct unknown/denied association IEEE entries allowed simultaneously in
 /// `indirect_tx_queue` (`4`), preventing unauthenticated `AssociationRequest` floods from
 /// exhausting heap or RCP `MacSrcMatch` slots.
@@ -645,9 +649,19 @@ pub(in crate::host) struct PendingJoinTimeout {
     pub(in crate::host) parent_short: u16,
     pub(in crate::host) device_short: u16,
     pub(in crate::host) deadline_us: u64,
-    pub(in crate::host) last_read_only_nwk_fc: Option<u32>,
     pub(in crate::host) is_direct_end_device: bool,
     pub(in crate::host) rx_on_when_idle: bool,
+}
+
+/// Pending Trust Center rejoin / factory-reset FC-reset window entry for a device IEEE.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::host) struct PendingTcRejoinEntry {
+    pub(in crate::host) ts_us: u64,
+    pub(in crate::host) allow_fc_reset: bool,
+    pub(in crate::host) last_read_only_nwk_fc: Option<u32>,
+    /// Verified-TCLK router `Update-Device(TrustCenterRejoin)` new `(device_short, parent_short)`
+    /// allowed to rebind on the matching `Device_annce`.
+    pub(in crate::host) tc_rejoin_new_short: Option<(u16, u16)>,
 }
 
 /// Relayed NWK broadcast queued for pseudo-random `0..=64_000` us jitter (`05-3474-23` §3.6.6).
@@ -819,7 +833,7 @@ pub struct ZigbeeHost {
     indirect_tx_queue: FxHashMap<u64, VecDeque<IndirectTxEntry>>,
     rejoin_poll_aliases: FxHashMap<u16, u64>,
     pending_rejoin_sleepy: FxHashMap<u64, u64>,
-    pending_tc_rejoin_fc_reset: FxHashMap<u64, (u64, bool)>,
+    pending_tc_rejoin_fc_reset: FxHashMap<u64, PendingTcRejoinEntry>,
     next_indirect_tx_expiry_us: u64,
     next_child_aging_due_us: u64,
     aps_dup_table: Box<ApsDupTable>,

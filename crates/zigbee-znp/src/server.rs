@@ -3025,9 +3025,13 @@ impl<N: NvStore> ZnpServer<N> {
             if cur_len <= 256 {
                 let mut stack_buf = Zeroizing::new([0u8; 256]);
                 let populated_len = if existing_len.is_some() {
-                    self.nv
-                        .get_into(sys_id, item_id, sub_id, &mut stack_buf[..cur_len])
-                        .unwrap_or(0)
+                    let Some(n) =
+                        self.nv
+                            .get_into(sys_id, item_id, sub_id, &mut stack_buf[..cur_len])
+                    else {
+                        return ZnpStatus::NvOperFailed.as_u8();
+                    };
+                    n.min(cur_len)
                 } else if let Some(def_len) = default_len {
                     let _ = fill_nv_default(sys_id, item_id, sub_id, &mut stack_buf[..def_len]);
                     def_len

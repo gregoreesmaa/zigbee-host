@@ -327,9 +327,14 @@ impl ZigbeeHost {
     pub(in crate::host) fn handle_nwk_route_record_rx(
         &mut self,
         src_addr: u16,
+        nwk_src_ieee: Option<u64>,
         nwk_payload: &[u8],
         now_us: u64,
     ) -> Result<(), HostError> {
+        if nwk_src_ieee.is_some_and(|e| self.short_to_ieee.get(&src_addr).is_some_and(|&b| b != e))
+        {
+            return Ok(());
+        }
         let mut relays = [0u16; MAX_SOURCE_ROUTE_HOPS];
         let count = parse_route_record_cmd_into(nwk_payload, &mut relays)?;
         if src_addr != COORDINATOR_SHORT_ADDR

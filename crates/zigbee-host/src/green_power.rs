@@ -852,18 +852,33 @@ impl GpReplayTable {
         let mut first_free: Option<usize> = None;
         let mut oldest_shared: Option<(usize, u64)> = None;
         let mut oldest_any: Option<(usize, u64)> = None;
+        let mut ieee_wildcard_idx: Option<usize> = None;
+        let mut ieee_max_fc: Option<u32> = None;
+        let is_ieee_wildcard_ep = app_id == GpAppId::Ieee && matches!(ep, 0x00 | 0xFF);
 
         for (i, entry) in self.entries.iter_mut().enumerate() {
             if entry.occupied {
-                if entry.app_id == app_id && entry.device_id == device_id && entry.endpoint == ep {
-                    if fc <= entry.last_fc {
-                        return Err(GpError::ReplayDetected);
+                if entry.app_id == app_id && entry.device_id == device_id {
+                    if entry.endpoint == ep {
+                        if fc <= entry.last_fc {
+                            return Err(GpError::ReplayDetected);
+                        }
+                        self.seq = self.seq.wrapping_add(1);
+                        entry.last_fc = fc;
+                        entry.lru_seq = self.seq;
+                        entry.is_individual |= is_individual;
+                        return Ok(());
                     }
-                    self.seq = self.seq.wrapping_add(1);
-                    entry.last_fc = fc;
-                    entry.lru_seq = self.seq;
-                    entry.is_individual |= is_individual;
-                    return Ok(());
+                    if app_id == GpAppId::Ieee {
+                        if !is_ieee_wildcard_ep && matches!(entry.endpoint, 0x00 | 0xFF) {
+                            if ieee_wildcard_idx.is_none() {
+                                ieee_wildcard_idx = Some(i);
+                            }
+                        } else if is_ieee_wildcard_ep {
+                            ieee_max_fc =
+                                Some(ieee_max_fc.map_or(entry.last_fc, |m| m.max(entry.last_fc)));
+                        }
+                    }
                 }
                 if oldest_any.is_none_or(|(_, s)| entry.lru_seq < s) {
                     oldest_any = Some((i, entry.lru_seq));
@@ -873,6 +888,23 @@ impl GpReplayTable {
                 }
             } else if first_free.is_none() {
                 first_free = Some(i);
+            }
+        }
+
+        if let Some(w_idx) = ieee_wildcard_idx {
+            let entry = &mut self.entries[w_idx];
+            if fc <= entry.last_fc {
+                return Err(GpError::ReplayDetected);
+            }
+            self.seq = self.seq.wrapping_add(1);
+            entry.last_fc = fc;
+            entry.lru_seq = self.seq;
+            entry.is_individual |= is_individual;
+            return Ok(());
+        }
+        if let Some(max_fc) = ieee_max_fc {
+            if fc <= max_fc {
+                return Err(GpError::ReplayDetected);
             }
         }
 

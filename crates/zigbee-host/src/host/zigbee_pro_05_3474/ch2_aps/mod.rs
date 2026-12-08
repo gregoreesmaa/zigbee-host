@@ -152,7 +152,27 @@ impl ZigbeeHost {
             && aps.profile_id == Some(PROFILE_ZDO)
             && aps.dst_endpoint == Some(0)
             && aps.cluster_id == Some(ZDO_DEVICE_ANNCE);
-        if !is_unencrypted_device_annce {
+        let pending_cmd_joiner_ieee = if aps.frame_type == ApsFrameType::Command {
+            nwk_header
+                .src_ieee
+                .or(aps_aux_source_ieee)
+                .filter(|ieee| {
+                    self.pending_join_timeouts
+                        .get(ieee)
+                        .is_some_and(|p| p.device_short == src_addr && now_us < p.deadline_us)
+                })
+                .filter(|_| {
+                    self.short_to_ieee.get(&src_addr).is_none_or(|&holder| {
+                        self.devices
+                            .get(&holder)
+                            .and_then(|r| r.link_key.as_ref())
+                            .is_none()
+                    })
+                })
+        } else {
+            None
+        };
+        if !is_unencrypted_device_annce && pending_cmd_joiner_ieee.is_none() {
             if let (Some(&bound_ieee), Some(hdr_ieee)) =
                 (self.short_to_ieee.get(&src_addr), nwk_header.src_ieee)
             {
@@ -161,8 +181,8 @@ impl ZigbeeHost {
                 }
             }
         }
-        let aps_originator_ieee = nwk_header
-            .src_ieee
+        let aps_originator_ieee = pending_cmd_joiner_ieee
+            .or(nwk_header.src_ieee)
             .or_else(|| self.short_to_ieee.get(&src_addr).copied())
             .or(aps_aux_source_ieee)
             .or_else(|| {

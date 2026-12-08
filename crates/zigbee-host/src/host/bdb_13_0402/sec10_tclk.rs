@@ -220,7 +220,6 @@ impl ZigbeeHost {
                 parent_short,
                 device_short,
                 deadline_us,
-                last_read_only_nwk_fc: None,
                 is_direct_end_device,
                 rx_on_when_idle,
             },
@@ -702,6 +701,8 @@ impl ZigbeeHost {
                     && pending_join.is_none_or(|pjt| pjt.parent_short == COORDINATOR_SHORT_ADDR)
                     && src_short != COORDINATOR_SHORT_ADDR
                     && src_short < 0xFFF8
+                    && self.short_to_ieee.get(&src_short) == Some(&cmd.src_ieee)
+                    && self.ieee_to_short(cmd.src_ieee) == Some(src_short)
                     && self.source_routes.get_relays(src_short).is_none()
                 {
                     let mut child_state_changed = false;
@@ -736,6 +737,8 @@ impl ZigbeeHost {
                     && pjt.rx_on_when_idle
                     && src_short != COORDINATOR_SHORT_ADDR
                     && src_short < 0xFFF8
+                    && self.short_to_ieee.get(&src_short) == Some(&cmd.src_ieee)
+                    && self.ieee_to_short(cmd.src_ieee) == Some(src_short)
                     && self.source_routes.get_relays(src_short).is_none()
                 {
                     let mut child_state_changed = false;
@@ -902,6 +905,7 @@ impl ZigbeeHost {
                         if pjt.parent_short == COORDINATOR_SHORT_ADDR {
                             self.source_routes.remove(src_addr);
                         } else {
+                            self.pending_rejoin_sleepy.remove(&aps_originator_ieee);
                             self.seed_fallback_source_route_from_parent(
                                 pjt.parent_short,
                                 src_addr,
@@ -1046,9 +1050,9 @@ impl ZigbeeHost {
                 } else if self
                     .pending_tc_rejoin_fc_reset
                     .remove(&verify.src_ieee)
-                    .is_some_and(|(ts, allow)| {
-                        allow
-                            && now_us.saturating_sub(ts)
+                    .is_some_and(|entry| {
+                        entry.allow_fc_reset
+                            && now_us.saturating_sub(entry.ts_us)
                                 <= crate::host::PENDING_TC_REJOIN_FC_RESET_TTL_US
                     })
                 {

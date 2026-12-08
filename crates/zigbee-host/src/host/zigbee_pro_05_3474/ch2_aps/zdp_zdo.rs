@@ -164,6 +164,16 @@ impl ZigbeeHost {
                 {
                     return Ok(Some((HostEvent::IgnoredMacFrame(FrameType::Data), None)));
                 }
+                let tc_rejoin_parent = self
+                    .pending_tc_rejoin_fc_reset
+                    .get(&annce.ieee_addr)
+                    .filter(|e| {
+                        now_us.saturating_sub(e.ts_us)
+                            <= crate::host::PENDING_TC_REJOIN_FC_RESET_TTL_US
+                    })
+                    .and_then(|e| e.tc_rejoin_new_short)
+                    .filter(|&(new_short, _)| new_short == annce.nwk_addr)
+                    .map(|(_, parent_short)| parent_short);
                 if let Some(&existing_ieee) = self.short_to_ieee.get(&annce.nwk_addr) {
                     if existing_ieee != annce.ieee_addr {
                         let existing_has_tclk = self
@@ -171,7 +181,9 @@ impl ZigbeeHost {
                             .get(&existing_ieee)
                             .and_then(|r| r.link_key.as_ref())
                             .is_some();
-                        if existing_has_tclk || !self.is_permit_join_open(now_us) {
+                        if existing_has_tclk
+                            || (!self.is_permit_join_open(now_us) && tc_rejoin_parent.is_none())
+                        {
                             return Ok(Some((HostEvent::IgnoredMacFrame(FrameType::Data), None)));
                         }
                     }
@@ -187,26 +199,59 @@ impl ZigbeeHost {
                         .get(&annce.ieee_addr)
                         .and_then(|r| r.link_key.as_ref())
                         .is_some();
-                    if annce_has_tclk || !self.is_permit_join_open(now_us) {
+                    if let Some(parent_short) = tc_rejoin_parent {
+                        self.handle_direct_child_roamed(
+                            parent_short,
+                            annce.nwk_addr,
+                            annce.ieee_addr,
+                        );
+                        if !self.bind_short_to_ieee_with_eviction(
+                            annce.nwk_addr,
+                            annce.ieee_addr,
+                            true,
+                        ) {
+                            return Ok(Some((HostEvent::IgnoredMacFrame(FrameType::Data), None)));
+                        }
+                        self.seed_fallback_source_route_from_parent(
+                            parent_short,
+                            annce.nwk_addr,
+                            now_us,
+                        );
+                        if let Some(entry) =
+                            self.pending_tc_rejoin_fc_reset.get_mut(&annce.ieee_addr)
+                        {
+                            entry.tc_rejoin_new_short = None;
+                        }
+                        if is_direct_hop {
+                            self.pending_tc_rejoin_fc_reset.remove(&annce.ieee_addr);
+                        }
+                    } else if annce_has_tclk || !self.is_permit_join_open(now_us) {
                         return Ok(Some((HostEvent::IgnoredMacFrame(FrameType::Data), None)));
+                    } else {
+                        self.neighbors.remove(old_short);
+                        self.neighbor_link_costs.remove(&old_short);
+                        let old_sleepy = self.sleepy_neighbors.remove(&old_short);
+                        let old_timeout = self.end_device_timeouts.remove(&old_short).is_some();
+                        if old_sleepy {
+                            cleared_sleepy = true;
+                            child_state_changed = true;
+                        }
+                        if old_timeout {
+                            child_state_changed = true;
+                        }
+                        if !is_direct_hop {
+                            child_state_changed |= self.remove_end_device_child(annce.ieee_addr);
+                            self.clear_aged_out_child(annce.ieee_addr);
+                            self.pending_rejoin_sleepy.remove(&annce.ieee_addr);
+                        }
+                        self.source_routes.invalidate_addr(old_short);
                     }
-                    self.neighbors.remove(old_short);
-                    self.neighbor_link_costs.remove(&old_short);
-                    let old_sleepy = self.sleepy_neighbors.remove(&old_short);
-                    let old_timeout = self.end_device_timeouts.remove(&old_short).is_some();
-                    if old_sleepy {
-                        cleared_sleepy = true;
-                        child_state_changed = true;
-                    }
-                    if old_timeout {
-                        child_state_changed = true;
-                    }
-                    if !is_direct_hop {
-                        child_state_changed |= self.remove_end_device_child(annce.ieee_addr);
-                        self.clear_aged_out_child(annce.ieee_addr);
-                        self.pending_rejoin_sleepy.remove(&annce.ieee_addr);
-                    }
-                    self.source_routes.invalidate_addr(old_short);
+                }
+                if !is_direct_hop
+                    && annce.is_ffd()
+                    && self.end_device_children.contains(&annce.ieee_addr)
+                {
+                    return Ok(Some((HostEvent::IgnoredMacFrame(FrameType::Data), None)));
                 }
                 self.clear_pending_tunnel_retry(annce.ieee_addr);
                 let annce_known = self
@@ -217,34 +262,37 @@ impl ZigbeeHost {
                 let allow_annce_bind = annce_known
                     || self.install_code_keys.contains_key(&annce.ieee_addr)
                     || (permit_open && !self.join_uses_install_code_key);
-                if allow_annce_bind {
-                    self.bind_short_to_ieee_with_eviction(
+                let bound = (allow_annce_bind
+                    && self.bind_short_to_ieee_with_eviction(
                         annce.nwk_addr,
                         annce.ieee_addr,
-                        permit_open,
-                    );
-                }
-                let dev_type = if annce.is_ffd() {
-                    self.pending_rejoin_sleepy.remove(&annce.ieee_addr);
-                    child_state_changed |= self.remove_end_device_child(annce.ieee_addr);
-                    if self.sleepy_neighbors.remove(&annce.nwk_addr) {
-                        child_state_changed = true;
-                        cleared_sleepy = true;
-                    }
-                    child_state_changed |=
-                        self.end_device_timeouts.remove(&annce.nwk_addr).is_some();
-                    DeviceType::Router
-                } else {
-                    DeviceType::EndDevice
-                };
-                // Only populate 1-hop neighbor table when the Device_annce arrived
-                // directly from the announcing device (not relayed by a router).
-                if is_direct_hop {
-                    if dev_type == DeviceType::EndDevice
-                        && !self.end_device_children.contains(&annce.ieee_addr)
-                        && (self
-                            .restore_pending_rejoin_sleepy_on_device_annce(annce.ieee_addr, now_us)
-                            || (had_pending_tc_rejoin
+                        permit_open || tc_rejoin_parent.is_some(),
+                    ))
+                    || (self.short_to_ieee.get(&annce.nwk_addr) == Some(&annce.ieee_addr)
+                        && self.ieee_to_short(annce.ieee_addr) == Some(annce.nwk_addr));
+                if bound {
+                    let dev_type = if annce.is_ffd() {
+                        self.pending_rejoin_sleepy.remove(&annce.ieee_addr);
+                        child_state_changed |= self.remove_end_device_child(annce.ieee_addr);
+                        if self.sleepy_neighbors.remove(&annce.nwk_addr) {
+                            child_state_changed = true;
+                            cleared_sleepy = true;
+                        }
+                        child_state_changed |=
+                            self.end_device_timeouts.remove(&annce.nwk_addr).is_some();
+                        DeviceType::Router
+                    } else {
+                        DeviceType::EndDevice
+                    };
+                    // Only populate 1-hop neighbor table when the Device_annce arrived
+                    // directly from the announcing device (not relayed by a router).
+                    if is_direct_hop {
+                        if dev_type == DeviceType::EndDevice
+                            && !self.end_device_children.contains(&annce.ieee_addr)
+                            && (self.restore_pending_rejoin_sleepy_on_device_annce(
+                                annce.ieee_addr,
+                                now_us,
+                            ) || (had_pending_tc_rejoin
                                 && self.config.max_end_device_children > 0
                                 && self.end_device_children.len()
                                     < usize::from(self.config.max_end_device_children)
@@ -253,48 +301,49 @@ impl ZigbeeHost {
                                     .get(annce.nwk_addr)
                                     .is_none_or(|n| n.device_type != DeviceType::Router)
                                 && self.add_end_device_child(annce.ieee_addr)))
-                    {
-                        self.child_keepalive_received.insert(annce.ieee_addr);
-                        child_state_changed = true;
-                    }
-                    let allow_neighbor = if dev_type == DeviceType::EndDevice {
-                        self.end_device_children.contains(&annce.ieee_addr)
-                    } else {
-                        true
-                    };
-                    if allow_neighbor {
-                        let has_seeded_source_route = annce.is_ffd()
-                            && self.source_routes.get_relays(annce.nwk_addr).is_some();
-                        if !has_seeded_source_route {
-                            self.source_routes.remove(annce.nwk_addr);
-                        }
-                        let rx_on_when_idle =
-                            dev_type == DeviceType::Router || annce.rx_on_when_idle();
-                        if self.set_neighbor_rx_on_when_idle(annce.nwk_addr, rx_on_when_idle) {
+                        {
+                            self.child_keepalive_received.insert(annce.ieee_addr);
                             child_state_changed = true;
-                            if rx_on_when_idle {
-                                cleared_sleepy = true;
-                            }
                         }
-                        let outgoing_cost = if has_seeded_source_route { 0 } else { 1 };
-                        self.upsert_neighbor(NeighborEntry {
-                            short_addr: annce.nwk_addr,
-                            ext_addr: Some(annce.ieee_addr),
-                            device_type: dev_type,
-                            incoming_cost,
-                            outgoing_cost,
-                            age: 0,
-                            lqi,
-                            last_seen_us: now_us,
-                        });
+                        let allow_neighbor = if dev_type == DeviceType::EndDevice {
+                            self.end_device_children.contains(&annce.ieee_addr)
+                        } else {
+                            true
+                        };
+                        if allow_neighbor {
+                            let has_seeded_source_route = annce.is_ffd()
+                                && self.source_routes.get_relays(annce.nwk_addr).is_some();
+                            if !has_seeded_source_route {
+                                self.source_routes.remove(annce.nwk_addr);
+                            }
+                            let rx_on_when_idle =
+                                dev_type == DeviceType::Router || annce.rx_on_when_idle();
+                            if self.set_neighbor_rx_on_when_idle(annce.nwk_addr, rx_on_when_idle) {
+                                child_state_changed = true;
+                                if rx_on_when_idle {
+                                    cleared_sleepy = true;
+                                }
+                            }
+                            let outgoing_cost = if has_seeded_source_route { 0 } else { 1 };
+                            self.upsert_neighbor(NeighborEntry {
+                                short_addr: annce.nwk_addr,
+                                ext_addr: Some(annce.ieee_addr),
+                                device_type: dev_type,
+                                incoming_cost,
+                                outgoing_cost,
+                                age: 0,
+                                lqi,
+                                last_seen_us: now_us,
+                            });
+                        }
                     }
-                }
-                if cleared_sleepy && self.indirect_tx_queue.remove(&annce.ieee_addr).is_some() {
-                    if self.indirect_tx_queue.is_empty() {
-                        self.next_indirect_tx_expiry_us = u64::MAX;
-                    }
-                    for frame in self.build_src_match_remove_frames(annce.ieee_addr) {
-                        self.push_immediate_tx(frame);
+                    if cleared_sleepy && self.indirect_tx_queue.remove(&annce.ieee_addr).is_some() {
+                        if self.indirect_tx_queue.is_empty() {
+                            self.next_indirect_tx_expiry_us = u64::MAX;
+                        }
+                        for frame in self.build_src_match_remove_frames(annce.ieee_addr) {
+                            self.push_immediate_tx(frame);
+                        }
                     }
                 }
                 if child_state_changed {

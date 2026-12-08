@@ -623,6 +623,16 @@ impl ZigbeeHost {
         self.enqueue_indirect_tx_with_denied(dst_ieee, psdu, now_us, aps_counter, false)
     }
 
+    fn is_unverified_pending_join_indirect(&self, ieee: u64) -> bool {
+        let has_verified_tclk = self
+            .devices
+            .get(&ieee)
+            .is_some_and(|r| r.link_key.is_some());
+        !has_verified_tclk
+            && (!self.is_known_joined_device(ieee)
+                || self.pending_join_timeouts.contains_key(&ieee))
+    }
+
     pub(in crate::host) fn enqueue_indirect_tx_with_denied(
         &mut self,
         dst_ieee: u64,
@@ -634,10 +644,39 @@ impl ZigbeeHost {
         if psdu.len() > MAX_PSDU_LEN {
             return false;
         }
-        if !self.indirect_tx_queue.contains_key(&dst_ieee)
-            && self.indirect_tx_queue.len() >= MAX_INDIRECT_TX_DEVICES
-        {
-            return false;
+        if !self.indirect_tx_queue.contains_key(&dst_ieee) {
+            let dst_is_unverified_pending = self.is_unverified_pending_join_indirect(dst_ieee);
+            if dst_is_unverified_pending
+                && (self.is_permit_join_open(now_us)
+                    || self.pending_join_timeouts.contains_key(&dst_ieee))
+            {
+                let unverified_count = self
+                    .indirect_tx_queue
+                    .keys()
+                    .filter(|&&ieee| self.is_unverified_pending_join_indirect(ieee))
+                    .count();
+                if unverified_count >= crate::host::MAX_PENDING_JOIN_INDIRECT_DEVICES {
+                    return false;
+                }
+            }
+            if self.indirect_tx_queue.len() >= MAX_INDIRECT_TX_DEVICES {
+                if !dst_is_unverified_pending {
+                    let evict_ieee = self
+                        .indirect_tx_queue
+                        .iter()
+                        .filter(|(&ieee, _)| self.is_unverified_pending_join_indirect(ieee))
+                        .min_by_key(|(&ieee, q)| (q.front().map_or(0, |e| e.enqueued_at_us), ieee))
+                        .map(|(&ieee, _)| ieee);
+                    if let Some(evict_ieee) = evict_ieee {
+                        self.indirect_tx_queue.remove(&evict_ieee);
+                        self.push_src_match_remove_immediate(evict_ieee);
+                    } else {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+            }
         }
         let queue = self.indirect_tx_queue.entry(dst_ieee).or_default();
         // EDGE-CASE: Cap dead sleepy child indirect queue at MAX_INDIRECT_TX_PER_DEVICE (16)
@@ -803,13 +842,16 @@ impl ZigbeeHost {
             if self.indirect_tx_queue.is_empty() {
                 self.next_indirect_tx_expiry_us = u64::MAX;
             }
-            if emptied && !is_sleepy {
-                self.push_src_match_remove_immediate(device_ieee);
-            }
         }
         if (has_pending || is_sleepy) && spinel_frame.len() > 3 {
             self.enqueue_indirect_spinel_for_ieee(device_ieee, spinel_frame, now_us);
+            if emptied && self.indirect_tx_len(device_ieee) == 0 {
+                self.push_src_match_remove_immediate(device_ieee);
+            }
             return;
+        }
+        if emptied {
+            self.push_src_match_remove_immediate(device_ieee);
         }
         self.push_immediate_tx(spinel_frame);
     }
@@ -887,6 +929,7 @@ impl ZigbeeHost {
         if old_short == COORDINATOR_SHORT_ADDR
             || old_short >= 0xFFF8
             || self.short_to_ieee.contains_key(&old_short)
+            || self.rejoin_poll_aliases.contains_key(&old_short)
         {
             return;
         }

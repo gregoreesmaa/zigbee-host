@@ -726,7 +726,12 @@ pub(crate) fn handle_send_zdo(
                 0xFE => {
                     let channel_mask =
                         u32::from_le_bytes([payload[3], payload[4], payload[5], payload[6]]);
-                    scheduled_channel_switch = first_channel_from_mask(channel_mask);
+                    if (channel_mask & !0x07FF_F800) != 0 || channel_mask.count_ones() != 1 {
+                        return SendZdoOutcome::None;
+                    }
+                    if dst >= 0xFFF8 {
+                        scheduled_channel_switch = first_channel_from_mask(channel_mask);
+                    }
                     let new_id = host.bump_nwk_update_id();
                     bumped_nwk_update_id = Some(new_id);
                     nwk_upd_body[5] = new_id;
@@ -739,7 +744,7 @@ pub(crate) fn handle_send_zdo(
                     nwk_upd_body[6..8].copy_from_slice(&payload[9..11]); // NwkManagerAddr
                     8
                 }
-                _ => 5,
+                _ => return SendZdoOutcome::None,
             };
             (dst, &nwk_upd_body[..body_len])
         }

@@ -41,7 +41,7 @@ use zigbee_znp::{
 
 use crate::zstack_mt_swra198::mt_af::handle_send_af_data;
 use crate::zstack_mt_swra198::mt_gp::{
-    sniff_zcl_gp_commissioning_mode, GpKeyEntry, GpKeyId, MAX_GP_KEYS,
+    sniff_zcl_gp_commissioning_mode, sniff_zcl_gp_pairing, GpKeyEntry, GpKeyId, MAX_GP_KEYS,
 };
 use crate::zstack_mt_swra198::mt_zdo::{handle_send_zdo, SendZdoOutcome};
 
@@ -1293,11 +1293,6 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 }
             }
             self.flush_host_spinel(now_us);
-            if let Some(host) = self.host.as_mut() {
-                if host.take_addr_table_dirty() {
-                    self.snapshot_dirty = true;
-                }
-            }
         }
 
         // Translate `HostEvent` into ZNP AREQ indications + Trust Center actions.
@@ -2425,6 +2420,17 @@ impl<N: NvStore> ZigbeeNcp<N> {
                             payload_slice,
                             now_us,
                         );
+                        if sniff_zcl_gp_pairing(
+                            &mut self.gp_keys,
+                            &mut self.gp_replay,
+                            &mut self.gp_commissioning_until_us,
+                            &mut self.gp_commissioning_exit_on_pairing,
+                            payload_slice,
+                        ) {
+                            self.gp_unverified_dedup.clear();
+                            self.snapshot_dirty = true;
+                            self.save_snapshot_ota(now_us);
+                        }
                     }
                     self.emit_af_incoming(
                         *src_addr,

@@ -368,6 +368,11 @@ impl ZigbeeHost {
             return Ok(());
         }
         let ieee = auth_src_ieee;
+        if self.short_to_ieee.get(&src_addr) != Some(&ieee)
+            || self.ieee_to_short(ieee) != Some(src_addr)
+        {
+            return Ok(());
+        }
         let is_known_router = self
             .neighbors
             .get(src_addr)
@@ -384,10 +389,16 @@ impl ZigbeeHost {
         {
             let already = self.end_device_children.contains(&ieee);
             let had_neighbor = self.neighbors.get(src_addr).is_some();
+            if self.source_routes.get_relays(src_addr).is_some()
+                && !(!had_neighbor && had_pending_tc_rejoin)
+            {
+                return Ok(());
+            }
             if self.config.max_end_device_children > 0
                 && (already
-                    || self.end_device_children.len()
-                        < usize::from(self.config.max_end_device_children))
+                    || ((self.is_known_joined_device(ieee) || self.is_permit_join_open(now_us))
+                        && self.end_device_children.len()
+                            < usize::from(self.config.max_end_device_children)))
             {
                 self.add_end_device_child(ieee);
                 if !had_neighbor {

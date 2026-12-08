@@ -387,7 +387,7 @@ impl ZigbeeHost {
                 } else if nwk_header.src_ieee == Some(aps_originator_ieee) {
                     nwk_src_was_known
                 } else {
-                    was_in_devices
+                    self.is_known_joined_device(aps_originator_ieee)
                         || self.short_to_ieee.get(&src_addr) == Some(&aps_originator_ieee)
                 };
             let res = match self.dispatch_aps_command_payload(
@@ -480,9 +480,9 @@ impl ZigbeeHost {
                 } else if self
                     .pending_tc_rejoin_fc_reset
                     .remove(&aps_originator_ieee)
-                    .is_some_and(|(ts, allow)| {
-                        allow
-                            && now_us.saturating_sub(ts)
+                    .is_some_and(|entry| {
+                        entry.allow_fc_reset
+                            && now_us.saturating_sub(entry.ts_us)
                                 <= crate::host::PENDING_TC_REJOIN_FC_RESET_TTL_US
                     })
                 {
@@ -532,14 +532,13 @@ impl ZigbeeHost {
                     None,
                 ));
             }
-            let was_in_devices = self.devices.contains_key(&aps_originator_ieee);
             let originator_was_known = self.install_code_keys.contains_key(&aps_originator_ieee)
                 || if aps_originator_ieee == auth_src_ieee {
                     auth_src_was_known || auth_src_was_bound
                 } else if nwk_header.src_ieee == Some(aps_originator_ieee) {
                     nwk_src_was_known
                 } else {
-                    was_in_devices
+                    self.is_known_joined_device(aps_originator_ieee)
                         || self.short_to_ieee.get(&src_addr) == Some(&aps_originator_ieee)
                 };
             let res = match self.dispatch_aps_command_payload(
@@ -752,8 +751,41 @@ impl ZigbeeHost {
                     if wrong_short || wrong_parent {
                         return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
                     }
+                    // Z11-3: Preserve verified TCLK on third-party Update-Device(DeviceLeft),
+                    // clearing only transient routing/neighbor/indirect state (matching NWK Leave),
+                    // without clobbering a reassigned short address owned by another IEEE.
+                    let owns_short = self
+                        .short_to_ieee
+                        .get(&upd.device_short)
+                        .is_none_or(|&e| e == upd.device_ieee);
+                    let mut child_state_changed = self.remove_end_device_child(upd.device_ieee);
+                    self.clear_aged_out_child(upd.device_ieee);
+                    self.pending_rejoin_sleepy.remove(&upd.device_ieee);
+                    if self.indirect_tx_queue.remove(&upd.device_ieee).is_some() {
+                        if self.indirect_tx_queue.is_empty() {
+                            self.next_indirect_tx_expiry_us = u64::MAX;
+                        }
+                        for frame in self.build_src_match_remove_frames(upd.device_ieee) {
+                            self.push_immediate_tx(frame);
+                        }
+                    }
+                    for frame in self.remove_rejoin_poll_aliases_for_ieee(upd.device_ieee) {
+                        self.push_immediate_tx(frame);
+                    }
+                    if owns_short {
+                        self.source_routes.invalidate_addr(upd.device_short);
+                        self.neighbors.remove(upd.device_short);
+                        self.neighbor_link_costs.remove(&upd.device_short);
+                        child_state_changed |= self.sleepy_neighbors.remove(&upd.device_short);
+                        child_state_changed |=
+                            self.end_device_timeouts.remove(&upd.device_short).is_some();
+                    }
+                    if child_state_changed {
+                        self.addr_table_dirty = true;
+                    }
+                } else {
+                    self.purge_device_state(upd.device_short, upd.device_ieee);
                 }
-                self.purge_device_state(upd.device_short, upd.device_ieee);
                 self.last_device_left_flags = (false, false);
                 self.record_tclk_diag(
                     DIAG_DEV_LEAVE,
@@ -810,6 +842,16 @@ impl ZigbeeHost {
                     // or reset its frame counters before `Verify-Key` succeeds; arm pending
                     // FC reset so a legitimate factory-reset device can re-pair via S12-1.
                     self.record_pending_tc_rejoin_fc_reset(upd.device_ieee, now_us);
+                    if upd.device_short != COORDINATOR_SHORT_ADDR
+                        && upd.device_short < 0xFFF8
+                        && !self.short_to_ieee.contains_key(&upd.device_short)
+                    {
+                        self.seed_fallback_source_route_from_parent(
+                            parent_short,
+                            upd.device_short,
+                            now_us,
+                        );
+                    }
                 } else {
                     self.handle_direct_child_roamed(
                         parent_short,
@@ -994,7 +1036,33 @@ impl ZigbeeHost {
                     // to immediately reset a verified-TCLK device's incoming NWK FC, rebind
                     // `short_to_ieee`, or evict a direct child; always defer via
                     // `pending_tc_rejoin_fc_reset` until the device proves possession of its TCLK.
-                    self.record_pending_tc_rejoin_fc_reset(upd.device_ieee, now_us);
+                    let tc_rejoin_new_short = if originator_has_unique_key
+                        && upd.device_short != COORDINATOR_SHORT_ADDR
+                        && upd.device_short < 0xFFF8
+                        && self
+                            .ieee_to_short(upd.device_ieee)
+                            .is_some_and(|old_short| old_short != upd.device_short)
+                        && self
+                            .short_to_ieee
+                            .get(&upd.device_short)
+                            .is_none_or(|&existing_ieee| {
+                                existing_ieee == upd.device_ieee
+                                    || self
+                                        .devices
+                                        .get(&existing_ieee)
+                                        .and_then(|r| r.link_key.as_ref())
+                                        .is_none()
+                            }) {
+                        Some((upd.device_short, parent_short))
+                    } else {
+                        None
+                    };
+                    self.record_pending_tc_rejoin_fc_reset_full(
+                        upd.device_ieee,
+                        now_us,
+                        true,
+                        tc_rejoin_new_short,
+                    );
                 } else {
                     if upd.device_short != COORDINATOR_SHORT_ADDR && upd.device_short < 0xFFF8 {
                         if let Some(&existing_ieee) = self.short_to_ieee.get(&upd.device_short) {

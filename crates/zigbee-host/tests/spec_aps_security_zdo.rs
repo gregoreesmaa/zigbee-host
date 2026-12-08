@@ -227,6 +227,7 @@ fn aps_dup_table_o1_ttl_boundary_and_src_isolation() {
 fn host_aps_duplicate_within_8s_returns_event_without_dup_ack_and_recovers_after_ttl() {
     let cfg = ZigbeeHostConfig::new(TEST_PAN_ID, COORD_IEEE, TEST_NWK_KEY, TEST_CHANNEL);
     let mut host = ZigbeeHost::new(cfg);
+    host.permit_join(60, 0);
 
     let dev_a_short = 0x2222u16;
     let dev_a_ieee = 0x0015_8D00_2222_0001u64;
@@ -847,6 +848,7 @@ fn indirect_tx_queue_cap_evicts_four_oldest_and_delivers_sixteen_fifo_on_data_re
 fn coordinator_zdo_auto_responses_nwk_ieee_power_simple_and_mgmt_lqi_clamp() {
     let cfg = ZigbeeHostConfig::new(TEST_PAN_ID, COORD_IEEE, TEST_NWK_KEY, TEST_CHANNEL);
     let mut host = ZigbeeHost::new(cfg);
+    host.permit_join(60, 0);
 
     // Seed 260 neighbors (> 255) to verify Mgmt_Lqi_rsp clamping to 0xFF while respecting
     // MAX_DEVICES (128) fail-closed NWK anti-replay. First 128 use distinct Device_annce

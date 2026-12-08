@@ -192,7 +192,7 @@ pub use host::{
     MAC_CMD_DATA_REQUEST, MAC_CMD_DISASSOCIATION_NOTIFICATION, MAC_CMD_ORPHAN_NOTIFICATION,
     MAC_TRANSACTION_PERSISTENCE_TIME_US, MAX_DENIED_ASSOC_INDIRECT_DEVICES, MAX_DEVICES,
     MAX_INDIRECT_TX_DEVICES, MAX_INDIRECT_TX_PER_DEVICE, MAX_LOCAL_ENDPOINTS,
-    SNAPSHOT_FC_SAFETY_JUMP,
+    MAX_PENDING_JOIN_INDIRECT_DEVICES, SNAPSHOT_FC_SAFETY_JUMP,
 };
 pub use nwk::{
     build_end_device_timeout_req_cmd, build_end_device_timeout_rsp_cmd, build_leave_cmd,
@@ -1323,7 +1323,8 @@ mod tests {
         assert!(zb_beacon.router_capacity);
         assert!(!zb_beacon.end_device_capacity);
 
-        // 3. Incoming ZDO Device_annce -> updates neighbor table
+        // 3. Incoming ZDO Device_annce -> updates neighbor table (Z9-3 requires bound or permit_join)
+        host.permit_join(60, 1_500);
         let annce = DeviceAnnce {
             tsn: 1,
             nwk_addr: 0x5555,
@@ -3619,14 +3620,11 @@ mod tests {
                 rejoin: false,
             }
         );
-        assert_eq!(host.short_to_ieee(child_short), None);
-        // Active link key was purged & zeroized -> falls back to ZIGBEE_ALLIANCE_09_KEY.
-        assert_eq!(host.device_link_key(child_ieee), ZIGBEE_ALLIANCE_09_KEY);
+        // Z11-3: Third-party Update-Device(DeviceLeft) preserves verified TCLK & binding,
+        // while clearing transient source route / neighbor / child state.
+        assert_eq!(host.short_to_ieee(child_short), Some(child_ieee));
+        assert_ne!(host.device_link_key(child_ieee), ZIGBEE_ALLIANCE_09_KEY);
         assert!(host.source_routes().get(child_short).is_none());
-        assert!(!host
-            .export_incoming_frame_counters()
-            .iter()
-            .any(|&(ieee, _)| ieee == child_ieee));
     }
 
     #[test]
@@ -7279,7 +7277,8 @@ mod tests {
                 rejoin: false,
             }
         );
-        assert_eq!(host.device_link_key(victim_ieee), ZIGBEE_ALLIANCE_09_KEY);
+        // Z11-3: Third-party Update-Device(DeviceLeft) preserves verified TCLK.
+        assert_eq!(host.device_link_key(victim_ieee), victim_tclk);
     }
 
     #[test]
@@ -7476,8 +7475,8 @@ mod tests {
         )
         .unwrap();
 
-        // old_ieee's key is purged, but new_ieee's mapping & routing at shared_short MUST survive!
-        assert_eq!(host.device_link_key(old_ieee), ZIGBEE_ALLIANCE_09_KEY);
+        // Z11-3: old_ieee's verified TCLK is preserved, and new_ieee's mapping & routing survive!
+        assert_eq!(host.device_link_key(old_ieee), [0x11; 16]);
         assert_eq!(host.short_to_ieee(shared_short), Some(new_ieee));
         assert!(host.neighbors().get(shared_short).is_some());
         assert!(host.source_routes().get(shared_short).is_some());
@@ -9792,6 +9791,7 @@ mod tests {
         );
 
         // Invalid timeout index 15 -> INCORRECT_VALUE, parent_info = 0
+        host.import_backup_device(0x2223, DEVICE_IEEE + 1, None);
         let bad_req = build_end_device_timeout_req_cmd(&EndDeviceTimeoutReqCmd {
             requested_timeout: 15,
             end_device_config: 0x00,
@@ -9821,6 +9821,7 @@ mod tests {
         let mut cfg = ZigbeeHostConfig::new(0x1A62, COORD_IEEE, TEST_NWK_KEY, 15);
         cfg.max_end_device_children = 8;
         let mut host = ZigbeeHost::new(cfg);
+        host.permit_join(60, 0);
 
         // Add 25 routers + 5 RFDs via ZDO Device_annce
         for i in 0..25u16 {
@@ -13483,6 +13484,7 @@ mod tests {
         let dev_ieee = 0x0015_8D00_4455_0001u64;
         host.seed_source_route(dev_short, &[0x1111, 0x2222], 1_000);
         assert!(host.source_routes().get_relays(dev_short).is_some());
+        host.permit_join(60, 0);
 
         let mut aps_buf =
             ApsHeader::zdo(ApsDeliveryMode::Broadcast, ZDO_DEVICE_ANNCE, 1, false).encode();
@@ -15355,6 +15357,7 @@ mod tests {
         let mut cfg = ZigbeeHostConfig::new(0x1A62, COORD_IEEE, TEST_NWK_KEY, 15);
         cfg.max_end_device_children = 1;
         let mut host = ZigbeeHost::new(cfg);
+        host.permit_join(60, 0);
 
         let ed1_short = 0x3101u16;
         let ed1_ieee = 0x0015_8D00_6200_0001u64;
@@ -17159,6 +17162,7 @@ mod tests {
         assert_eq!(host.end_device_timeout(0x5101), None);
 
         // 2. Direct-hop child #1 fits within max_end_device_children = 1 -> stored.
+        host.permit_join(60, 0);
         let direct1 = wrap_device_spinel_data(
             0x1A62,
             0x5102,
@@ -17644,11 +17648,11 @@ mod tests {
 
         // 1. Relayed (mac_src != nwk_src) -> ignored, no reply.
         let rx_relayed =
-            build_ed_timeout_rx(0x2001, 0x3001, Some(child1_ieee), child1_ieee, 1, 8, 0);
+            build_ed_timeout_rx(0x2001, 0x3009, Some(child1_ieee), child1_ieee, 1, 8, 0);
         assert_eq!(
             host.handle_spinel_rx(&rx_relayed, 1_000).unwrap(),
             HostEvent::NwkCommand {
-                src_addr: 0x3001,
+                src_addr: 0x3009,
                 cmd_id: NWK_CMD_END_DEVICE_TIMEOUT_REQ,
             }
         );
@@ -19266,7 +19270,7 @@ mod tests {
                 multicast_ctrl: None,
                 source_route: None,
             };
-            let aux = NwkAuxSecHeader::network_key(1, relay_ieee, 0);
+            let aux = NwkAuxSecHeader::network_key(10, rtr_relayed_ieee, 0);
             let enc = encrypt_nwk_frame(&nwk_hdr, &aux, &relayed_aps, &TEST_NWK_KEY).unwrap();
             let mut psdu = [0u8; MAX_PSDU_LEN];
             let psdu_len = build_frame(
@@ -19287,7 +19291,7 @@ mod tests {
                     dst_pan_id: Some(0x1A62),
                     dst_addr: Addr::Short(0xFFFF),
                     src_pan_id: None,
-                    src_addr: Addr::Short(relay_short),
+                    src_addr: Addr::Short(rtr_relayed_short),
                     aux_security: None,
                     header_ies: &[],
                     payload: &enc,
@@ -19594,7 +19598,7 @@ mod tests {
                 multicast_ctrl: None,
                 source_route: None,
             };
-            let aux = NwkAuxSecHeader::network_key(1, relay_ieee, 0);
+            let aux = NwkAuxSecHeader::network_key(10, ffd_ieee, 0);
             let enc = encrypt_nwk_frame(&nwk_hdr, &aux, &ffd_aps, &TEST_NWK_KEY).unwrap();
             let mut psdu = [0u8; MAX_PSDU_LEN];
             let psdu_len = build_frame(
@@ -19615,7 +19619,7 @@ mod tests {
                     dst_pan_id: Some(0x1A62),
                     dst_addr: Addr::Short(0xFFFF),
                     src_pan_id: None,
-                    src_addr: Addr::Short(relay_short),
+                    src_addr: Addr::Short(ffd_short),
                     aux_security: None,
                     header_ies: &[],
                     payload: &enc,
@@ -19703,9 +19707,10 @@ mod tests {
             "overheard Device_annce must not mark non-child SED as end_device_child"
         );
 
-        // Router direct-hop Device_annce still populates neighbor table.
+        // Router direct-hop Device_annce still populates neighbor table (when permit_join open or bound).
         let rtr_short = 0x4602u16;
         let rtr_ieee = 0x0015_8D00_8C00_0002u64;
+        host.permit_join(60, 1_500);
         let rtr_annce = DeviceAnnce {
             tsn: 2,
             nwk_addr: rtr_short,

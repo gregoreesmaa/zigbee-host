@@ -147,7 +147,16 @@ fn spec_p2_zdo_ext_route_disc_and_route_check() {
     assert_eq!(rsps[0].cmd1, zdo_cmd::EXT_ROUTE_CHECK);
     assert_eq!(rsps[0].payload, vec![ZnpStatus::Failure.as_u8()]);
 
-    // Seed 1-hop router neighbor 0x5555 via Device_annce
+    // Seed 1-hop router neighbor 0x5555 via Device_annce (with Permit-Join open per Z9-3)
+    let _ = send_znp(
+        &mut ncp,
+        &MtFrame::sreq(
+            MtSubsys::Zdo,
+            zdo_cmd::MGMT_PERMIT_JOIN_REQ,
+            vec![0x02, 0x00, 0x00, 60, 0x00],
+        ),
+        15_000,
+    );
     let r_ieee = 0x0015_8D00_0000_5555u64;
     let annce = DeviceAnnce {
         tsn: 1,

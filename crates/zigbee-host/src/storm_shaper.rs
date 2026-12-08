@@ -1404,7 +1404,16 @@ impl StormShaper {
         short_addr: u16,
         pred: impl Fn(&UnicastTx) -> bool,
     ) {
-        let mut hit_barrier = false;
+        let cluster_bit = |cluster_id: u16| -> u8 {
+            match cluster_id {
+                CLUSTER_ON_OFF => 1 << 0,
+                CLUSTER_LEVEL_CONTROL => 1 << 1,
+                CLUSTER_COLOR_CONTROL => 1 << 2,
+                _ => 0,
+            }
+        };
+        let mut all_blocked = false;
+        let mut blocked_clusters: u8 = 0;
         let mut idx = unicast_queue.len();
         while idx > 0 {
             idx -= 1;
@@ -1415,27 +1424,34 @@ impl StormShaper {
             if !is_target {
                 continue;
             }
-            let matches = {
+            let (cbit, is_coalesceable, is_mutating_onoff_level, matches_pred) = {
                 let tx = &unicast_queue[idx];
-                Self::is_coalesceable_actuator_zcl(tx.cluster_id, &tx.payload) && pred(tx)
+                let coal = Self::is_coalesceable_actuator_zcl(tx.cluster_id, &tx.payload);
+                let mut_ol =
+                    Self::is_state_mutating_on_off_or_level(tx.cluster_id, tx.dst_ep, &tx.payload);
+                (cluster_bit(tx.cluster_id), coal, mut_ol, coal && pred(tx))
             };
-            if matches {
-                if let Some(removed) = unicast_queue.remove(idx) {
-                    if removed.ack_request {
-                        record_canceled_aps_confirm(
-                            canceled_aps_confirms,
-                            removed.dst_addr,
-                            removed.aps_counter,
-                            true,
-                        );
+            if matches_pred {
+                if (blocked_clusters & cbit) == 0 {
+                    if let Some(removed) = unicast_queue.remove(idx) {
+                        if removed.ack_request {
+                            record_canceled_aps_confirm(
+                                canceled_aps_confirms,
+                                removed.dst_addr,
+                                removed.aps_counter,
+                                true,
+                            );
+                        }
                     }
                 }
-            } else {
-                hit_barrier = true;
+            } else if is_mutating_onoff_level {
+                all_blocked = true;
                 break;
+            } else if !is_coalesceable && cbit != 0 {
+                blocked_clusters |= cbit;
             }
         }
-        if !hit_barrier {
+        if !all_blocked {
             remove_in_flight_for_addr(
                 in_flight,
                 next_in_flight_timeout_us,
@@ -1444,6 +1460,7 @@ impl StormShaper {
                 short_addr,
                 |tx| {
                     tx.dst_ep == 1
+                        && (blocked_clusters & cluster_bit(tx.cluster_id)) == 0
                         && Self::is_coalesceable_actuator_zcl(tx.cluster_id, &tx.payload)
                         && pred(tx)
                 },
@@ -1933,16 +1950,7 @@ impl StormShaper {
             short_addr,
             |_| true,
         );
-        if !self.in_flight.is_empty() {
-            let mut earliest = u64::MAX;
-            for tx in self.in_flight.values() {
-                let deadline = tx.last_tx_us.saturating_add(self.config.aps_ack_timeout_us);
-                if deadline < earliest {
-                    earliest = deadline;
-                }
-            }
-            self.next_in_flight_timeout_us = earliest;
-        }
+        self.recompute_next_in_flight_timeout(self.last_tick_us);
         if !self.pending_verifications.is_empty() {
             let before = self.pending_verifications.len();
             self.pending_verifications
@@ -3663,31 +3671,34 @@ impl StormShaper {
                     self.refresh_verification_wakeup();
                 }
             }
-            if self.in_flight.is_empty() {
-                self.next_in_flight_timeout_us = u64::MAX;
-            } else {
-                let ack_timeout_us = self.config.aps_ack_timeout_us;
-                let ts = self.last_tick_us;
-                let pacing_us = self.config.unicast_pacing_us;
-                let last_tx = self.last_unicast_tx_us;
-                self.next_in_flight_timeout_us = self
-                    .in_flight
-                    .values()
-                    .map(|entry| {
-                        let raw = entry.last_tx_us.saturating_add(ack_timeout_us);
-                        if raw <= ts {
-                            last_tx.map_or(raw, |last| raw.max(last.saturating_add(pacing_us)))
-                        } else {
-                            raw
-                        }
-                    })
-                    .min()
-                    .unwrap_or(u64::MAX);
-            }
+            self.recompute_next_in_flight_timeout(self.last_tick_us);
             true
         } else {
             false
         }
+    }
+
+    fn recompute_next_in_flight_timeout(&mut self, now_us: u64) {
+        if self.in_flight.is_empty() {
+            self.next_in_flight_timeout_us = u64::MAX;
+            return;
+        }
+        let ack_timeout_us = self.config.aps_ack_timeout_us;
+        let pacing_us = self.config.unicast_pacing_us;
+        let last_tx = self.last_unicast_tx_us;
+        self.next_in_flight_timeout_us = self
+            .in_flight
+            .values()
+            .map(|entry| {
+                let raw = entry.last_tx_us.saturating_add(ack_timeout_us);
+                if raw <= now_us {
+                    last_tx.map_or(raw, |last| raw.max(last.saturating_add(pacing_us)))
+                } else {
+                    raw
+                }
+            })
+            .min()
+            .unwrap_or(u64::MAX);
     }
 
     /// Defer an in-flight APS unicast retry that was suppressed because the frame is still
@@ -3700,22 +3711,7 @@ impl StormShaper {
                 self.stats.aps_retries_sent = self.stats.aps_retries_sent.saturating_sub(1);
             }
             tx.last_tx_us = now_us;
-            let ack_timeout_us = self.config.aps_ack_timeout_us;
-            let pacing_us = self.config.unicast_pacing_us;
-            let last_tx = self.last_unicast_tx_us;
-            self.next_in_flight_timeout_us = self
-                .in_flight
-                .values()
-                .map(|entry| {
-                    let raw = entry.last_tx_us.saturating_add(ack_timeout_us);
-                    if raw <= now_us {
-                        last_tx.map_or(raw, |last| raw.max(last.saturating_add(pacing_us)))
-                    } else {
-                        raw
-                    }
-                })
-                .min()
-                .unwrap_or(u64::MAX);
+            self.recompute_next_in_flight_timeout(now_us);
         }
     }
 
@@ -4138,6 +4134,7 @@ impl StormShaper {
         let base_due = now_us.saturating_add(self.config.verification_delay_us);
         let stagger = self.config.verification_stagger_us;
         let mut need_refresh = false;
+        let mut need_in_flight_recompute = false;
         for (idx, &dst_addr) in members.iter().enumerate() {
             let due_at_us = base_due.saturating_add((idx as u64).saturating_mul(stagger));
             if let Some(existing) = self
@@ -4147,13 +4144,7 @@ impl StormShaper {
             {
                 if let Some(old_cnt) = existing.probe_aps_counter {
                     if self.in_flight.remove(&(dst_addr, old_cnt)).is_some() {
-                        let ack_timeout_us = self.config.aps_ack_timeout_us;
-                        self.next_in_flight_timeout_us = self
-                            .in_flight
-                            .values()
-                            .map(|tx| tx.last_tx_us.saturating_add(ack_timeout_us))
-                            .min()
-                            .unwrap_or(u64::MAX);
+                        need_in_flight_recompute = true;
                     }
                 } else if existing.probe_sent {
                     need_refresh = true;
@@ -4183,6 +4174,9 @@ impl StormShaper {
                 self.unsent_verifications += 1;
                 self.next_verification_due_us = self.next_verification_due_us.min(due_at_us);
             }
+        }
+        if need_in_flight_recompute {
+            self.recompute_next_in_flight_timeout(now_us);
         }
         if need_refresh {
             self.refresh_verification_wakeup();
