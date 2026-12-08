@@ -239,6 +239,9 @@ impl<N: NvStore> ZigbeeNcp<N> {
                         t.has_any_ep(GpAppId::Ieee, dev_id)
                     } else {
                         t.get_last_fc_ep(gp.app_id, dev_id, ep).is_some()
+                            || (gp.app_id == GpAppId::Ieee
+                                && (t.get_last_fc_ep(GpAppId::Ieee, dev_id, 0xFF).is_some()
+                                    || t.get_last_fc_ep(GpAppId::Ieee, dev_id, 0x00).is_some()))
                     }
                 });
                 let has_key_entry = lookup_gp_key(

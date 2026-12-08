@@ -19,13 +19,12 @@ use crate::aps_zcl::{
     ZDO_STATUS_DEVICE_NOT_FOUND, ZDO_STATUS_INVALID_EP, ZDO_STATUS_INV_REQUESTTYPE,
     ZDO_STATUS_NOT_ACTIVE, ZDO_STATUS_NOT_SUPPORTED, ZDO_STATUS_NO_DESCRIPTOR, ZDO_STATUS_SUCCESS,
 };
-use crate::fxhash::insertion_sort_by_key;
 use crate::host::bdb_13_0402::sec10_tclk::DIAG_NODE_DESC_REQ0;
 use crate::host::{
     HostError, HostEvent, RxApsMeta, ZigbeeHost, COORDINATOR_SHORT_ADDR, MAX_LOCAL_ENDPOINTS,
 };
 use crate::nwk::{
-    DeviceType, NeighborEntry, NwkHeader, MAX_NEIGHBORS, NWK_BROADCAST_ALL, NWK_BROADCAST_ROUTERS,
+    DeviceType, NeighborEntry, NwkHeader, NWK_BROADCAST_ALL, NWK_BROADCAST_ROUTERS,
     NWK_BROADCAST_RX_ON_IDLE,
 };
 
@@ -90,21 +89,20 @@ impl ZigbeeHost {
         if target_nwk != COORDINATOR_SHORT_ADDR {
             return (0, page, 0);
         }
-        let mut all = [0u16; MAX_NEIGHBORS];
-        let mut total = 0usize;
-        for n in self.neighbors.iter() {
-            if n.device_type == DeviceType::EndDevice && total < all.len() {
-                all[total] = n.short_addr;
-                total += 1;
-            }
-        }
-        insertion_sort_by_key(&mut all[..total], |&s| s);
         let start = usize::from(start_index);
         let mut count = 0usize;
-        for &short in all[..total].iter().skip(start).take(page.len()) {
+        for short in self
+            .neighbors
+            .iter()
+            .filter(|n| n.device_type == DeviceType::EndDevice)
+            .map(|n| n.short_addr)
+            .skip(start)
+            .take(page.len())
+        {
             page[count] = short;
             count += 1;
         }
+        debug_assert!(page[..count].windows(2).all(|w| w[0] < w[1]));
         (count as u8, page, count)
     }
 

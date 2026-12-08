@@ -53,7 +53,8 @@ impl ZnpStatus {
 pub mod rpc_err {
     pub const SUBSYSTEM_NOT_SUPPORTED: u8 = 0x01;
     pub const COMMAND_ID_NOT_SUPPORTED: u8 = 0x02;
-    pub const INVALID_LENGTH: u8 = 0x03;
+    pub const INVALID_PARAMETER: u8 = 0x03;
+    pub const INVALID_LENGTH: u8 = 0x04;
 }
 
 /// Build an RPC error `SRSP` frame for an unsupported or malformed `SREQ`.

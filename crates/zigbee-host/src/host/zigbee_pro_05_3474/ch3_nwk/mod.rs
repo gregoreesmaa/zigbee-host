@@ -474,19 +474,6 @@ impl ZigbeeHost {
                         if self
                             .neighbors
                             .get(src_addr)
-                            .is_some_and(|n| n.device_type == DeviceType::EndDevice)
-                        {
-                            if let Some(src_ieee) = nwk_header
-                                .src_ieee
-                                .or_else(|| self.short_to_ieee.get(&src_addr).copied())
-                            {
-                                self.handle_direct_child_roamed(mac_src, src_addr, src_ieee);
-                                self.source_routes
-                                    .insert_slice(src_addr, &[mac_src], now_us);
-                            }
-                        } else if self
-                            .neighbors
-                            .get(src_addr)
                             .is_none_or(|n| n.outgoing_cost == 0)
                             && self.source_routes.get_relays(src_addr).is_none()
                         {
@@ -937,6 +924,9 @@ impl ZigbeeHost {
         };
         let is_sleepy_req = (req.capability & (1 << 3)) == 0;
         let sleepy_rejoin = status == MAC_ASSOC_STATUS_SUCCESS && is_sleepy_req;
+        let target_is_sleepy = is_sleepy_req
+            || (status == MAC_ASSOC_STATUS_SUCCESS
+                && self.is_sleepy_direct_neighbor(assigned_short));
         if sleepy_rejoin {
             if !self.end_device_children.contains(&device_ieee)
                 && !self
@@ -946,7 +936,7 @@ impl ZigbeeHost {
             {
                 self.record_pending_rejoin_sleepy(device_ieee, now_us);
             }
-        } else if status == MAC_ASSOC_STATUS_SUCCESS {
+        } else if status == MAC_ASSOC_STATUS_SUCCESS && permit_open {
             self.pending_rejoin_sleepy.remove(&device_ieee);
         }
         if mac_dst != COORDINATOR_SHORT_ADDR && mac_dst < 0xFFF8 {
@@ -973,7 +963,7 @@ impl ZigbeeHost {
                         self.push_immediate_tx(frame);
                     }
                 }
-                if is_sleepy_req {
+                if target_is_sleepy {
                     // 05-3474-23 R23.1 §3.6.1.6.1.2 (p. 347; R21/R22 §3.6.1.4.2):
                     // Both accepted and denied Rejoin Responses for SEDs MUST be queued in
                     // indirect_tx_queue so the polling SED receives them on Data Request.
@@ -1059,7 +1049,7 @@ impl ZigbeeHost {
                     if has_unique_key || (is_known && permit_open) {
                         self.record_pending_tc_rejoin_fc_reset(device_ieee, now_us);
                     }
-                    if sleepy_rejoin {
+                    if target_is_sleepy {
                         if permit_open {
                             self.enqueue_indirect_or_immediate_for_ieee(
                                 device_ieee,

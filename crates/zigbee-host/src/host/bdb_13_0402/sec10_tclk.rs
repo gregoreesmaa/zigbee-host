@@ -234,24 +234,43 @@ impl ZigbeeHost {
                         self.push_immediate_tx(frame);
                     }
                 }
+                self.purge_device_state(entry.device_short, device_ieee);
             } else if entry.device_short != COORDINATOR_SHORT_ADDR && entry.device_short < 0xFFF8 {
+                let is_sleepy = self.is_sleepy_direct_neighbor(entry.device_short);
                 let leave_bytes = build_leave_cmd(&LeaveCmd {
                     remove_children: false,
                     request: true,
                     rejoin: false,
                 });
-                if let Ok(frame) = self.build_encrypted_nwk_command_spinel_with_options(
-                    entry.device_short,
-                    entry.device_short,
-                    Some(device_ieee),
-                    Some(self.config.ext_addr),
-                    1,
-                    &leave_bytes,
-                ) {
-                    self.push_immediate_tx(frame);
+                let leave_frame = self
+                    .build_encrypted_nwk_command_spinel_with_options(
+                        entry.device_short,
+                        entry.device_short,
+                        Some(device_ieee),
+                        Some(self.config.ext_addr),
+                        1,
+                        &leave_bytes,
+                    )
+                    .ok();
+                self.purge_device_state(entry.device_short, device_ieee);
+                if let Some(frame) = leave_frame {
+                    if is_sleepy {
+                        self.enqueue_indirect_spinel_for_ieee_with_denied(
+                            device_ieee,
+                            frame,
+                            now_us,
+                            true,
+                        );
+                        if self.indirect_tx_len(device_ieee) > 0 {
+                            self.register_rejoin_poll_alias(entry.device_short, device_ieee);
+                        }
+                    } else {
+                        self.push_immediate_tx(frame);
+                    }
                 }
+            } else {
+                self.purge_device_state(entry.device_short, device_ieee);
             }
-            self.purge_device_state(entry.device_short, device_ieee);
         }
     }
 

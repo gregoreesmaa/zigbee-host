@@ -1908,15 +1908,41 @@ impl StormShaper {
         let can_supersede = !is_zdo && Self::is_coalesceable_actuator_zcl(cluster_id, &payload);
         if can_supersede {
             let incoming_cmd_id = payload[2];
-            let existing_idx = self.unicast_queue.iter().position(|u| {
-                u.dst_addr == dst_addr
-                    && u.dst_ep == dst_ep
-                    && u.src_ep == src_ep
-                    && u.cluster_id == cluster_id
-                    && u.profile_id == profile_id
-                    && Self::is_coalesceable_actuator_zcl(u.cluster_id, &u.payload)
-                    && Self::zcl_cmd_supersedes(cluster_id, incoming_cmd_id, u.payload[2])
-            });
+            let barrier_start = self
+                .unicast_queue
+                .iter()
+                .rposition(|u| {
+                    if u.dst_addr != dst_addr || u.dst_ep != dst_ep {
+                        return false;
+                    }
+                    if u.cluster_id == cluster_id {
+                        return !Self::is_coalesceable_actuator_zcl(u.cluster_id, &u.payload);
+                    }
+                    u.payload.len() >= 3
+                        && (u.payload[0] & 0x0F) == 0x01
+                        && match u.cluster_id {
+                            CLUSTER_ON_OFF => {
+                                matches!(u.payload[2], 0x00 | 0x01 | 0x02 | 0x40 | 0x41 | 0x42)
+                            }
+                            CLUSTER_LEVEL_CONTROL => matches!(u.payload[2], 0x04 | 0x05 | 0x06),
+                            _ => false,
+                        }
+                })
+                .map_or(0, |idx| idx + 1);
+            let existing_idx = self
+                .unicast_queue
+                .iter()
+                .skip(barrier_start)
+                .position(|u| {
+                    u.dst_addr == dst_addr
+                        && u.dst_ep == dst_ep
+                        && u.src_ep == src_ep
+                        && u.cluster_id == cluster_id
+                        && u.profile_id == profile_id
+                        && Self::is_coalesceable_actuator_zcl(u.cluster_id, &u.payload)
+                        && Self::zcl_cmd_supersedes(cluster_id, incoming_cmd_id, u.payload[2])
+                })
+                .map(|rel| barrier_start + rel);
             if existing_idx.is_none() && self.unicast_queue.len() >= self.config.max_unicast_queue {
                 return None;
             }
@@ -2102,6 +2128,22 @@ impl StormShaper {
             _ => return None,
         };
         Some(GroupcastSemantics { group_id, kind })
+    }
+
+    #[inline]
+    fn non_coalesceable_groupcast_id(tx: &BroadcastTx) -> Option<u16> {
+        if tx.is_nwk_command {
+            return None;
+        }
+        let (aps, _) = ApsHeader::parse(&tx.payload).ok()?;
+        if aps.frame_type == ApsFrameType::Data
+            && aps.delivery_mode == ApsDeliveryMode::Group
+            && !aps.security
+        {
+            aps.group_id
+        } else {
+            None
+        }
     }
 
     #[inline]
@@ -2587,10 +2629,24 @@ impl StormShaper {
             consider(start.saturating_add(self.config.coalesce_window_us));
         }
         for item in &self.pending_groupcasts {
-            consider(self.btt_eligible_at_us(item.class, Some(item.enqueued_at_us), now_us));
+            let blocked_by_mutation = self.broadcast_queue.iter().any(|q| {
+                q.group_state_mutation
+                    .is_some_and(|(gid, _)| gid == item.group_id)
+            });
+            if !blocked_by_mutation {
+                consider(self.btt_eligible_at_us(item.class, Some(item.enqueued_at_us), now_us));
+            }
         }
-        for item in &self.broadcast_queue {
-            consider(self.broadcast_item_eligible_at_us(item, now_us));
+        for (idx, item) in self.broadcast_queue.iter().enumerate() {
+            let blocked_by_mutation = item.groupcast.is_some_and(|sem| {
+                self.broadcast_queue.iter().take(idx).any(|q| {
+                    q.group_state_mutation
+                        .is_some_and(|(gid, _)| gid == sem.group_id)
+                })
+            });
+            if !blocked_by_mutation {
+                consider(self.broadcast_item_eligible_at_us(item, now_us));
+            }
         }
         if !self.unicast_queue.is_empty() {
             let unicast_at = self.last_unicast_tx_us.map_or(now_us, |last| {
@@ -2659,28 +2715,43 @@ impl StormShaper {
         let class = Self::classify_broadcast(&tx, groupcast);
 
         if let Some(sem) = groupcast {
+            let barrier_start = self
+                .broadcast_queue
+                .iter()
+                .rposition(|q| {
+                    q.group_state_mutation
+                        .is_some_and(|(gid, _)| gid == sem.group_id)
+                        || (q.groupcast.is_none()
+                            && Self::non_coalesceable_groupcast_id(&q.tx) == Some(sem.group_id))
+                })
+                .map_or(0, |idx| idx + 1);
             // If `broadcast_queue` is full and this incoming groupcast will neither replace
-            // nor evict an entry in `broadcast_queue`, reject immediately BEFORE pruning
-            // `pending_groupcasts` so a throttled broadcast cannot silently drop queued work.
+            // nor evict an entry in `broadcast_queue[barrier_start..]`, reject immediately
+            // BEFORE pruning `pending_groupcasts` so a throttled broadcast cannot silently
+            // drop queued work.
             if self.broadcast_queue.len() >= self.config.max_broadcast_queue {
                 let will_replace_or_remove_in_bq = match sem.kind {
-                    GroupcastKind::Off => self.broadcast_queue.iter().any(|q| {
-                        matches!(
-                            q.groupcast,
-                            Some(GroupcastSemantics { group_id, .. }) if group_id == sem.group_id
-                        )
-                    }),
-                    GroupcastKind::On => self.broadcast_queue.iter().any(|q| {
-                        matches!(
-                            q.groupcast,
-                            Some(GroupcastSemantics {
-                                group_id,
-                                kind: GroupcastKind::Off | GroupcastKind::On,
-                            }) if group_id == sem.group_id
-                        )
-                    }),
+                    GroupcastKind::Off => {
+                        self.broadcast_queue.iter().skip(barrier_start).any(|q| {
+                            matches!(
+                                q.groupcast,
+                                Some(GroupcastSemantics { group_id, .. }) if group_id == sem.group_id
+                            )
+                        })
+                    }
+                    GroupcastKind::On => {
+                        self.broadcast_queue.iter().skip(barrier_start).any(|q| {
+                            matches!(
+                                q.groupcast,
+                                Some(GroupcastSemantics {
+                                    group_id,
+                                    kind: GroupcastKind::Off | GroupcastKind::On,
+                                }) if group_id == sem.group_id
+                            )
+                        })
+                    }
                     GroupcastKind::Level { with_on_off: true } => {
-                        self.broadcast_queue.iter().any(|q| {
+                        self.broadcast_queue.iter().skip(barrier_start).any(|q| {
                             matches!(
                                 q.groupcast,
                                 Some(GroupcastSemantics {
@@ -2691,7 +2762,7 @@ impl StormShaper {
                         })
                     }
                     GroupcastKind::Level { with_on_off: false } => {
-                        self.broadcast_queue.iter().any(|q| {
+                        self.broadcast_queue.iter().skip(barrier_start).any(|q| {
                             matches!(
                                 q.groupcast,
                                 Some(GroupcastSemantics {
@@ -2701,15 +2772,17 @@ impl StormShaper {
                             )
                         })
                     }
-                    GroupcastKind::Color(sub) => self.broadcast_queue.iter().any(|q| {
-                        matches!(
-                            q.groupcast,
-                            Some(GroupcastSemantics {
-                                group_id,
-                                kind: GroupcastKind::Color(ext),
-                            }) if group_id == sem.group_id && sub.supersedes(ext)
-                        )
-                    }),
+                    GroupcastKind::Color(sub) => {
+                        self.broadcast_queue.iter().skip(barrier_start).any(|q| {
+                            matches!(
+                                q.groupcast,
+                                Some(GroupcastSemantics {
+                                    group_id,
+                                    kind: GroupcastKind::Color(ext),
+                                }) if group_id == sem.group_id && sub.supersedes(ext)
+                            )
+                        })
+                    }
                 };
                 if !will_replace_or_remove_in_bq {
                     self.stats.broadcasts_throttled += 1;
@@ -2726,30 +2799,38 @@ impl StormShaper {
                         self.stats.deduped_commands +=
                             before_pg.saturating_sub(self.pending_groupcasts.len()) as u64;
                     }
-                    // Remove any stale queued Level AND Color groupcasts for the same group_id.
-                    let before = self.broadcast_queue.len();
-                    self.broadcast_queue.retain(|q| {
-                        !matches!(
-                            q.groupcast,
+                    // Remove any stale queued Level AND Color groupcasts after `barrier_start`.
+                    let mut i = barrier_start;
+                    while i < self.broadcast_queue.len() {
+                        if matches!(
+                            self.broadcast_queue[i].groupcast,
                             Some(GroupcastSemantics {
                                 group_id,
                                 kind: GroupcastKind::Level { .. } | GroupcastKind::Color(_),
                             }) if group_id == sem.group_id
-                        )
-                    });
-                    let removed = before.saturating_sub(self.broadcast_queue.len());
-                    self.stats.deduped_commands += removed as u64;
+                        ) {
+                            self.broadcast_queue.remove(i);
+                            self.stats.deduped_commands += 1;
+                        } else {
+                            i += 1;
+                        }
+                    }
 
-                    // Replace any existing queued OnOff (Off or On) for the same group_id in place.
-                    if let Some(existing) = self.broadcast_queue.iter_mut().find(|q| {
-                        matches!(
-                            q.groupcast,
-                            Some(GroupcastSemantics {
-                                group_id,
-                                kind: GroupcastKind::Off | GroupcastKind::On,
-                            }) if group_id == sem.group_id
-                        )
-                    }) {
+                    // Replace any existing queued OnOff (Off or On) after `barrier_start` in place.
+                    if let Some(existing) = self
+                        .broadcast_queue
+                        .iter_mut()
+                        .skip(barrier_start)
+                        .find(|q| {
+                            matches!(
+                                q.groupcast,
+                                Some(GroupcastSemantics {
+                                    group_id,
+                                    kind: GroupcastKind::Off | GroupcastKind::On,
+                                }) if group_id == sem.group_id
+                            )
+                        })
+                    {
                         existing.tx = tx;
                         existing.class = class;
                         existing.groupcast = groupcast;
@@ -2770,16 +2851,21 @@ impl StormShaper {
                         self.stats.deduped_commands +=
                             before_pg.saturating_sub(self.pending_groupcasts.len()) as u64;
                     }
-                    // Replace any existing queued OnOff (Off or On) for the same group_id in place.
-                    if let Some(existing) = self.broadcast_queue.iter_mut().find(|q| {
-                        matches!(
-                            q.groupcast,
-                            Some(GroupcastSemantics {
-                                group_id,
-                                kind: GroupcastKind::Off | GroupcastKind::On,
-                            }) if group_id == sem.group_id
-                        )
-                    }) {
+                    // Replace any existing queued OnOff (Off or On) after `barrier_start` in place.
+                    if let Some(existing) = self
+                        .broadcast_queue
+                        .iter_mut()
+                        .skip(barrier_start)
+                        .find(|q| {
+                            matches!(
+                                q.groupcast,
+                                Some(GroupcastSemantics {
+                                    group_id,
+                                    kind: GroupcastKind::Off | GroupcastKind::On,
+                                }) if group_id == sem.group_id
+                            )
+                        })
+                    {
                         existing.tx = tx;
                         existing.class = class;
                         existing.groupcast = groupcast;
@@ -2802,32 +2888,41 @@ impl StormShaper {
                         self.stats.deduped_commands +=
                             before_pg.saturating_sub(self.pending_groupcasts.len()) as u64;
                     }
-                    // Cancel any stale queued Off for the same group_id (prevents dark-flash reversal
-                    // when dragging back up from 0%).
-                    let before = self.broadcast_queue.len();
-                    self.broadcast_queue.retain(|q| {
-                        !matches!(
-                            q.groupcast,
+                    // Cancel any stale queued Off after `barrier_start` (prevents dark-flash
+                    // reversal when dragging back up from 0%).
+                    let mut i = barrier_start;
+                    while i < self.broadcast_queue.len() {
+                        if matches!(
+                            self.broadcast_queue[i].groupcast,
                             Some(GroupcastSemantics {
                                 group_id,
                                 kind: GroupcastKind::Off,
                             }) if group_id == sem.group_id
-                        )
-                    });
-                    let removed = before.saturating_sub(self.broadcast_queue.len());
-                    self.stats.deduped_commands += removed as u64;
+                        ) {
+                            self.broadcast_queue.remove(i);
+                            self.stats.deduped_commands += 1;
+                        } else {
+                            i += 1;
+                        }
+                    }
 
-                    // Replace any existing queued Level for the same group_id in place,
+                    // Replace any existing queued Level after `barrier_start` in place,
                     // and prune any additional trailing Level entries for the same group_id.
-                    if let Some(idx) = self.broadcast_queue.iter().position(|q| {
-                        matches!(
-                            q.groupcast,
-                            Some(GroupcastSemantics {
-                                group_id,
-                                kind: GroupcastKind::Level { .. },
-                            }) if group_id == sem.group_id
-                        )
-                    }) {
+                    if let Some(rel) =
+                        self.broadcast_queue
+                            .iter()
+                            .skip(barrier_start)
+                            .position(|q| {
+                                matches!(
+                                    q.groupcast,
+                                    Some(GroupcastSemantics {
+                                        group_id,
+                                        kind: GroupcastKind::Level { .. },
+                                    }) if group_id == sem.group_id
+                                )
+                            })
+                    {
+                        let idx = barrier_start + rel;
                         let existing = &mut self.broadcast_queue[idx];
                         existing.tx = tx;
                         existing.class = class;
@@ -2862,15 +2957,20 @@ impl StormShaper {
                         self.stats.deduped_commands +=
                             before_pg.saturating_sub(self.pending_groupcasts.len()) as u64;
                     }
-                    if let Some(existing) = self.broadcast_queue.iter_mut().find(|q| {
-                        matches!(
-                            q.groupcast,
-                            Some(GroupcastSemantics {
-                                group_id,
-                                kind: GroupcastKind::Level { with_on_off: false },
-                            }) if group_id == sem.group_id
-                        )
-                    }) {
+                    if let Some(existing) = self
+                        .broadcast_queue
+                        .iter_mut()
+                        .skip(barrier_start)
+                        .find(|q| {
+                            matches!(
+                                q.groupcast,
+                                Some(GroupcastSemantics {
+                                    group_id,
+                                    kind: GroupcastKind::Level { with_on_off: false },
+                                }) if group_id == sem.group_id
+                            )
+                        })
+                    {
                         existing.tx = tx;
                         existing.class = class;
                         existing.groupcast = groupcast;
@@ -2889,15 +2989,21 @@ impl StormShaper {
                         self.stats.deduped_commands +=
                             before_pg.saturating_sub(self.pending_groupcasts.len()) as u64;
                     }
-                    if let Some(idx) = self.broadcast_queue.iter().position(|q| {
-                        matches!(
-                            q.groupcast,
-                            Some(GroupcastSemantics {
-                                group_id,
-                                kind: GroupcastKind::Color(ext),
-                            }) if group_id == sem.group_id && sub.supersedes(ext)
-                        )
-                    }) {
+                    if let Some(rel) =
+                        self.broadcast_queue
+                            .iter()
+                            .skip(barrier_start)
+                            .position(|q| {
+                                matches!(
+                                    q.groupcast,
+                                    Some(GroupcastSemantics {
+                                        group_id,
+                                        kind: GroupcastKind::Color(ext),
+                                    }) if group_id == sem.group_id && sub.supersedes(ext)
+                                )
+                            })
+                    {
+                        let idx = barrier_start + rel;
                         self.broadcast_queue[idx].tx = tx;
                         self.broadcast_queue[idx].class = class;
                         self.broadcast_queue[idx].groupcast = groupcast;

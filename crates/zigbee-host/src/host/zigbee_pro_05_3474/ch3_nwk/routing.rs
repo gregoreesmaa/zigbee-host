@@ -591,7 +591,7 @@ impl ZigbeeHost {
                                             if !was_sleepy {
                                                 let rm_ext = self.encode_spinel_remove(
                                                     ieee802154_core::spinel::SpinelProp::MacSrcMatchExtEntries,
-                                                    &child_ieee.to_le_bytes(),
+                                                    &child_ieee.to_be_bytes(),
                                                 );
                                                 self.push_immediate_tx(rm_ext);
                                                 for alias_rm in self

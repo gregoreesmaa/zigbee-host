@@ -209,18 +209,22 @@ impl ZigbeeHost {
             return None;
         }
         self.refresh_export_order();
-        let mut children: Vec<(u64, u16)> = Vec::with_capacity(self.end_device_children.len());
-        for &ieee in &self.end_device_children {
-            if let Some(rec) = self.devices.get(&ieee) {
-                let short_addr = rec.short_addr;
-                if short_addr != COORDINATOR_SHORT_ADDR && short_addr < 0xFFF8 {
-                    children.push((ieee, short_addr));
+        let (ami_idx, short_addr) = self
+            .sorted_export_ieees
+            .iter()
+            .enumerate()
+            .filter_map(|(ami_idx, &ieee)| {
+                if !self.end_device_children.contains(&ieee) {
+                    return None;
                 }
-            }
-        }
-        children.sort_unstable_by_key(|&(ieee, _)| ieee);
-        let &(target_ieee, short_addr) = children.get(index)?;
-        let ami_idx = self.sorted_export_ieees.binary_search(&target_ieee).ok()? as u16;
+                let short_addr = self.devices.get(&ieee)?.short_addr;
+                if short_addr != COORDINATOR_SHORT_ADDR && short_addr < 0xFFF8 {
+                    Some((ami_idx as u16, short_addr))
+                } else {
+                    None
+                }
+            })
+            .nth(index)?;
         let rx_on_when_idle = !self.sleepy_neighbors.contains(&short_addr);
         Some((short_addr, ami_idx, rx_on_when_idle))
     }
@@ -254,13 +258,13 @@ impl ZigbeeHost {
     /// Export all per-device incoming APS security frame counters `(source_ieee, frame_counter)`
     /// for NV persistence across coordinator restarts (sorted by IEEE address).
     pub fn export_incoming_aps_frame_counters(&self) -> Vec<(u64, u32)> {
-        let mut out: Vec<(u64, u32)> = self
+        let out: Vec<(u64, u32)> = self
             .devices
             .iter()
             .filter(|(_, rec)| rec.has_aps_fc())
             .map(|(&ieee, rec)| (ieee, rec.incoming_aps_fc))
             .collect();
-        out.sort_unstable_by_key(|&(ieee, _)| ieee);
+        debug_assert!(out.windows(2).all(|w| w[0].0 < w[1].0));
         out
     }
 
@@ -280,7 +284,7 @@ impl ZigbeeHost {
     /// Export a versioned [`CoordinatorSnapshot`] of all persistent coordinator state and device
     /// table entries (sorted by IEEE address) for NV storage.
     pub fn export_snapshot(&self) -> CoordinatorSnapshot {
-        let mut devices: Vec<DeviceSnapshotEntry> = self
+        let devices: Vec<DeviceSnapshotEntry> = self
             .devices
             .iter()
             .map(|(&ieee_addr, rec)| {
@@ -308,7 +312,7 @@ impl ZigbeeHost {
                 }
             })
             .collect();
-        devices.sort_unstable_by_key(|d| d.ieee_addr);
+        debug_assert!(devices.windows(2).all(|w| w[0].ieee_addr < w[1].ieee_addr));
 
         CoordinatorSnapshot {
             pan_id: self.config.pan_id,

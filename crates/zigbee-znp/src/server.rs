@@ -601,6 +601,11 @@ impl<N: NvStore> ZnpServer<N> {
         self.pan_id = pan_id;
         self.extended_pan_id = extended_pan_id;
         self.channel = channel;
+        if (11..=26).contains(&channel) {
+            let mask = 1u32 << channel;
+            self.primary_channel_mask = mask;
+            self.set_osal_if_changed(NV_CHANLIST, &mask.to_le_bytes());
+        }
         self.interpan_channel = None;
         self.device_state = ZdoDeviceState::ZbCoord;
 
@@ -2962,6 +2967,7 @@ impl<N: NvStore> ZnpServer<N> {
         }
     }
 
+    #[inline(never)]
     fn set_nv_if_changed(&mut self, sys_id: u8, item_id: u16, sub_id: u16, value: &[u8]) -> bool {
         if value.len() <= 256 {
             let mut buf = Zeroizing::new([0u8; 257]);
@@ -2992,6 +2998,7 @@ impl<N: NvStore> ZnpServer<N> {
         self.set_nv_if_changed(NV_SYS_ID_OSAL, item_id, NV_OSAL_SUB_ID, value)
     }
 
+    #[inline(never)]
     fn write_nv_slice(
         &mut self,
         sys_id: u8,

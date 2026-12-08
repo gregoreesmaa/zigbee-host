@@ -222,30 +222,35 @@ impl<N: NvStore> ZigbeeNcp<N> {
 
     /// Emit `ZDO_SRC_RTG_IND` (`SWRA198` §3.12.2.27) when a NWK Route Record is received.
     pub(crate) fn emit_zdo_src_rtg_ind(&mut self, src_addr: u16) {
-        if let Some(sub) = self
+        let mut relays = [0u16; zigbee_host::MAX_SOURCE_ROUTE_HOPS];
+        let count = match self
             .host
             .as_ref()
-            .and_then(|h| h.source_routes().build_subframe(src_addr))
+            .and_then(|h| h.source_routes().get_relays(src_addr))
         {
-            let count = sub.relays.len().min((MAX_PAYLOAD_LEN - 3) / 2);
-            let relays = sub.relays;
-            self.push_znp_frame_with(
-                MtCmdType::Areq,
-                MtSubsys::Zdo,
-                zdo_cmd::SRC_RTG_IND,
-                3 + count * 2,
-                |buf| {
-                    buf[0..2].copy_from_slice(&src_addr.to_le_bytes());
-                    buf[2] = count as u8;
-                    let mut pos = 3;
-                    for &hop in &relays[..count] {
-                        buf[pos..pos + 2].copy_from_slice(&hop.to_le_bytes());
-                        pos += 2;
-                    }
-                    Some(pos)
-                },
-            );
-        }
+            Some(slice) => {
+                let n = slice.len().min(relays.len()).min((MAX_PAYLOAD_LEN - 3) / 2);
+                relays[..n].copy_from_slice(&slice[..n]);
+                n
+            }
+            None => return,
+        };
+        self.push_znp_frame_with(
+            MtCmdType::Areq,
+            MtSubsys::Zdo,
+            zdo_cmd::SRC_RTG_IND,
+            3 + count * 2,
+            |buf| {
+                buf[0..2].copy_from_slice(&src_addr.to_le_bytes());
+                buf[2] = count as u8;
+                let mut pos = 3;
+                for &hop in &relays[..count] {
+                    buf[pos..pos + 2].copy_from_slice(&hop.to_le_bytes());
+                    pos += 2;
+                }
+                Some(pos)
+            },
+        );
     }
 
     /// Emit typed MT `ZDO_*_RSP` (`0x4580..=0x45B8`) and optional `ZDO_MSG_CB_INCOMING`
@@ -703,8 +708,8 @@ fn build_local_addr_rsp(
     }
     if req_type == 0x01 && target_short == COORD_SHORT_ADDR {
         if let Some(host) = host {
-            let mut assoc: Vec<u16> = host.neighbors().iter().map(|n| n.short_addr).collect();
-            assoc.sort_unstable();
+            let assoc: Vec<u16> = host.neighbors().iter().map(|n| n.short_addr).collect();
+            debug_assert!(assoc.windows(2).all(|w| w[0] < w[1]));
             let start = usize::from(start_index).min(assoc.len());
             let end = (start + 35).min(assoc.len());
             let page = &assoc[start..end];
