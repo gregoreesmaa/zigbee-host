@@ -844,7 +844,9 @@ fn s11_3_tier2_lru_evicts_non_neighbor_non_tclk_devices_when_full() {
         host.import_backup_device(short, ieee, Some([0x77u8; 16]));
     }
 
-    // Receive a NWK frame from a 257th device: Tier-2 LRU must evict `evictable_ieee` and accept the new device!
+    // Receive a NWK frame from a 257th device while permit-join is open: Tier-2 LRU must
+    // evict `evictable_ieee` and accept the new device!
+    host.permit_join(60, 0);
     let new_short = 0x4FFFu16;
     let new_ieee = 0x0015_8D00_0009_9999u64;
     let mut aps = ApsHeader::unicast_ha(1, 1, CLUSTER_ON_OFF, 1, false).encode();

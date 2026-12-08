@@ -1052,6 +1052,17 @@ impl ZigbeeHost {
     /// TCLK. If all `MAX_DEVICES` entries have bindings or custom TCLKs, returns `None` without
     /// inserting so untrusted `aux.source_ieee` frames cannot grow the table unboundedly.
     fn ensure_device_entry_mut(&mut self, ieee: u64) -> Option<&mut DeviceRecord> {
+        self.ensure_device_entry_mut_with_policy(ieee, false)
+    }
+
+    /// Look up or insert a [`DeviceRecord`] for `ieee`, optionally allowing Tier-2 LRU eviction
+    /// of bound non-neighbor non-TCLK devices when `allow_bound_eviction` is `true` (e.g. while
+    /// Permit-Join is open).
+    fn ensure_device_entry_mut_with_policy(
+        &mut self,
+        ieee: u64,
+        allow_bound_eviction: bool,
+    ) -> Option<&mut DeviceRecord> {
         self.device_access_seq = self.device_access_seq.wrapping_add(1);
         let seq = self.device_access_seq;
         if self.devices.contains_key(&ieee) {
@@ -1067,6 +1078,9 @@ impl ZigbeeHost {
                 .max_by_key(|(_, rec)| seq.wrapping_sub(rec.last_seen_seq))
                 .map(|(&k, _)| k)
                 .or_else(|| {
+                    if !allow_bound_eviction {
+                        return None;
+                    }
                     self.devices
                         .iter()
                         .filter(|(&k, rec)| {

@@ -118,6 +118,7 @@ impl ZigbeeHost {
         auth_src_ieee: u64,
         aps: &ApsHeader,
         aps_payload: &[u8],
+        had_pending_tc_rejoin: bool,
         now_us: u64,
         incoming_cost: u8,
         lqi: u8,
@@ -208,8 +209,18 @@ impl ZigbeeHost {
                 if is_direct_hop {
                     if dev_type == DeviceType::EndDevice
                         && !self.end_device_children.contains(&annce.ieee_addr)
-                        && self
+                        && (self
                             .restore_pending_rejoin_sleepy_on_device_annce(annce.ieee_addr, now_us)
+                            || (had_pending_tc_rejoin
+                                && self.config.max_end_device_children > 0
+                                && self.end_device_children.len()
+                                    < usize::from(self.config.max_end_device_children)
+                                && self
+                                    .neighbors
+                                    .get(annce.nwk_addr)
+                                    .is_none_or(|n| n.device_type != DeviceType::Router)
+                                && self.source_routes.get_relays(annce.nwk_addr).is_none()
+                                && self.add_end_device_child(annce.ieee_addr)))
                     {
                         child_state_changed = true;
                     }

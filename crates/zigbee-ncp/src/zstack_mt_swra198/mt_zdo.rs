@@ -289,10 +289,13 @@ impl<N: NvStore> ZigbeeNcp<N> {
                             } else if zdo_body.len() == 12 {
                                 buf[..11].copy_from_slice(&zdo_body[..11]);
                                 buf[11] = 0; // StartIndex
-                                buf[12] = zdo_body[11]; // NumAssocDev
+                                buf[12] = 0; // NumAssocDev (0 entries present in 12-byte body)
                             } else {
                                 buf[..zdo_body.len()].copy_from_slice(zdo_body);
                                 buf.swap(11, 12);
+                                let max_entries =
+                                    ((out_len - 13) / 2).min(usize::from(u8::MAX)) as u8;
+                                buf[12] = buf[12].min(max_entries);
                             }
                             Some(out_len)
                         },

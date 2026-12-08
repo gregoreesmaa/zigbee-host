@@ -349,6 +349,7 @@ impl ZigbeeHost {
         aux: &NwkAuxSecHeader,
         auth_src_ieee: u64,
         nwk_payload: &[u8],
+        had_pending_tc_rejoin: bool,
         rx_lqi: Option<u8>,
         incoming_cost: u8,
         lqi: u8,
@@ -374,7 +375,11 @@ impl ZigbeeHost {
         }
         let valid_req = req.requested_timeout <= 14 && req.end_device_config == 0;
         let is_aged_out = self.is_aged_out_child(ieee);
-        if valid_req && !is_aged_out && src_addr != COORDINATOR_SHORT_ADDR && src_addr < 0xFFF8 {
+        if valid_req
+            && (!is_aged_out || had_pending_tc_rejoin)
+            && src_addr != COORDINATOR_SHORT_ADDR
+            && src_addr < 0xFFF8
+        {
             let already = self.end_device_children.contains(&ieee);
             let had_neighbor = self.neighbors.get(src_addr).is_some();
             if self.config.max_end_device_children > 0

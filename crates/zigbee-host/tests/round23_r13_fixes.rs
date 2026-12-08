@@ -372,7 +372,8 @@ fn m4_2_ungrouped_fast_path_full_queue_preserves_prior_unicasts_and_state() {
         ..StormShaperConfig::default()
     };
 
-    // Part A: `enqueue_light_on_off` ungrouped fast-path when queue is full.
+    // Part A: `enqueue_light_on_off` ungrouped fast-path when queue is full and nothing can be
+    // cancelled or superseded (`On` does not cancel `MoveToLevelWithOnOff(128)`).
     let mut shaper = StormShaper::new(cfg.clone());
     let now = 1_000_000;
     let level_cmd = CoalescedZclCmd {
@@ -391,10 +392,10 @@ fn m4_2_ungrouped_fast_path_full_queue_preserves_prior_unicasts_and_state() {
         PROFILE_HA,
         vec![0x11, 1, 0x01]
     ));
-    // Now enqueue ungrouped Off for 0x1111 -> rejected because queue is full!
+    // Now enqueue ungrouped On for 0x1111 -> rejected because queue is full and no slot is freed!
     assert!(
-        !shaper.enqueue_light_on_off(0x1111, false, now),
-        "M4-2: OnOff must fail when unicast queue is full"
+        !shaper.enqueue_light_on_off(0x1111, true, now),
+        "M4-2: OnOff must fail when unicast queue is full with nothing to cancel/supersede"
     );
     // The prior Level unicast for 0x1111 must STILL be intact and dispatchable!
     let emitted = shaper.tick(now);
@@ -406,9 +407,8 @@ fn m4_2_ungrouped_fast_path_full_queue_preserves_prior_unicasts_and_state() {
         "M4-2: failed ungrouped OnOff must not cancel prior Level unicast; got {emitted:?}"
     );
 
-    // Part B: `enqueue_light_zcl` ungrouped fast-path when queue is full.
+    // Part B: `enqueue_light_zcl` ungrouped fast-path when queue is full with unrelated devices.
     let mut shaper2 = StormShaper::new(cfg);
-    assert!(shaper2.enqueue_light_on_off(0x1111, false, now));
     shaper2.update_light_state_at(0x1111, false, now);
     assert!(shaper2.enqueue_unicast(
         0x2222,
@@ -418,10 +418,18 @@ fn m4_2_ungrouped_fast_path_full_queue_preserves_prior_unicasts_and_state() {
         PROFILE_HA,
         vec![0x11, 1, 0x01]
     ));
-    // Try to enqueue MoveToLevelWithOnOff(level=128) -> rejected because queue is full!
+    assert!(shaper2.enqueue_unicast(
+        0x3333,
+        1,
+        1,
+        CLUSTER_ON_OFF,
+        PROFILE_HA,
+        vec![0x11, 2, 0x01]
+    ));
+    // Try to enqueue MoveToLevelWithOnOff(level=128) for 0x1111 -> rejected because queue is full!
     assert!(
         !shaper2.enqueue_light_zcl(0x1111, 1, level_cmd, now),
-        "M4-2: ZCL must fail when unicast queue is full"
+        "M4-2: ZCL must fail when unicast queue is full with nothing to cancel/supersede"
     );
     // Verify `known_light_states` was NOT invalidated by the rejected ZCL enqueue.
     assert_eq!(
@@ -429,15 +437,8 @@ fn m4_2_ungrouped_fast_path_full_queue_preserves_prior_unicasts_and_state() {
         Some(false),
         "M4-2: known_light_states must remain intact when ungrouped ZCL enqueue failed"
     );
-    // Verify prior Off unicast for 0x1111 is still preserved in the queue!
-    let emitted2 = shaper2.tick(now);
-    assert!(
-        emitted2.iter().any(|tx| matches!(
-            tx,
-            ScheduledTx::Unicast(u) if u.dst_addr == 0x1111 && u.cluster_id == CLUSTER_ON_OFF
-        )),
-        "M4-2: failed ungrouped MoveToLevelWithOnOff must not cancel prior Off unicast; got {emitted2:?}"
-    );
+    // Verify queued unicasts remain intact.
+    assert_eq!(shaper2.queued_unicast_count(), 2);
 }
 
 // ---------------------------------------------------------------------------

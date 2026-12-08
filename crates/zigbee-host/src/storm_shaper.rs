@@ -1493,6 +1493,63 @@ impl StormShaper {
         }
     }
 
+    #[inline]
+    fn is_coalesceable_actuator_cmd(cluster_id: u16, cmd_id: u8) -> bool {
+        match cluster_id {
+            CLUSTER_ON_OFF => matches!(cmd_id, 0x00 | 0x01 | 0x40),
+            CLUSTER_LEVEL_CONTROL => matches!(cmd_id, 0x00 | 0x04),
+            CLUSTER_COLOR_CONTROL => ColorSubKind::from_cmd_id(cmd_id).is_some(),
+            _ => false,
+        }
+    }
+
+    fn has_supersedeable_queued_unicast(
+        &self,
+        dst_addr: u16,
+        dst_ep: u8,
+        src_ep: u8,
+        cluster_id: u16,
+        profile_id: u16,
+        incoming_cmd_id: u8,
+    ) -> bool {
+        if profile_id == PROFILE_ZDO
+            || dst_ep == 0
+            || !Self::is_coalesceable_actuator_cmd(cluster_id, incoming_cmd_id)
+        {
+            return false;
+        }
+        let barrier_start = self
+            .unicast_queue
+            .iter()
+            .rposition(|u| {
+                if u.dst_addr != dst_addr || u.dst_ep != dst_ep {
+                    return false;
+                }
+                if u.cluster_id == cluster_id {
+                    return !Self::is_coalesceable_actuator_zcl(u.cluster_id, &u.payload);
+                }
+                u.payload.len() >= 3
+                    && (u.payload[0] & 0x0F) == 0x01
+                    && match u.cluster_id {
+                        CLUSTER_ON_OFF => {
+                            matches!(u.payload[2], 0x00 | 0x01 | 0x02 | 0x40 | 0x41 | 0x42)
+                        }
+                        CLUSTER_LEVEL_CONTROL => matches!(u.payload[2], 0x04 | 0x05 | 0x06),
+                        _ => false,
+                    }
+            })
+            .map_or(0, |idx| idx + 1);
+        self.unicast_queue.iter().skip(barrier_start).any(|u| {
+            u.dst_addr == dst_addr
+                && u.dst_ep == dst_ep
+                && u.src_ep == src_ep
+                && u.cluster_id == cluster_id
+                && u.profile_id == profile_id
+                && Self::is_coalesceable_actuator_zcl(u.cluster_id, &u.payload)
+                && Self::zcl_cmd_supersedes(cluster_id, incoming_cmd_id, u.payload[2])
+        })
+    }
+
     /// Enqueue a light `OnOff` command into the coalescing window.
     ///
     /// Returns `false` if deduplicated because the light is freshly known (within `state_ttl_us`)
@@ -1503,38 +1560,60 @@ impl StormShaper {
         if !fresh_match && !self.member_to_groups.contains_key(&short_addr) {
             // Ungrouped lights can never coalesce into an APS Groupcast: bypass the
             // 100 ms coalesce window and enqueue directly to the paced unicast queue.
-            // Enqueue FIRST so a rejected/full unicast queue does not cancel previously
-            // queued Level/Color unicasts. `enqueue_unicast` already supersedes any
-            // in-flight/queued OnOff unicast and cancels pending verifications for
-            // `short_addr` in a single pass.
+            // Check capacity first so a full queue with nothing to cancel/supersede
+            // returns `false` without mutating state. Otherwise cancel superseded
+            // cross-cluster unicasts BEFORE `enqueue_unicast` so `barrier_start` no
+            // longer blocks same-cluster OnOff superseding.
+            let incoming_cmd_id = if on { 0x01 } else { 0x00 };
+            let has_slot = self.unicast_queue.len() < self.config.max_unicast_queue
+                || self.unicast_queue.iter().any(|tx| {
+                    tx.dst_addr == short_addr
+                        && tx.dst_ep == 1
+                        && Self::is_coalesceable_actuator_zcl(tx.cluster_id, &tx.payload)
+                        && if !on {
+                            matches!(tx.cluster_id, CLUSTER_LEVEL_CONTROL | CLUSTER_COLOR_CONTROL)
+                        } else {
+                            tx.cluster_id == CLUSTER_LEVEL_CONTROL
+                                && tx.payload[2] == ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF
+                                && tx.payload.get(3) == Some(&0)
+                        }
+                })
+                || self.has_supersedeable_queued_unicast(
+                    short_addr,
+                    1,
+                    1,
+                    CLUSTER_ON_OFF,
+                    PROFILE_HA,
+                    incoming_cmd_id,
+                );
+            if !has_slot {
+                return false;
+            }
+            if !on {
+                if !self.pending_zcl.is_empty() {
+                    let before = self.pending_zcl.len();
+                    self.pending_zcl.retain(|(addr, _, _)| *addr != short_addr);
+                    self.stats.deduped_commands += (before - self.pending_zcl.len()) as u64;
+                }
+                self.cancel_level_color_unicasts(short_addr);
+            } else {
+                if !self.pending_zcl.is_empty() {
+                    let before = self.pending_zcl.len();
+                    self.pending_zcl.retain(|(addr, _, cmd)| {
+                        !(*addr == short_addr
+                            && cmd.cluster_id == CLUSTER_LEVEL_CONTROL
+                            && cmd.cmd_id == ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF
+                            && cmd.payload_len >= 1
+                            && cmd.payload[0] == 0)
+                    });
+                    self.stats.deduped_commands += (before - self.pending_zcl.len()) as u64;
+                }
+                self.cancel_move_to_level_with_on_off_zero_unicasts(short_addr);
+            }
             let tsn = self.alloc_zcl_tsn();
             let cmd = if on { OnOffCmd::On } else { OnOffCmd::Off };
             let zcl = build_zcl_on_off(tsn, cmd);
-            let enqueued = self.enqueue_unicast(short_addr, 1, 1, CLUSTER_ON_OFF, PROFILE_HA, zcl);
-            if enqueued {
-                if !on {
-                    if !self.pending_zcl.is_empty() {
-                        let before = self.pending_zcl.len();
-                        self.pending_zcl.retain(|(addr, _, _)| *addr != short_addr);
-                        self.stats.deduped_commands += (before - self.pending_zcl.len()) as u64;
-                    }
-                    self.cancel_level_color_unicasts(short_addr);
-                } else {
-                    if !self.pending_zcl.is_empty() {
-                        let before = self.pending_zcl.len();
-                        self.pending_zcl.retain(|(addr, _, cmd)| {
-                            !(*addr == short_addr
-                                && cmd.cluster_id == CLUSTER_LEVEL_CONTROL
-                                && cmd.cmd_id == ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF
-                                && cmd.payload_len >= 1
-                                && cmd.payload[0] == 0)
-                        });
-                        self.stats.deduped_commands += (before - self.pending_zcl.len()) as u64;
-                    }
-                    self.cancel_move_to_level_with_on_off_zero_unicasts(short_addr);
-                }
-            }
-            return enqueued;
+            return self.enqueue_unicast(short_addr, 1, 1, CLUSTER_ON_OFF, PROFILE_HA, zcl);
         }
         if !on {
             if !self.pending_zcl.is_empty() {
@@ -1623,29 +1702,47 @@ impl StormShaper {
         now_us: u64,
     ) -> bool {
         if !self.member_to_groups.contains_key(&short_addr) {
-            let zcl = self.encode_coalesced_zcl(&cmd);
-            let enqueued =
-                self.enqueue_unicast(short_addr, 1, src_ep, cmd.cluster_id, PROFILE_HA, zcl);
-            if enqueued {
-                self.invalidate_state_for_level_with_on_off(short_addr, &cmd);
-                if cmd.cluster_id == CLUSTER_LEVEL_CONTROL
-                    && cmd.cmd_id == ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF
-                    && cmd.payload_len >= 1
-                {
-                    if cmd.payload[0] > 0 {
-                        if self.pending_on_off.remove_if_off(short_addr) {
-                            self.stats.deduped_commands += 1;
-                        }
-                        self.cancel_on_off_unicasts_matching(short_addr, |c| {
-                            matches!(c, 0x00 | 0x40)
-                        });
-                    } else {
-                        self.pending_on_off.remove(short_addr);
-                        self.cancel_on_off_unicasts_matching(short_addr, |c| c == 0x01);
+            let is_level_with_on_off = cmd.cluster_id == CLUSTER_LEVEL_CONTROL
+                && cmd.cmd_id == ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF
+                && cmd.payload_len >= 1;
+            let has_slot = self.unicast_queue.len() < self.config.max_unicast_queue
+                || (is_level_with_on_off
+                    && self.unicast_queue.iter().any(|tx| {
+                        tx.dst_addr == short_addr
+                            && tx.cluster_id == CLUSTER_ON_OFF
+                            && tx.dst_ep == 1
+                            && Self::is_coalesceable_actuator_zcl(tx.cluster_id, &tx.payload)
+                            && if cmd.payload[0] > 0 {
+                                matches!(tx.payload[2], 0x00 | 0x40)
+                            } else {
+                                tx.payload[2] == 0x01
+                            }
+                    }))
+                || self.has_supersedeable_queued_unicast(
+                    short_addr,
+                    1,
+                    src_ep,
+                    cmd.cluster_id,
+                    PROFILE_HA,
+                    cmd.cmd_id,
+                );
+            if !has_slot {
+                return false;
+            }
+            self.invalidate_state_for_level_with_on_off(short_addr, &cmd);
+            if is_level_with_on_off {
+                if cmd.payload[0] > 0 {
+                    if self.pending_on_off.remove_if_off(short_addr) {
+                        self.stats.deduped_commands += 1;
                     }
+                    self.cancel_on_off_unicasts_matching(short_addr, |c| matches!(c, 0x00 | 0x40));
+                } else {
+                    self.pending_on_off.remove(short_addr);
+                    self.cancel_on_off_unicasts_matching(short_addr, |c| c == 0x01);
                 }
             }
-            return enqueued;
+            let zcl = self.encode_coalesced_zcl(&cmd);
+            return self.enqueue_unicast(short_addr, 1, src_ep, cmd.cluster_id, PROFILE_HA, zcl);
         }
         self.invalidate_state_for_level_with_on_off(short_addr, &cmd);
         if cmd.cluster_id == CLUSTER_LEVEL_CONTROL
