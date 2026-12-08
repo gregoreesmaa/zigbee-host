@@ -450,13 +450,15 @@ impl<N: NvStore> ZnpServer<N> {
         self.primary_channel_mask = mask;
         self.set_osal_if_changed(NV_CHANLIST, &mask.to_le_bytes());
         let mut nib = [0u8; 110];
+        let mask_bytes = mask.to_le_bytes();
         if self
             .nv
             .get_into(NV_SYS_ID_OSAL, NV_NIB, NV_OSAL_SUB_ID, &mut nib)
             == Some(110)
-            && nib[22] != channel
+            && (nib[22] != channel || nib[36..40] != mask_bytes)
         {
             nib[22] = channel;
+            nib[36..40].copy_from_slice(&mask_bytes);
             let _ = self
                 .nv
                 .try_set(NV_SYS_ID_OSAL, NV_NIB, NV_OSAL_SUB_ID, &nib);
@@ -679,17 +681,21 @@ impl<N: NvStore> ZnpServer<N> {
                 }
             })
             .unwrap_or(0);
-        let nwk_key_fc = self
-            .nv
-            .get_osal(NV_NWKKEY)
-            .and_then(|v| {
-                if v.len() >= 21 {
-                    Some(u32::from_le_bytes([v[17], v[18], v[19], v[20]]))
-                } else {
-                    None
-                }
-            })
-            .unwrap_or(0);
+        let mut nwk_key_read_buf = Zeroizing::new([0u8; 21]);
+        let nwk_key_fc = match self.nv.get_into(
+            NV_SYS_ID_OSAL,
+            NV_NWKKEY,
+            NV_OSAL_SUB_ID,
+            &mut nwk_key_read_buf[..],
+        ) {
+            Some(n) if n >= 21 => u32::from_le_bytes([
+                nwk_key_read_buf[17],
+                nwk_key_read_buf[18],
+                nwk_key_read_buf[19],
+                nwk_key_read_buf[20],
+            ]),
+            _ => 0,
+        };
         let existing_fc = existing_fc.max(nwk_key_fc);
 
         let mut nwk_key = Zeroizing::new([0u8; 21]);
@@ -1003,57 +1009,86 @@ impl<N: NvStore> ZnpServer<N> {
                 let addr = self.ieee_addr;
                 on_response(MtFrameRef::srsp(MtSubsys::Sys, sys_cmd::GET_EXTADDR, &addr));
             }
-            sys_cmd::OSAL_NV_ITEM_INIT => match SysOsalNvItemInitReq::decode(frame.payload) {
-                Ok(mut req) => {
-                    let status = if self
-                        .nv_effective_len(NV_SYS_ID_OSAL, req.id, NV_OSAL_SUB_ID)
-                        .is_some()
-                    {
-                        ZnpStatus::Success.as_u8()
-                    } else {
-                        let target_len = usize::from(req.item_len).max(req.init_data.len());
-                        if target_len > MAX_NV_ITEM_LEN {
-                            ZnpStatus::NvBadItemLen.as_u8()
+            sys_cmd::OSAL_NV_ITEM_INIT => {
+                let parsed = if frame.payload.len() >= 5 {
+                    let id = u16::from_le_bytes([frame.payload[0], frame.payload[1]]);
+                    let item_len = u16::from_le_bytes([frame.payload[2], frame.payload[3]]);
+                    let init_len = usize::from(frame.payload[4]);
+                    frame
+                        .payload
+                        .get(5..5 + init_len)
+                        .map(|init_data| (id, item_len, init_data))
+                } else {
+                    None
+                };
+                match parsed {
+                    Some((id, item_len, init_data)) => {
+                        let status = if self
+                            .nv_effective_len(NV_SYS_ID_OSAL, id, NV_OSAL_SUB_ID)
+                            .is_some()
+                        {
+                            ZnpStatus::Success.as_u8()
                         } else {
-                            let mut buf = vec![0u8; target_len];
-                            let copy_len = req.init_data.len().min(target_len);
-                            buf[..copy_len].copy_from_slice(&req.init_data[..copy_len]);
-                            let status =
-                                if self
-                                    .nv
-                                    .try_set(NV_SYS_ID_OSAL, req.id, NV_OSAL_SUB_ID, &buf)
-                                {
+                            let target_len = usize::from(item_len).max(init_data.len());
+                            if target_len > MAX_NV_ITEM_LEN {
+                                ZnpStatus::NvBadItemLen.as_u8()
+                            } else if target_len <= 256 {
+                                let mut buf = Zeroizing::new([0u8; 256]);
+                                let copy_len = init_data.len().min(target_len);
+                                buf[..copy_len].copy_from_slice(&init_data[..copy_len]);
+                                if self.nv.try_set(
+                                    NV_SYS_ID_OSAL,
+                                    id,
+                                    NV_OSAL_SUB_ID,
+                                    &buf[..target_len],
+                                ) {
                                     self.clear_virtual_nv_tombstone(
                                         NV_SYS_ID_OSAL,
-                                        req.id,
+                                        id,
                                         NV_OSAL_SUB_ID,
                                     );
-                                    self.sync_from_osal_nv(req.id, &buf);
+                                    self.sync_from_osal_nv(id, &buf[..target_len]);
                                     ZnpStatus::NvItemUninit.as_u8()
                                 } else {
                                     ZnpStatus::NvOperFailed.as_u8()
-                                };
-                            buf.as_mut_slice().zeroize();
-                            status
-                        }
-                    };
-                    req.init_data.as_mut_slice().zeroize();
-                    emit_status_srsp(
-                        MtSubsys::Sys,
-                        sys_cmd::OSAL_NV_ITEM_INIT,
-                        status,
-                        on_response,
-                    );
+                                }
+                            } else {
+                                let mut buf = vec![0u8; target_len];
+                                let copy_len = init_data.len().min(target_len);
+                                buf[..copy_len].copy_from_slice(&init_data[..copy_len]);
+                                let status =
+                                    if self.nv.try_set(NV_SYS_ID_OSAL, id, NV_OSAL_SUB_ID, &buf) {
+                                        self.clear_virtual_nv_tombstone(
+                                            NV_SYS_ID_OSAL,
+                                            id,
+                                            NV_OSAL_SUB_ID,
+                                        );
+                                        self.sync_from_osal_nv(id, &buf);
+                                        ZnpStatus::NvItemUninit.as_u8()
+                                    } else {
+                                        ZnpStatus::NvOperFailed.as_u8()
+                                    };
+                                buf.as_mut_slice().zeroize();
+                                status
+                            }
+                        };
+                        emit_status_srsp(
+                            MtSubsys::Sys,
+                            sys_cmd::OSAL_NV_ITEM_INIT,
+                            status,
+                            on_response,
+                        );
+                    }
+                    None => {
+                        emit_status_srsp(
+                            MtSubsys::Sys,
+                            sys_cmd::OSAL_NV_ITEM_INIT,
+                            ZnpStatus::InvalidParam.as_u8(),
+                            on_response,
+                        );
+                    }
                 }
-                Err(_) => {
-                    emit_status_srsp(
-                        MtSubsys::Sys,
-                        sys_cmd::OSAL_NV_ITEM_INIT,
-                        ZnpStatus::InvalidParam.as_u8(),
-                        on_response,
-                    );
-                }
-            },
+            }
             sys_cmd::OSAL_NV_READ => match SysOsalNvReadReq::decode(frame.payload) {
                 Ok(req) => {
                     self.emit_nv_read_rsp(
@@ -1248,9 +1283,15 @@ impl<N: NvStore> ZnpServer<N> {
                     } else if req.length as usize > MAX_NV_ITEM_LEN {
                         ZnpStatus::NvBadItemLen.as_u8()
                     } else {
+                        static ZEROS: [u8; 256] = [0u8; 256];
                         let len = req.length as usize;
-                        let zeros = vec![0u8; len];
-                        if self.nv.try_set(sys_id, item_id, sub_id, &zeros) {
+                        let written = if len <= ZEROS.len() {
+                            self.nv.try_set(sys_id, item_id, sub_id, &ZEROS[..len])
+                        } else {
+                            let zeros = vec![0u8; len];
+                            self.nv.try_set(sys_id, item_id, sub_id, &zeros)
+                        };
+                        if written {
                             self.clear_virtual_nv_tombstone(sys_id, item_id, sub_id);
                             ZnpStatus::Success.as_u8()
                         } else {
@@ -2311,27 +2352,21 @@ impl<N: NvStore> ZnpServer<N> {
                     Some(n) if n >= 1 => sec_buf[0],
                     _ => DEFAULT_SECURITY_LEVEL,
                 };
-                let mut key_buf = Zeroizing::new([0u8; 16]);
-                let preconfig_key = match self.nv.get_into(
+                let mut payload = Zeroizing::new([0u8; 32]);
+                payload[0] = ZnpStatus::Success.as_u8();
+                payload[1..9].copy_from_slice(&self.ieee_addr);
+                payload[9..13].copy_from_slice(&self.primary_channel_mask.to_le_bytes());
+                payload[13..15].copy_from_slice(&self.pan_id.to_le_bytes());
+                payload[15] = security_level;
+                if self.nv.get_into(
                     NV_SYS_ID_OSAL,
                     NV_PRECFGKEY,
                     NV_OSAL_SUB_ID,
-                    &mut key_buf[..],
-                ) {
-                    Some(16) => *key_buf,
-                    _ => [0u8; 16],
-                };
-                let payload = Zeroizing::new(
-                    UtilGetNvInfoRsp {
-                        status: ZnpStatus::Success.as_u8(),
-                        ieee_addr: self.ieee_addr,
-                        scan_channels: self.primary_channel_mask,
-                        pan_id: self.pan_id,
-                        security_level,
-                        preconfig_key,
-                    }
-                    .to_payload(),
-                );
+                    &mut payload[16..32],
+                ) != Some(16)
+                {
+                    payload[16..32].fill(0);
+                }
                 on_response(MtFrameRef::srsp(
                     MtSubsys::Util,
                     util_cmd::GET_NV_INFO,
@@ -2970,6 +3005,47 @@ impl<N: NvStore> ZnpServer<N> {
         };
         if end > MAX_NV_ITEM_LEN {
             return ZnpStatus::NvBadItemLen.as_u8();
+        }
+        if end <= 256 {
+            let existing_len = self.nv.len(sys_id, item_id, sub_id);
+            let default_len = if existing_len.is_none() {
+                self.nv_default_len_active(sys_id, item_id, sub_id)
+            } else {
+                None
+            };
+            let cur_len = existing_len.or(default_len).unwrap_or(0);
+            if cur_len <= 256 {
+                let mut stack_buf = Zeroizing::new([0u8; 256]);
+                let populated_len = if existing_len.is_some() {
+                    self.nv
+                        .get_into(sys_id, item_id, sub_id, &mut stack_buf[..cur_len])
+                        .unwrap_or(0)
+                } else if let Some(def_len) = default_len {
+                    let _ = fill_nv_default(sys_id, item_id, sub_id, &mut stack_buf[..def_len]);
+                    def_len
+                } else {
+                    0
+                };
+                if (existing_len.is_some() || default_len.is_some())
+                    && end <= populated_len
+                    && &stack_buf[offset..end] == chunk
+                {
+                    return ZnpStatus::Success.as_u8();
+                }
+                let final_len = populated_len.max(end);
+                stack_buf[offset..end].copy_from_slice(chunk);
+                if !self
+                    .nv
+                    .try_set(sys_id, item_id, sub_id, &stack_buf[..final_len])
+                {
+                    return ZnpStatus::NvOperFailed.as_u8();
+                }
+                self.clear_virtual_nv_tombstone(sys_id, item_id, sub_id);
+                if sys_id == NV_SYS_ID_OSAL && sub_id == NV_OSAL_SUB_ID {
+                    self.sync_from_osal_nv(item_id, &stack_buf[..final_len]);
+                }
+                return ZnpStatus::Success.as_u8();
+            }
         }
         let existing = self.nv.get(sys_id, item_id, sub_id);
         let mut data = match existing {

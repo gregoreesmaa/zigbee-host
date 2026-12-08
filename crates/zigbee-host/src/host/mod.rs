@@ -31,8 +31,7 @@ use self::zigbee_pro_05_3474::ch3_nwk::routing::{lqi_to_link_cost, RouteDiscover
 use crate::aps_zcl::{
     build_zdo_mgmt_permit_joining_req, ApsDeliveryMode, ApsDupTable, ApsHeader, ApsZclError,
     AttributeReport, DeviceAnnce, ReadAttributeStatusRecord, UpdateDeviceCommand, APS_DUP_TTL_US,
-    ZDO_CLUSTER_MGMT_PERMIT_JOINING_REQ, ZIGBEE_ALLIANCE_09_KEY, ZIGBEE_ALLIANCE_09_KEY_LOAD_KEY,
-    ZIGBEE_ALLIANCE_09_KEY_TRANSPORT_KEY,
+    ZDO_CLUSTER_MGMT_PERMIT_JOINING_REQ,
 };
 use crate::fxhash::FxHashMap;
 use crate::nwk::{
@@ -701,11 +700,8 @@ impl DeviceRecord {
 pub struct ZigbeeHost {
     config: ZigbeeHostConfig,
     nwk_cipher: Aes128,
-    prev_network_key: Option<(u8, Zeroizing<[u8; 16]>, Aes128)>,
+    prev_network_key: Option<Box<(u8, Zeroizing<[u8; 16]>, Aes128)>>,
     prev_nwk_incoming_fc: FxHashMap<u64, u32>,
-    well_known_data_cipher: Aes128,
-    well_known_ktk_cipher: Aes128,
-    well_known_klk_cipher: Aes128,
     shaper: StormShaper,
     neighbors: NeighborTable,
     neighbor_link_costs: FxHashMap<u16, (u8, u8)>,
@@ -714,6 +710,8 @@ pub struct ZigbeeHost {
     incoming_btt: zigbee_pro_05_3474::ch3_nwk::broadcast::IncomingBtt,
     short_to_ieee: FxHashMap<u16, u64>,
     devices: FxHashMap<u64, DeviceRecord>,
+    sorted_export_ieees: Vec<u64>,
+    export_order_dirty: bool,
     device_access_seq: u32,
     local_endpoints: Vec<LocalEndpointDesc>,
     unsecured_rejoin_last_us: FxHashMap<u64, u64>,
@@ -737,7 +735,7 @@ pub struct ZigbeeHost {
     pending_tclk_keys: FxHashMap<u64, (u32, u64, Zeroizing<[u8; 16]>)>,
     pending_tclk_seq: u32,
     pending_join_timeouts: FxHashMap<u64, PendingJoinTimeout>,
-    tclk_cipher_cache: Box<[Option<(u64, Aes128)>; TCLK_CIPHER_CACHE_CAP]>,
+    tclk_cipher_cache: Box<[Option<(u64, Aes128)>]>,
     tclk_cipher_cache_next: u8,
     tclk_rng_seed: Option<[u8; 32]>,
     tclk_rng_counter: u64,
@@ -763,13 +761,15 @@ pub struct ZigbeeHost {
     last_link_status_tx_us: Option<u64>,
     next_link_status_due_us: Option<u64>,
     last_beacon_tx_us: Option<u64>,
+    last_orphan_realign_tx_us: Option<u64>,
+    orphan_realign_last_us: FxHashMap<u64, u64>,
     last_failover_mtorr_us: Option<u64>,
     next_mtorr_due_us: Option<u64>,
     last_tick_us: u64,
     immediate_tx: VecDeque<Vec<u8>>,
     scheduled_scratch: Vec<HostScheduledTx>,
     aps_tx_failures: Vec<(u16, u8)>,
-    aps_frag_slots: Box<[ApsFragSlot; APS_FRAG_MAX_SLOTS]>,
+    aps_frag_slots: Box<[ApsFragSlot]>,
     pending_passive_acks: Vec<PendingBroadcastPassiveAck>,
     delayed_broadcast_relays: Vec<DelayedBroadcastRelay>,
     tclk_diag_ring: [TclkDiagEvent; TCLK_DIAG_RING_CAP],
@@ -790,31 +790,63 @@ impl Drop for ZigbeeHost {
 }
 
 impl ZigbeeHost {
-    pub fn new(config: ZigbeeHostConfig) -> Self {
+    #[inline(never)]
+    fn new_boxed_route_discovery() -> Box<RouteDiscoveryTable> {
+        Box::new(RouteDiscoveryTable::default())
+    }
+
+    #[inline(never)]
+    fn new_boxed_aps_dup_table() -> Box<ApsDupTable> {
+        Box::new(ApsDupTable::new(APS_DUP_TTL_US))
+    }
+
+    #[inline(never)]
+    fn new_boxed_gp_dup() -> Box<crate::green_power::GpDuplicateTable> {
+        Box::new(crate::green_power::GpDuplicateTable::new())
+    }
+
+    #[inline(never)]
+    fn new_boxed_tclk_cipher_cache() -> Box<[Option<(u64, Aes128)>]> {
+        let mut v = Vec::with_capacity(TCLK_CIPHER_CACHE_CAP);
+        for _ in 0..TCLK_CIPHER_CACHE_CAP {
+            v.push(None);
+        }
+        v.into_boxed_slice()
+    }
+
+    #[inline(never)]
+    fn new_boxed_aps_frag_slots() -> Box<[ApsFragSlot]> {
+        let mut v = Vec::with_capacity(APS_FRAG_MAX_SLOTS);
+        for _ in 0..APS_FRAG_MAX_SLOTS {
+            v.push(ApsFragSlot::empty());
+        }
+        v.into_boxed_slice()
+    }
+
+    /// Construct a heap-allocated [`ZigbeeHost`] with subtables initialized in separate
+    /// non-inlined frames to minimize stack usage on embedded targets (e.g. ESP32-S3).
+    #[inline(never)]
+    pub fn new_boxed(config: ZigbeeHostConfig) -> Box<Self> {
         let nwk_cipher = Aes128::new(&config.network_key);
-        let well_known_data_cipher = Aes128::new(&ZIGBEE_ALLIANCE_09_KEY);
-        let well_known_ktk_cipher = Aes128::new(&ZIGBEE_ALLIANCE_09_KEY_TRANSPORT_KEY);
-        let well_known_klk_cipher = Aes128::new(&ZIGBEE_ALLIANCE_09_KEY_LOAD_KEY);
         let shaper = StormShaper::new(config.shaper);
         let initial_fc = config.initial_nwk_frame_counter;
         let initial_aps_fc = config.initial_aps_frame_counter;
         let tclk_rng_seed = config.tclk_rng_seed;
-        Self {
+        Box::new(Self {
             config,
             nwk_cipher,
             prev_network_key: None,
             prev_nwk_incoming_fc: FxHashMap::default(),
-            well_known_data_cipher,
-            well_known_ktk_cipher,
-            well_known_klk_cipher,
             shaper,
             neighbors: NeighborTable::new(),
             neighbor_link_costs: FxHashMap::default(),
             source_routes: SourceRouteCache::new(),
-            route_discovery: Box::new(RouteDiscoveryTable::default()),
+            route_discovery: Self::new_boxed_route_discovery(),
             incoming_btt: zigbee_pro_05_3474::ch3_nwk::broadcast::IncomingBtt::new(),
             short_to_ieee: FxHashMap::default(),
             devices: FxHashMap::default(),
+            sorted_export_ieees: Vec::new(),
+            export_order_dirty: true,
             device_access_seq: 0,
             local_endpoints: Vec::new(),
             unsecured_rejoin_last_us: FxHashMap::default(),
@@ -830,15 +862,15 @@ impl ZigbeeHost {
             pending_tc_rejoin_fc_reset: FxHashMap::default(),
             next_indirect_tx_expiry_us: u64::MAX,
             next_child_aging_due_us: 0,
-            aps_dup_table: Box::new(ApsDupTable::new(APS_DUP_TTL_US)),
-            gp_dup: Box::new(crate::green_power::GpDuplicateTable::new()),
+            aps_dup_table: Self::new_boxed_aps_dup_table(),
+            gp_dup: Self::new_boxed_gp_dup(),
             end_device_timeouts: FxHashMap::default(),
             sleepy_neighbors: BTreeSet::new(),
             install_code_keys: FxHashMap::default(),
             pending_tclk_keys: FxHashMap::default(),
             pending_tclk_seq: 0,
             pending_join_timeouts: FxHashMap::default(),
-            tclk_cipher_cache: Box::new(core::array::from_fn(|_| None)),
+            tclk_cipher_cache: Self::new_boxed_tclk_cipher_cache(),
             tclk_cipher_cache_next: 0,
             tclk_rng_seed,
             tclk_rng_counter: 0,
@@ -864,18 +896,15 @@ impl ZigbeeHost {
             last_link_status_tx_us: None,
             next_link_status_due_us: None,
             last_beacon_tx_us: None,
+            last_orphan_realign_tx_us: None,
+            orphan_realign_last_us: FxHashMap::default(),
             last_failover_mtorr_us: None,
             next_mtorr_due_us: None,
             last_tick_us: 0,
             immediate_tx: VecDeque::new(),
             scheduled_scratch: Vec::new(),
             aps_tx_failures: Vec::new(),
-            aps_frag_slots: Box::new([
-                ApsFragSlot::empty(),
-                ApsFragSlot::empty(),
-                ApsFragSlot::empty(),
-                ApsFragSlot::empty(),
-            ]),
+            aps_frag_slots: Self::new_boxed_aps_frag_slots(),
             pending_passive_acks: Vec::new(),
             delayed_broadcast_relays: Vec::new(),
             tclk_diag_ring: [TclkDiagEvent::default(); TCLK_DIAG_RING_CAP],
@@ -885,7 +914,17 @@ impl ZigbeeHost {
             last_confirm_keys: Vec::new(),
             pending_confirm_key_retries: Vec::new(),
             last_device_left_flags: (false, false),
-        }
+        })
+    }
+
+    pub fn new(config: ZigbeeHostConfig) -> Self {
+        *Self::new_boxed(config)
+    }
+
+    #[inline]
+    pub(in crate::host) fn invalidate_export_order(&mut self) {
+        self.export_order_dirty = true;
+        self.sorted_export_ieees.clear();
     }
 
     /// Register (or replace) a local coordinator application endpoint descriptor used to answer
@@ -955,6 +994,7 @@ impl ZigbeeHost {
             self.prev_nwk_incoming_fc.remove(&evict_ieee);
             self.pending_tclk_keys.remove(&evict_ieee);
         }
+        self.invalidate_export_order();
         let rec = self.devices.entry(ieee).or_default();
         rec.last_seen_seq = seq;
         Some(rec)
@@ -962,6 +1002,7 @@ impl ZigbeeHost {
 
     fn ensure_trusted_device_entry_mut(&mut self, ieee: u64) -> &mut DeviceRecord {
         self.device_access_seq = self.device_access_seq.wrapping_add(1);
+        self.invalidate_export_order();
         let rec = self.devices.entry(ieee).or_default();
         rec.last_seen_seq = self.device_access_seq;
         rec
@@ -1184,6 +1225,7 @@ impl ZigbeeHost {
         let evicted_short = rec.short_opt().filter(|&s| s != short_addr);
         rec.short_addr = short_addr;
         self.addr_table_dirty = true;
+        self.invalidate_export_order();
         if let Some(old_short) = evicted_short {
             self.short_to_ieee.remove(&old_short);
         }
@@ -1223,12 +1265,26 @@ impl ZigbeeHost {
                 self.pending_confirm_key_retries
                     .retain(|r| r.src_short != short_addr);
                 self.last_confirm_keys.retain(|&(s, _)| s != short_addr);
-                if self.indirect_tx_queue.contains_key(&old_ieee) {
-                    let frame = self.encode_spinel_remove(
-                        SpinelProp::MacSrcMatchShortEntries,
-                        &short_addr.to_le_bytes(),
+                if self.indirect_tx_queue.remove(&old_ieee).is_some() {
+                    if self.indirect_tx_queue.is_empty() {
+                        self.next_indirect_tx_expiry_us = u64::MAX;
+                    }
+                    if evicted_short.is_some() || !self.indirect_tx_queue.contains_key(&device_ieee)
+                    {
+                        let rm_short = self.encode_spinel_remove(
+                            SpinelProp::MacSrcMatchShortEntries,
+                            &short_addr.to_le_bytes(),
+                        );
+                        self.push_immediate_tx(rm_short);
+                    }
+                    let rm_ext = self.encode_spinel_remove(
+                        SpinelProp::MacSrcMatchExtEntries,
+                        &old_ieee.to_be_bytes(),
                     );
-                    self.push_immediate_tx(frame);
+                    self.push_immediate_tx(rm_ext);
+                    for frame in self.remove_rejoin_poll_aliases_for_ieee(old_ieee) {
+                        self.push_immediate_tx(frame);
+                    }
                 }
             }
         }
@@ -1643,6 +1699,7 @@ impl ZigbeeHost {
         let removed_rec = self.devices.remove(&device_ieee);
         if removed_rec.is_some() {
             self.addr_table_dirty = true;
+            self.invalidate_export_order();
         }
         let mapped_short = removed_rec.and_then(|rec| rec.short_opt());
         if let Some(s) = mapped_short {

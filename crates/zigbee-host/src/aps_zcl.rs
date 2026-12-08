@@ -703,6 +703,9 @@ impl ApsHeader {
                 cur = rest;
             }
             ApsFrameType::InterPan => {
+                if ack_format || security || ack_request || extended_header {
+                    return Err(ApsZclError::UnsupportedExtendedHeader);
+                }
                 if delivery_mode == ApsDeliveryMode::Group {
                     let (grp, rest) = cur.split_first_chunk::<2>().ok_or(ApsZclError::TooShort)?;
                     group_id = Some(u16::from_le_bytes(*grp));
@@ -1016,23 +1019,48 @@ fn aes_mmo_compress(hash: &mut [u8; 16], block: &[u8; 16]) {
     encrypted.zeroize();
 }
 
-/// Zigbee Matyas-Meyer-Oseas (AES-MMO) 128-bit cryptographic hash (Zigbee PRO Annex B.6).
+/// Zigbee Matyas-Meyer-Oseas (AES-MMO) 128-bit cryptographic hash over multiple slices
+/// (Zigbee PRO Annex B.6).
 ///
-/// Streams 16-byte stack blocks with zero heap allocations, supporting both `< 8192`-byte
-/// (16-bit length trailer) and `>= 8192`-byte (32-bit length + 2-byte zero trailer) inputs.
-pub fn aes_mmo_hash(data: &[u8]) -> [u8; 16] {
+/// Streams 16-byte stack blocks across slice boundaries with zero heap allocations, supporting
+/// both `< 8192`-byte (16-bit length trailer) and `>= 8192`-byte (32-bit length + 2-byte zero
+/// trailer) inputs.
+pub fn aes_mmo_hash_slices(slices: &[&[u8]]) -> [u8; 16] {
     let mut hash = [0u8; 16];
-    let (chunks, rem) = data.as_chunks::<16>();
-    for block in chunks {
-        aes_mmo_compress(&mut hash, block);
+    let mut block = [0u8; 16];
+    let mut used = 0usize;
+    let mut total_len = 0usize;
+
+    for &slice in slices {
+        total_len += slice.len();
+        let mut cur = slice;
+        if used > 0 {
+            let need = 16 - used;
+            if cur.len() < need {
+                block[used..used + cur.len()].copy_from_slice(cur);
+                used += cur.len();
+                continue;
+            }
+            block[used..16].copy_from_slice(&cur[..need]);
+            aes_mmo_compress(&mut hash, &block);
+            used = 0;
+            cur = &cur[need..];
+        }
+        let (chunks, rem) = cur.as_chunks::<16>();
+        for chunk in chunks {
+            aes_mmo_compress(&mut hash, chunk);
+        }
+        if !rem.is_empty() {
+            block[..rem.len()].copy_from_slice(rem);
+            used = rem.len();
+        }
     }
 
-    let mut block = [0u8; 16];
-    block[..rem.len()].copy_from_slice(rem);
-    block[rem.len()] = 0x80;
-    let used = rem.len() + 1;
+    block[used..].fill(0);
+    block[used] = 0x80;
+    used += 1;
 
-    let bit_len = (data.len() as u64) * 8;
+    let bit_len = (total_len as u64) * 8;
     if bit_len < 0x1_0000 {
         if used > 14 {
             aes_mmo_compress(&mut hash, &block);
@@ -1052,16 +1080,19 @@ pub fn aes_mmo_hash(data: &[u8]) -> [u8; 16] {
     hash
 }
 
-/// Derive a 16-byte domain-separated key via `AES-MMO-128(domain || seed || ieee_le)`,
-/// zeroizing the temporary input buffer before returning.
+/// Zigbee Matyas-Meyer-Oseas (AES-MMO) 128-bit cryptographic hash (Zigbee PRO Annex B.6).
+///
+/// Streams 16-byte stack blocks with zero heap allocations, supporting both `< 8192`-byte
+/// (16-bit length trailer) and `>= 8192`-byte (32-bit length + 2-byte zero trailer) inputs.
+pub fn aes_mmo_hash(data: &[u8]) -> [u8; 16] {
+    aes_mmo_hash_slices(&[data])
+}
+
+/// Derive a 16-byte domain-separated key via `AES-MMO-128(domain || seed || ieee_le)`
+/// with zero heap allocations.
 pub fn derive_domain_key(domain: &[u8], seed: &[u8; 32], ieee: u64) -> [u8; 16] {
-    let mut material = Vec::with_capacity(domain.len() + 32 + 8);
-    material.extend_from_slice(domain);
-    material.extend_from_slice(seed);
-    material.extend_from_slice(&ieee.to_le_bytes());
-    let key = aes_mmo_hash(&material);
-    material.zeroize();
-    key
+    let ieee_le = ieee.to_le_bytes();
+    aes_mmo_hash_slices(&[domain, seed, &ieee_le])
 }
 
 /// Precomputed Key-Transport Key derived from [`ZIGBEE_ALLIANCE_09_KEY`] via

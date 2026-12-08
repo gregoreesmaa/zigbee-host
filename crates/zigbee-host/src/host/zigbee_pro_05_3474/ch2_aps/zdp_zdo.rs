@@ -30,13 +30,28 @@ use crate::nwk::{
 };
 
 impl ZigbeeHost {
-    #[inline(never)]
+    #[inline]
     pub(in crate::host) fn build_zdo_reply_spinel(
         &mut self,
         src_addr: u16,
         rsp_cluster: u16,
         now_us: u64,
         encode_body: impl FnOnce(&Self, &mut [u8]) -> Result<usize, ApsZclError>,
+    ) -> bool {
+        let mut encode_once = Some(encode_body);
+        self.build_zdo_reply_spinel_inner(src_addr, rsp_cluster, now_us, &mut |host, buf| {
+            let f = encode_once.take().ok_or(ApsZclError::TooShort)?;
+            f(host, buf)
+        })
+    }
+
+    #[inline(never)]
+    fn build_zdo_reply_spinel_inner(
+        &mut self,
+        src_addr: u16,
+        rsp_cluster: u16,
+        now_us: u64,
+        encode_body: &mut dyn FnMut(&Self, &mut [u8]) -> Result<usize, ApsZclError>,
     ) -> bool {
         let aps_cnt = self.shaper.alloc_aps_counter();
         let mut buf = [0u8; 96];
@@ -919,7 +934,7 @@ impl ZigbeeHost {
                     )));
                 }
             }
-            Some(ZDO_MGMT_LQI_REQ) => {
+            Some(ZDO_MGMT_LQI_REQ) if !is_broadcast => {
                 let (tsn, start_index) = parse_mgmt_lqi_req(aps_payload)?;
                 let total_clamped = self.neighbors.len().min(u8::MAX as usize) as u8;
                 let start = start_index as usize;
@@ -996,7 +1011,7 @@ impl ZigbeeHost {
                     None,
                 )));
             }
-            Some(ZDO_MGMT_RTG_REQ) => {
+            Some(ZDO_MGMT_RTG_REQ) if !is_broadcast => {
                 let (tsn, start_index) = parse_mgmt_rtg_req(aps_payload)?;
                 let start = usize::from(start_index);
                 let mut entries = [MgmtRtgEntry {

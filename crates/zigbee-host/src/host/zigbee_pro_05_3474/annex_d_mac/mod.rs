@@ -458,11 +458,45 @@ impl ZigbeeHost {
                         let is_direct_child = self.end_device_children.contains(&device_ieee)
                             || self.neighbors.get(short_addr).is_some();
                         if is_direct_child {
-                            self.neighbors.touch_activity_with_lqi(
-                                short_addr,
-                                now_us,
-                                rx_lqi.map(|l| (lqi_to_link_cost(l), l)),
-                            );
+                            // S11-3: Rate-limit unauthenticated Orphan Notification -> Coordinator
+                            // Realignment TX (100 ms global, 1 s per-IEEE) and never touch neighbor
+                            // activity/LQI from an unauthenticated MAC command.
+                            const ORPHAN_REALIGN_GLOBAL_COOLDOWN_US: u64 = 100_000;
+                            const ORPHAN_REALIGN_PER_IEEE_COOLDOWN_US: u64 = 1_000_000;
+                            const MAX_ORPHAN_REALIGN_TRACKED: usize = 32;
+                            let global_ok = self.last_orphan_realign_tx_us.is_none_or(|prev| {
+                                now_us.saturating_sub(prev) >= ORPHAN_REALIGN_GLOBAL_COOLDOWN_US
+                            });
+                            let per_ieee_ok = self
+                                .orphan_realign_last_us
+                                .get(&device_ieee)
+                                .is_none_or(|&prev| {
+                                    now_us.saturating_sub(prev)
+                                        >= ORPHAN_REALIGN_PER_IEEE_COOLDOWN_US
+                                });
+                            if !global_ok || !per_ieee_ok {
+                                return Ok((
+                                    HostEvent::IgnoredMacFrame(FrameType::MacCommand),
+                                    None,
+                                ));
+                            }
+                            if self.orphan_realign_last_us.len() >= MAX_ORPHAN_REALIGN_TRACKED {
+                                self.orphan_realign_last_us.retain(|_, &mut ts| {
+                                    now_us.saturating_sub(ts) < ORPHAN_REALIGN_PER_IEEE_COOLDOWN_US
+                                });
+                                if self.orphan_realign_last_us.len() >= MAX_ORPHAN_REALIGN_TRACKED {
+                                    if let Some(oldest) = self
+                                        .orphan_realign_last_us
+                                        .iter()
+                                        .min_by_key(|(_, &ts)| ts)
+                                        .map(|(&k, _)| k)
+                                    {
+                                        self.orphan_realign_last_us.remove(&oldest);
+                                    }
+                                }
+                            }
+                            self.last_orphan_realign_tx_us = Some(now_us);
+                            self.orphan_realign_last_us.insert(device_ieee, now_us);
                             let realign =
                                 self.build_coordinator_realignment_spinel(device_ieee, short_addr)?;
                             self.push_immediate_tx(realign);

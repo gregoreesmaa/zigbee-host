@@ -330,6 +330,12 @@ impl<N: NvStore> Drop for ZigbeeNcp<N> {
 }
 
 impl<N: NvStore> ZigbeeNcp<N> {
+    /// Construct a heap-allocated [`ZigbeeNcp`] to minimize stack usage on embedded targets.
+    #[inline(never)]
+    pub fn new_boxed(nv: N, coordinator_ieee: u64, tclk_seed: Option<[u8; 32]>) -> Box<Self> {
+        Box::new(Self::new(nv, coordinator_ieee, tclk_seed))
+    }
+
     /// Construct a new `ZigbeeNcp` with the given NV backend, coordinator 64-bit
     /// IEEE address, and optional 32-byte CSPRNG seed for per-device TCLKs.
     pub fn new(nv: N, coordinator_ieee: u64, tclk_seed: Option<[u8; 32]>) -> Self {
@@ -567,12 +573,12 @@ impl<N: NvStore> ZigbeeNcp<N> {
             // - `NV_APS_LINK_KEY_TABLE` (2 + cap * 5 B: header + cap × (ami, key_nv_id, auth_opt))
             // - `EX_APS_KEY_DATA_TABLE` (24 B: link_key(16), tx_fc(4), rx_fc(4))
             let nv_live_read_overlay: Option<LiveNvReadOverlay> = if frame.subsys == MtSubsys::Sys {
-                self.host.as_ref().and_then(|host| match frame.cmd1 {
+                self.host.as_mut().and_then(|host| match frame.cmd1 {
                     sys_cmd::NV_READ => {
                         let req = SysNvReadReq::decode(frame.payload).ok()?;
                         if req.sys_id == NV_SYS_ID_ZSTACK && req.item_id == EX_ADDRMGR {
                             if let Some((short_addr, ext_addr, _)) =
-                                host.export_device_entries().nth(usize::from(req.sub_id))
+                                host.export_device_entry_at(usize::from(req.sub_id))
                             {
                                 let mut rec = [0u8; 11];
                                 rec[0] = if short_addr != 0 && short_addr < 0xFFF8 {
@@ -645,14 +651,10 @@ impl<N: NvStore> ZigbeeNcp<N> {
                             let cap = live_aps_link_key_cap(host);
                             if usize::from(req.sub_id) < cap {
                                 let mut rec = Zeroizing::new([0u8; 24]);
-                                if let Some(lk) = host
-                                    .export_device_entries()
-                                    .filter_map(|(_, _, lk)| lk)
-                                    .nth(usize::from(req.sub_id))
-                                {
+                                let aps_fc = host.aps_frame_counter();
+                                if let Some(lk) = host.export_link_key_at(usize::from(req.sub_id)) {
                                     rec[0..16].copy_from_slice(lk);
-                                    rec[16..20]
-                                        .copy_from_slice(&host.aps_frame_counter().to_le_bytes());
+                                    rec[16..20].copy_from_slice(&aps_fc.to_le_bytes());
                                 }
                                 return Some(LiveNvReadOverlay::ApsKeyData {
                                     offset: req.offset,
@@ -709,15 +711,12 @@ impl<N: NvStore> ZigbeeNcp<N> {
             };
 
             let nv_live_len_overlay: Option<LiveNvLenOverlay> = if frame.subsys == MtSubsys::Sys {
-                self.host.as_ref().and_then(|host| match frame.cmd1 {
+                self.host.as_mut().and_then(|host| match frame.cmd1 {
                     sys_cmd::NV_LENGTH => {
                         let req = SysNvKeyReq::decode(frame.payload).ok()?;
                         if req.sys_id == NV_SYS_ID_ZSTACK && req.item_id == EX_ADDRMGR {
                             let len = if req.sub_id < 64
-                                || host
-                                    .export_device_entries()
-                                    .nth(usize::from(req.sub_id))
-                                    .is_some()
+                                || usize::from(req.sub_id) < host.export_device_count()
                             {
                                 11
                             } else {
@@ -1891,7 +1890,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
         cfg.mtorr_period_us = Some(120_000_000);
         cfg.passive_ack_retries = 2;
 
-        let mut host = Box::new(ZigbeeHost::new(cfg));
+        let mut host = ZigbeeHost::new_boxed(cfg);
         // Disable StormShaper's cached On/Off state-dedup TTL in NCP mode so explicit Z2M
         // `On`/`Off` commands are never silently suppressed by stale cached state.
         host.set_state_ttl_us(0);
@@ -1992,13 +1991,28 @@ impl<N: NvStore> ZigbeeNcp<N> {
                         _ => None,
                     };
                     if let Some(gp_app_id) = gp_app_id {
+                        let is_individual = self.gp_keys.iter().any(|k| match (&k.id, gp_app_id) {
+                            (GpKeyId::SrcId(src_id), GpAppId::SrcId) => {
+                                u64::from(*src_id) == entry.device_id
+                            }
+                            (GpKeyId::Ieee { ieee, endpoint }, GpAppId::Ieee) => {
+                                *ieee == entry.device_id
+                                    && (*endpoint == entry.endpoint
+                                        || *endpoint == 0x00
+                                        || *endpoint == 0xFF
+                                        || entry.endpoint == 0x00
+                                        || entry.endpoint == 0xFF)
+                            }
+                            _ => false,
+                        });
                         self.gp_replay
                             .get_or_insert_with(|| Box::new(GpReplayTable::new()))
-                            .seed_last_fc_ep(
+                            .seed_last_fc_ep_with_key_type(
                                 gp_app_id,
                                 entry.device_id,
                                 entry.endpoint,
                                 entry.last_fc,
+                                is_individual,
                             );
                     }
                 }
@@ -3089,24 +3103,13 @@ pub(crate) fn remove_from_all_groups_in(
     }
 }
 
-pub(crate) fn is_in_registered_group(
-    group_members: &BTreeMap<u16, Vec<u16>>,
-    short_addr: u16,
-) -> bool {
-    group_members
-        .values()
-        .any(|members| members.contains(&short_addr))
-}
-
 /// Capacity of the live `NV_APS_LINK_KEY_TABLE` / `EX_APS_KEY_DATA_TABLE` overlay:
 /// at least 64 slots (Z-Stack default), growing dynamically when >64 Zigbee 3.0 devices
 /// have custom Trust Center Link Keys so backup exports never drop keys.
 fn live_aps_link_key_cap(host: &ZigbeeHost) -> usize {
-    let link_key_count = host
-        .export_device_entries()
-        .filter(|(_, _, lk)| lk.is_some())
-        .count();
-    64usize.max(link_key_count).min(usize::from(u16::MAX))
+    64usize
+        .max(host.verified_link_key_count())
+        .min(usize::from(u16::MAX))
 }
 
 /// Build the live Z-Stack `NV_APS_LINK_KEY_TABLE` (`OSAL 0x004C`) overlay

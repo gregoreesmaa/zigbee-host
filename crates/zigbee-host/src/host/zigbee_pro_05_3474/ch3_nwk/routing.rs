@@ -553,6 +553,10 @@ impl ZigbeeHost {
                                     self.end_device_timeouts.get(&target_addr).copied();
                                 let old_nb = self.neighbors.get(target_addr).copied();
                                 if self.bind_short_to_ieee(new_short, child_ieee) {
+                                    self.neighbors.remove(target_addr);
+                                    self.neighbor_link_costs.remove(&target_addr);
+                                    self.sleepy_neighbors.remove(&target_addr);
+                                    self.end_device_timeouts.remove(&target_addr);
                                     if was_sleepy {
                                         self.sleepy_neighbors.insert(new_short);
                                     }

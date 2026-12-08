@@ -4049,3 +4049,50 @@ fn r1_s11_a8_assoc_relation_guard_leave_cleanup_and_sys_reset_flags() {
     assert!(server.tc_require_key_exchange());
     assert!(!server.join_uses_install_code_key());
 }
+
+#[test]
+fn r6_f9_1_f9_2_f9_3_set_channel_nib_mask_and_nv_fast_paths() {
+    let mut server = new_server();
+    let _ = server.set_network_formed(0x1A62, [0xDD; 8], 15);
+
+    // F9-1: set_channel must update BOTH nib[22] (channel) AND nib[36..40] (channelList mask).
+    server.set_channel(25);
+    let nib = server.nv().get_osal(NV_NIB).expect("NV_NIB present");
+    assert_eq!(nib.len(), 110);
+    assert_eq!(nib[22], 25, "F9-1: nib[22] must be updated to channel 25");
+    assert_eq!(
+        u32::from_le_bytes([nib[36], nib[37], nib[38], nib[39]]),
+        1u32 << 25,
+        "F9-1: nib[36..40] must be updated to 1 << 25"
+    );
+
+    // F9-2: UTIL_GET_NV_INFO returns exact 32-byte payload with preconfig key.
+    let out = wire_dispatch(
+        &mut server,
+        MtFrame::sreq(MtSubsys::Util, util_cmd::GET_NV_INFO, vec![]),
+    );
+    let rsp = UtilGetNvInfoRsp::decode(&out.responses[0].payload).expect("decode UTIL_GET_NV_INFO");
+    assert_eq!(rsp.status, ZnpStatus::Success.as_u8());
+    assert_eq!(rsp.scan_channels, 1u32 << 25);
+    assert_eq!(rsp.pan_id, 0x1A62);
+
+    // F9-3: NV_CREATE (<= 256 B static zero fast-path) & OSAL_NV_ITEM_INIT zero-alloc fast-path.
+    let out_create = wire_dispatch(
+        &mut server,
+        SysNvCreateReq {
+            sys_id: NV_SYS_ID_ZSTACK,
+            item_id: 0x0201,
+            sub_id: 0,
+            length: 32,
+        }
+        .to_frame(),
+    );
+    assert_eq!(
+        out_create.responses[0].payload,
+        vec![ZnpStatus::Success.as_u8()]
+    );
+    assert_eq!(
+        server.nv().get(NV_SYS_ID_ZSTACK, 0x0201, 0),
+        Some(vec![0u8; 32])
+    );
+}

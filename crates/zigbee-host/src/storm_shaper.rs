@@ -1245,7 +1245,9 @@ impl StormShaper {
         if self
             .in_flight
             .range((short_addr, 0)..=(short_addr, u8::MAX))
-            .any(|(_, tx)| Self::is_uncancelled_state_mutating_tx(tx))
+            .any(|(_, tx)| {
+                Self::is_state_mutating_on_off_or_level(tx.cluster_id, tx.dst_ep, &tx.payload)
+            })
         {
             return false;
         }
@@ -1458,6 +1460,7 @@ impl StormShaper {
     /// to be in state `on`.
     #[inline]
     pub fn enqueue_light_on_off(&mut self, short_addr: u16, on: bool, now_us: u64) -> bool {
+        let fresh_match = self.is_fresh_state_match(short_addr, on, now_us);
         if !on {
             if !self.pending_zcl.is_empty() {
                 let before = self.pending_zcl.len();
@@ -1479,7 +1482,7 @@ impl StormShaper {
             }
             self.cancel_move_to_level_with_on_off_zero_unicasts(short_addr);
         }
-        if self.is_fresh_state_match(short_addr, on, now_us) {
+        if fresh_match {
             self.cancel_on_off_unicasts(short_addr);
             self.cancel_pending_verifications_for(short_addr, |v| {
                 v.expected_on != on || v.probe_sent
@@ -1825,10 +1828,13 @@ impl StormShaper {
                 self.unicast_queue[idx].ack_request = ack_request;
                 self.unicast_queue[idx].radius = effective_radius;
                 self.stats.deduped_commands += 1;
-                // If a Full color command superseded both Hue and Saturation in queue, prune any
-                // additional superseded entries after `idx`.
-                if cluster_id == CLUSTER_COLOR_CONTROL
-                    && ColorSubKind::from_cmd_id(incoming_cmd_id) == Some(ColorSubKind::Full)
+                // If a Full color command superseded both Hue and Saturation in queue, or
+                // MoveToLevelWithOnOff superseded both WithOnOff and non-WithOnOff level
+                // commands in queue, prune any additional superseded entries after `idx`.
+                if (cluster_id == CLUSTER_COLOR_CONTROL
+                    && ColorSubKind::from_cmd_id(incoming_cmd_id) == Some(ColorSubKind::Full))
+                    || (cluster_id == CLUSTER_LEVEL_CONTROL
+                        && incoming_cmd_id == ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF)
                 {
                     let mut i = idx + 1;
                     while i < self.unicast_queue.len() {
@@ -2238,14 +2244,25 @@ impl StormShaper {
                 self.pending_groupcasts
                     .retain(|q| !(q.group_id == group_id && matches!(q.kind, GroupcastKind::Off)));
                 self.stats.deduped_commands += (before - self.pending_groupcasts.len()) as u64;
-                if let Some(existing) = self.pending_groupcasts.iter_mut().find(|q| {
+                if let Some(idx) = self.pending_groupcasts.iter().position(|q| {
                     q.group_id == group_id && matches!(q.kind, GroupcastKind::Level { .. })
                 }) {
+                    let existing = &mut self.pending_groupcasts[idx];
                     existing.payload = payload;
                     existing.class = class;
                     existing.kind = kind;
                     existing.enqueued_at_us = now_us;
                     self.stats.deduped_commands += 1;
+                    let mut i = idx + 1;
+                    while i < self.pending_groupcasts.len() {
+                        let q = &self.pending_groupcasts[i];
+                        if q.group_id == group_id && matches!(q.kind, GroupcastKind::Level { .. }) {
+                            self.pending_groupcasts.remove(i);
+                            self.stats.deduped_commands += 1;
+                        } else {
+                            i += 1;
+                        }
+                    }
                     return;
                 }
             }
@@ -2529,8 +2546,9 @@ impl StormShaper {
                     let removed = before.saturating_sub(self.broadcast_queue.len());
                     self.stats.deduped_commands += removed as u64;
 
-                    // Replace any existing queued Level for the same group_id in place.
-                    if let Some(existing) = self.broadcast_queue.iter_mut().find(|q| {
+                    // Replace any existing queued Level for the same group_id in place,
+                    // and prune any additional trailing Level entries for the same group_id.
+                    if let Some(idx) = self.broadcast_queue.iter().position(|q| {
                         matches!(
                             q.groupcast,
                             Some(GroupcastSemantics {
@@ -2539,11 +2557,27 @@ impl StormShaper {
                             }) if group_id == sem.group_id
                         )
                     }) {
+                        let existing = &mut self.broadcast_queue[idx];
                         existing.tx = tx;
                         existing.class = class;
                         existing.groupcast = groupcast;
                         existing.enqueued_at_us = enqueued_at_us;
                         self.stats.deduped_commands += 1;
+                        let mut i = idx + 1;
+                        while i < self.broadcast_queue.len() {
+                            if matches!(
+                                self.broadcast_queue[i].groupcast,
+                                Some(GroupcastSemantics {
+                                    group_id,
+                                    kind: GroupcastKind::Level { .. },
+                                }) if group_id == sem.group_id
+                            ) {
+                                self.broadcast_queue.remove(i);
+                                self.stats.deduped_commands += 1;
+                            } else {
+                                i += 1;
+                            }
+                        }
                         return true;
                     }
                 }
@@ -2959,6 +2993,9 @@ impl StormShaper {
                                 && cmd.payload_len >= 1
                             {
                                 let expected_on = cmd.payload[0] > 0;
+                                self.cancel_group_verifications_if(item.group_id, |v| {
+                                    v.expected_on != expected_on
+                                });
                                 if let Some(members) = self.groups.get(&item.group_id) {
                                     for &member in members {
                                         if matches!(

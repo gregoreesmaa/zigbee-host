@@ -1458,9 +1458,9 @@ fn bdb_tclk_retries_not_suppressed_by_aps_dup_table_and_recorded_in_diag() {
     let confirm = ConfirmKeyCommand::parse(&confirm_dec).expect("confirm");
     assert_eq!(confirm.status, APS_STATUS_SUCCESS);
 
-    // R5 S11-3: Once Verify-Key has promoted the pending TCLK (pending_tclk_keys no longer
-    // contains dev_ieee), a duplicate unsecured Verify-Key with the same aps_counter is
-    // deduplicated by aps_dup_table (Confirm-Key retries are driven by pending_confirm_key_retries).
+    // R6 S12-2: While Confirm-Key is still unACKed (`pending_confirm_key_retries` contains
+    // `dev_short`), a retried NWK-only Verify-Key with the same aps_counter MUST NOT be
+    // dropped as a duplicate so a device that missed Confirm-Key can complete TCLK exchange.
     let verify_rx2 = build_device_nwk_data_spinel(
         dev_short,
         dev_ieee,
@@ -1471,13 +1471,40 @@ fn bdb_tclk_retries_not_suppressed_by_aps_dup_table_and_recorded_in_diag() {
     );
     assert_eq!(
         host.handle_spinel_rx(&verify_rx2, 1_300_000)
-            .expect("verify2 dup"),
+            .expect("verify2 while confirm unACKed"),
+        HostEvent::TclkVerified {
+            device_ieee: dev_ieee,
+        }
+    );
+    // Once Confirm-Key is ACKed (clearing `pending_confirm_key_retries`), subsequent duplicate
+    // Verify-Key frames with the same aps_counter are deduplicated by aps_dup_table.
+    let vtx2 = host.tick(1_300_000);
+    let (_, confirm2_payload) = decode_outgoing_nwk(vtx2.last().expect("Confirm-Key re-tx"));
+    let (confirm2_aps, _) = ApsHeader::parse(&confirm2_payload).expect("confirm2 aps");
+    let ack_aps = [0x12u8, confirm2_aps.aps_counter];
+    let ack_rx =
+        build_device_nwk_data_spinel(dev_short, dev_ieee, COORD_SHORT, COORD_SHORT, 5, &ack_aps);
+    let _ = host
+        .handle_spinel_rx(&ack_rx, 1_400_000)
+        .expect("confirm ack");
+
+    let verify_rx3 = build_device_nwk_data_spinel(
+        dev_short,
+        dev_ieee,
+        COORD_SHORT,
+        COORD_SHORT,
+        6,
+        &verify_aps,
+    );
+    assert_eq!(
+        host.handle_spinel_rx(&verify_rx3, 1_500_000)
+            .expect("verify3 dup after confirm ack"),
         HostEvent::DuplicateApsFrame {
             src_addr: dev_short,
             aps_counter: 8,
         }
     );
-    let _ = host.tick(1_300_000);
+    let _ = host.tick(1_500_000);
 
     // Case 2: APS-encrypted Request-Key verbatim retry (same aps_fc, aps_counter, ack_request=true).
     let dev2_short = 0x4303u16;
@@ -1530,8 +1557,8 @@ fn bdb_tclk_retries_not_suppressed_by_aps_dup_table_and_recorded_in_diag() {
         }
     );
     let etx1 = host.tick(2_000_000);
-    // 2 frames for dev2 (APS ACK + Transport-Key) + 1 bounded Confirm-Key retry for unACKed dev1.
-    assert_eq!(etx1.len(), 3);
+    // 2 frames for dev2 (APS ACK + Transport-Key); dev1's Confirm-Key was already ACKed above.
+    assert_eq!(etx1.len(), 2);
 
     let enc_rx2 = build_device_nwk_data_spinel(
         dev2_short,
@@ -1558,6 +1585,6 @@ fn bdb_tclk_retries_not_suppressed_by_aps_dup_table_and_recorded_in_diag() {
     assert!(diag_len >= 4 + 8 * 8);
     let total = u16::from_le_bytes([diag[0], diag[1]]);
     let count = diag[2];
-    assert_eq!(total, 10);
-    assert_eq!(count, 10);
+    assert_eq!(total, 12);
+    assert_eq!(count, 12);
 }

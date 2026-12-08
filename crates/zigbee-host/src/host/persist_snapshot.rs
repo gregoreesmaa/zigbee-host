@@ -81,6 +81,69 @@ impl ZigbeeHost {
         true
     }
 
+    /// Count live devices with a verified custom Trust Center Link Key without allocating.
+    #[inline]
+    pub fn verified_link_key_count(&self) -> usize {
+        self.devices
+            .values()
+            .filter(|rec| rec.link_key.is_some())
+            .count()
+    }
+
+    /// Rebuild the cached IEEE-sorted export order if invalidated since the last read.
+    fn refresh_export_order(&mut self) {
+        if !self.export_order_dirty {
+            return;
+        }
+        self.sorted_export_ieees.clear();
+        self.sorted_export_ieees.extend(
+            self.devices
+                .iter()
+                .filter(|(_, rec)| rec.short_opt().is_some() || rec.link_key.is_some())
+                .map(|(&ieee, _)| ieee),
+        );
+        self.sorted_export_ieees.sort_unstable();
+        self.export_order_dirty = false;
+    }
+
+    /// Number of exportable device entries (using the cached IEEE-sorted order).
+    pub fn export_device_count(&mut self) -> usize {
+        self.refresh_export_order();
+        self.sorted_export_ieees.len()
+    }
+
+    /// Return the `index`-th IEEE-sorted `(short_addr, ieee, verified_tclk)` device entry
+    /// in `O(1)` using the cached sorted order (rebuilt lazily after device-table mutations).
+    pub fn export_device_entry_at(
+        &mut self,
+        index: usize,
+    ) -> Option<(u16, u64, Option<&[u8; 16]>)> {
+        self.refresh_export_order();
+        let ieee = *self.sorted_export_ieees.get(index)?;
+        let rec = self.devices.get(&ieee)?;
+        Some((rec.short_addr, ieee, rec.link_key.as_ref()))
+    }
+
+    /// Return the `index`-th IEEE-sorted verified custom Trust Center Link Key without
+    /// re-allocating or re-sorting the device table.
+    pub fn export_link_key_at(&mut self, index: usize) -> Option<&[u8; 16]> {
+        self.refresh_export_order();
+        let mut seen = 0usize;
+        for &ieee in &self.sorted_export_ieees {
+            if let Some(lk) = self
+                .devices
+                .get(&ieee)
+                .and_then(|rec| rec.link_key.as_ref())
+            {
+                if seen == index {
+                    return Some(lk);
+                }
+                seen += 1;
+            }
+        }
+        None
+    }
+
     /// Iterate over all known `(short_addr, ieee, verified_tclk)` device entries for backup
     /// export (e.g., Z-Stack `EX_ADDRMGR` / `EX_TCLK_TABLE` overlay), sorted by `ieee_addr`
     /// so cross-table indices remain stable across `FxHashMap` resizes.
@@ -101,20 +164,29 @@ impl ZigbeeHost {
     /// for Z-Stack `EX_DEVICE_LIST` (`0x0003`) backup export, where `addr_mgr_idx` matches the
     /// device's position in [`Self::export_device_entries`].
     pub fn export_direct_end_device_entry(&self, index: usize) -> Option<(u16, u16, bool)> {
-        self.export_device_entries()
-            .enumerate()
-            .filter_map(|(ami_idx, (short_addr, ieee, _))| {
-                if short_addr != COORDINATOR_SHORT_ADDR
-                    && short_addr < 0xFFF8
-                    && self.end_device_children.contains(&ieee)
-                {
-                    let rx_on_when_idle = !self.sleepy_neighbors.contains(&short_addr);
-                    Some((short_addr, ami_idx as u16, rx_on_when_idle))
-                } else {
-                    None
+        if index >= self.end_device_children.len() {
+            return None;
+        }
+        let mut children: Vec<(u64, u16)> = Vec::with_capacity(self.end_device_children.len());
+        for &ieee in &self.end_device_children {
+            if let Some(rec) = self.devices.get(&ieee) {
+                let short_addr = rec.short_addr;
+                if short_addr != COORDINATOR_SHORT_ADDR && short_addr < 0xFFF8 {
+                    children.push((ieee, short_addr));
                 }
+            }
+        }
+        children.sort_unstable_by_key(|&(ieee, _)| ieee);
+        let &(target_ieee, short_addr) = children.get(index)?;
+        let ami_idx = self
+            .devices
+            .iter()
+            .filter(|(&ieee, rec)| {
+                ieee < target_ieee && (rec.short_opt().is_some() || rec.link_key.is_some())
             })
-            .nth(index)
+            .count() as u16;
+        let rx_on_when_idle = !self.sleepy_neighbors.contains(&short_addr);
+        Some((short_addr, ami_idx, rx_on_when_idle))
     }
 
     /// Export all per-device incoming NWK security frame counters `(source_ieee, frame_counter)`
@@ -248,7 +320,7 @@ impl ZigbeeHost {
         self.aps_frame_counter = self.aps_frame_counter.max(safe_aps_fc);
         for dev in snap.devices.iter().take(MAX_DEVICES) {
             if !self.devices.contains_key(&dev.ieee_addr) && self.devices.len() >= MAX_DEVICES {
-                break;
+                continue;
             }
             let has_valid_short =
                 dev.short_addr != COORDINATOR_SHORT_ADDR && dev.short_addr < 0xFFF8;

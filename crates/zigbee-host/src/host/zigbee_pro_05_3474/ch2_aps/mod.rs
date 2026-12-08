@@ -491,7 +491,7 @@ impl ZigbeeHost {
     ) -> Result<(HostEvent, Option<RxApsMeta>), HostError> {
         let src_addr = nwk_header.src_addr;
 
-        if aps.profile_id == Some(PROFILE_ZDO) {
+        if aps.profile_id == Some(PROFILE_ZDO) && aps.dst_endpoint == Some(0) {
             if let Some((ev, meta)) = self.dispatch_zdo_data_payload(
                 nwk_header,
                 mac_src,
@@ -744,6 +744,23 @@ impl ZigbeeHost {
             {
                 return Err(HostError::ApsZcl(ApsZclError::UnsupportedExtendedHeader));
             }
+            if total_blocks == 1 {
+                // Fast path: single-block fragmented payload needs no reassembly slot or copy.
+                self.enqueue_aps_frag_ack(src_addr, aps, 0, 0xFF, now_us);
+                self.aps_dup_table
+                    .check_and_insert(src_addr, aps.aps_counter, now_us);
+                return self.dispatch_aps_data_payload(
+                    nwk_header,
+                    mac_src,
+                    aps,
+                    frag_payload,
+                    now_us,
+                    incoming_cost,
+                    lqi,
+                    capture_meta,
+                    raw_zcl_only,
+                );
+            }
             // Check for an existing in-use slot matching (src_addr, aps_counter, security, originator_ieee)
             // before allocating or overwriting.
             if let Some(existing_idx) = self.aps_frag_slots.iter().position(|s| {
@@ -802,26 +819,6 @@ impl ZigbeeHost {
             // Window size 1: ACK block 0 with ack_bitfield = 0xFF (§2.2.8.4.5.4 p. 105).
             self.enqueue_aps_frag_ack(src_addr, aps, 0, 0xFF, now_us);
 
-            if total_blocks == 1 {
-                let mut reassembled = Zeroizing::new([0u8; APS_FRAG_MAX_PAYLOAD]);
-                let total_len = self.aps_frag_slots[slot_idx].len;
-                reassembled[..total_len]
-                    .copy_from_slice(&self.aps_frag_slots[slot_idx].buf[..total_len]);
-                self.aps_frag_slots[slot_idx].clear();
-                self.aps_dup_table
-                    .check_and_insert(src_addr, aps.aps_counter, now_us);
-                return self.dispatch_aps_data_payload(
-                    nwk_header,
-                    mac_src,
-                    aps,
-                    &reassembled[..total_len],
-                    now_us,
-                    incoming_cost,
-                    lqi,
-                    capture_meta,
-                    raw_zcl_only,
-                );
-            }
             return Ok((
                 HostEvent::ApsFragmentReceived {
                     src_addr,
@@ -859,14 +856,14 @@ impl ZigbeeHost {
         let total_blocks = self.aps_frag_slots[slot_idx].total_blocks;
         let expected = self.aps_frag_slots[slot_idx].next_expected_block;
         if block_idx < expected {
-            // Duplicate retransmit of already-received block: re-ACK so sender advances.
-            self.enqueue_aps_frag_ack(src_addr, aps, block_idx, 0xFF, now_us);
+            // Duplicate retransmit of the most recently received block: re-ACK so sender advances.
+            if block_idx + 1 == expected {
+                self.enqueue_aps_frag_ack(src_addr, aps, block_idx, 0xFF, now_us);
+            }
             return Ok((
-                HostEvent::ApsFragmentReceived {
+                HostEvent::DuplicateApsFrame {
                     src_addr,
                     aps_counter: aps.aps_counter,
-                    block_number: block_idx,
-                    total_blocks,
                 },
                 None,
             ));

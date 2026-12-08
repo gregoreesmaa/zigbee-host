@@ -2,6 +2,7 @@
 //! - APS command security (`Update-Device`, `Tunnel-Data`, `Transport-Key` NWK).
 //! - Delegates BDB §10 TCLK (`Request-Key`, `Verify-Key`) commands to `bdb_13_0402::sec10_tclk`.
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use ieee802154_core::aes_ccm::{Aes128, CcmError};
@@ -21,7 +22,7 @@ use crate::host::bdb_13_0402::sec10_tclk::{
 };
 use crate::host::{
     HostError, HostEvent, RxApsMeta, ZigbeeHost, COORDINATOR_SHORT_ADDR, DEV_FLAG_HAS_APS_FC,
-    DEV_FLAG_HAS_NWK_FC, DEV_FLAG_SENT_EXT_NONCE, PENDING_TC_REJOIN_FC_RESET_TTL_US,
+    DEV_FLAG_HAS_NWK_FC, DEV_FLAG_SENT_EXT_NONCE,
 };
 use crate::nwk::{NwkError, NwkFrameControl, NwkHeader, ZigbeeKeyType, NWK_BROADCAST_RX_ON_IDLE};
 use crate::storm_shaper::BroadcastTx;
@@ -177,9 +178,9 @@ impl ZigbeeHost {
                     if let Some(Ok((fc, len))) = pending_res {
                         (fc, len, true, false)
                     } else {
-                        // S12-1: Allow a factory-reset Zigbee 3.0 device whose verified TCLK is
-                        // preserved in `self.devices` to re-pair while `permit_join` is open or
-                        // `pending_tc_rejoin_fc_reset` is active by falling back to its initial
+                        // S11-1: Allow a factory-reset Zigbee 3.0 device whose verified TCLK is
+                        // preserved in `self.devices` to re-pair ONLY while `permit_join` is open
+                        // (and install-code policy is satisfied) by falling back to its initial
                         // join key (install-code key if registered, else `ZigBeeAlliance09`)
                         // strictly for `APS_CMD_REQUEST_KEY`.
                         let allow_initial_fallback = self
@@ -187,14 +188,9 @@ impl ZigbeeHost {
                             .get(&aps_originator_ieee)
                             .and_then(|r| r.link_key.as_ref())
                             .is_some()
-                            && (self.is_permit_join_open(now_us)
-                                || self
-                                    .pending_tc_rejoin_fc_reset
-                                    .get(&aps_originator_ieee)
-                                    .is_some_and(|&ts| {
-                                        now_us.saturating_sub(ts)
-                                            <= PENDING_TC_REJOIN_FC_RESET_TTL_US
-                                    }));
+                            && self.is_permit_join_open(now_us)
+                            && (!self.join_uses_install_code_key
+                                || self.install_code_keys.contains_key(&aps_originator_ieee));
                         let initial_fallback = if allow_initial_fallback {
                             let res = if let Some(ic_key) =
                                 self.install_code_keys.get(&aps_originator_ieee)
@@ -209,10 +205,12 @@ impl ZigbeeHost {
                                     aps_dec_buf.as_mut_slice(),
                                 )
                             } else {
+                                let data_cipher =
+                                    Aes128::new(&crate::aps_zcl::ZIGBEE_ALLIANCE_09_KEY);
                                 decrypt_aps_command_payload_with_cipher_into(
                                     nwk_payload,
                                     aps_len,
-                                    &self.well_known_data_cipher,
+                                    &data_cipher,
                                     ZigbeeKeyType::DataKey,
                                     Some(aps_originator_ieee),
                                     aps_dec_buf.as_mut_slice(),
@@ -427,7 +425,11 @@ impl ZigbeeHost {
             let cmd_id = nwk_payload[aps_len..].first().copied().unwrap_or(0xFF);
             let bypass_aps_dup = cmd_id == APS_CMD_REQUEST_KEY
                 || (cmd_id == APS_CMD_VERIFY_KEY
-                    && self.pending_tclk_keys.contains_key(&aps_originator_ieee));
+                    && (self.pending_tclk_keys.contains_key(&aps_originator_ieee)
+                        || self
+                            .pending_confirm_key_retries
+                            .iter()
+                            .any(|r| r.src_short == src_addr)));
             if !bypass_aps_dup
                 && self
                     .aps_dup_table
@@ -476,9 +478,7 @@ impl ZigbeeHost {
                     return Err(err);
                 }
             };
-            let skip_dup_insert = cmd_id == APS_CMD_REQUEST_KEY
-                || (cmd_id == APS_CMD_VERIFY_KEY
-                    && self.pending_tclk_keys.contains_key(&aps_originator_ieee));
+            let skip_dup_insert = cmd_id == APS_CMD_REQUEST_KEY;
             if !skip_dup_insert {
                 self.aps_dup_table
                     .check_and_insert(src_addr, aps.aps_counter, now_us);
@@ -681,6 +681,7 @@ impl ZigbeeHost {
                     if let Some(rec) = self.devices.get_mut(&upd.device_ieee) {
                         if let Some(ref mut k) = rec.link_key {
                             k.zeroize();
+                            self.addr_table_dirty = true;
                         }
                         rec.link_key = None;
                         rec.incoming_nwk_fc = 0;
@@ -691,7 +692,9 @@ impl ZigbeeHost {
                     }
                     if remove_rec {
                         self.devices.remove(&upd.device_ieee);
+                        self.addr_table_dirty = true;
                     }
+                    self.invalidate_export_order();
                     self.prev_nwk_incoming_fc.remove(&upd.device_ieee);
                     self.invalidate_tclk_cipher_cache(upd.device_ieee);
                     self.pending_tclk_keys.remove(&upd.device_ieee);
@@ -715,12 +718,9 @@ impl ZigbeeHost {
                 let aps_res = if let Some(ic_key) = self.install_code_keys.get(&upd.device_ieee) {
                     build_transport_key_aps(&cmd, aps_cnt, aps_fc, ic_key)
                 } else {
-                    build_transport_key_aps_with_cipher(
-                        &cmd,
-                        aps_cnt,
-                        aps_fc,
-                        &self.well_known_ktk_cipher,
-                    )
+                    let ktk_cipher =
+                        Aes128::new(&crate::aps_zcl::ZIGBEE_ALLIANCE_09_KEY_TRANSPORT_KEY);
+                    build_transport_key_aps_with_cipher(&cmd, aps_cnt, aps_fc, &ktk_cipher)
                 };
                 let tk_frame = aps_res.map_err(HostError::from).and_then(|aps_bytes| {
                     if parent_short != COORDINATOR_SHORT_ADDR {
@@ -835,12 +835,9 @@ impl ZigbeeHost {
                     if let Some(custom_key) = self.device_custom_link_key_ref(upd.device_ieee) {
                         build_transport_key_aps(&cmd, aps_cnt, aps_fc, custom_key)
                     } else {
-                        build_transport_key_aps_with_cipher(
-                            &cmd,
-                            aps_cnt,
-                            aps_fc,
-                            &self.well_known_ktk_cipher,
-                        )
+                        let ktk_cipher =
+                            Aes128::new(&crate::aps_zcl::ZIGBEE_ALLIANCE_09_KEY_TRANSPORT_KEY);
+                        build_transport_key_aps_with_cipher(&cmd, aps_cnt, aps_fc, &ktk_cipher)
                     };
                 let tk_frame = aps_res.map_err(HostError::from).and_then(|aps_bytes| {
                     if parent_short != COORDINATOR_SHORT_ADDR {
@@ -959,7 +956,7 @@ impl ZigbeeHost {
         let matches_active = bool::from(new_key.ct_eq(&self.config.network_key));
         let matches_prev = self
             .prev_network_key
-            .as_ref()
+            .as_deref()
             .is_some_and(|(_, prev_key, _)| bool::from(new_key.ct_eq(&**prev_key)));
         if is_zero || matches_active || matches_prev {
             return Err(HostError::Nwk(NwkError::Crypto(CcmError::AuthFailed)));
@@ -968,7 +965,7 @@ impl ZigbeeHost {
         let old_seq = self.config.network_key_seq_num;
         let old_key = Zeroizing::new(self.config.network_key);
         let old_cipher = core::mem::replace(&mut self.nwk_cipher, Aes128::new(&new_key));
-        self.prev_network_key = Some((old_seq, old_key, old_cipher));
+        self.prev_network_key = Some(Box::new((old_seq, old_key, old_cipher)));
         self.config.network_key = *new_key;
         self.config.network_key_seq_num = new_key_seq_num;
         self.pending_passive_acks.clear();
@@ -996,7 +993,7 @@ impl ZigbeeHost {
             return;
         }
         let cipher = Aes128::new(&prev_key_z);
-        self.prev_network_key = Some((prev_key_seq_num, prev_key_z, cipher));
+        self.prev_network_key = Some(Box::new((prev_key_seq_num, prev_key_z, cipher)));
         self.prev_nwk_incoming_fc.clear();
     }
 

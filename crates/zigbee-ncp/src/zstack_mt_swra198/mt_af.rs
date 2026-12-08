@@ -21,11 +21,10 @@ use zigbee_znp::{
 };
 
 use crate::ncp::{
-    flush_host_spinel_into, is_in_registered_group, is_zcl_remove_all_groups,
-    parse_coalesced_light_zcl, parse_zcl_add_group_id, parse_zcl_on_off_state,
-    parse_zcl_remove_group_id, push_spinel_tx_with_channel_into, register_group_in,
-    remove_from_all_groups_in, remove_from_group_in, FrameQueue, ZigbeeNcp, MAC_BROADCAST_ADDR,
-    NWK_BROADCAST_RX_ON_IDLE,
+    flush_host_spinel_into, is_zcl_remove_all_groups, parse_coalesced_light_zcl,
+    parse_zcl_add_group_id, parse_zcl_on_off_state, parse_zcl_remove_group_id,
+    push_spinel_tx_with_channel_into, register_group_in, remove_from_all_groups_in,
+    remove_from_group_in, FrameQueue, ZigbeeNcp, MAC_BROADCAST_ADDR, NWK_BROADCAST_RX_ON_IDLE,
 };
 use crate::zstack_mt_swra198::mt_gp::{
     sniff_zcl_gp_commissioning_mode, sniff_zcl_gp_pairing, GpKeyEntry,
@@ -423,7 +422,7 @@ pub(crate) fn handle_send_af_data(
                     && profile_id == PROFILE_HA
                     && effective_src_ep == 1
                     && req.dst_endpoint == 1
-                    && is_in_registered_group(group_members, dst_short)
+                    && host.is_in_registered_group(dst_short)
                 {
                     if req.cluster_id == CLUSTER_ON_OFF {
                         if let Some(on) = parse_zcl_on_off_state(req.data) {

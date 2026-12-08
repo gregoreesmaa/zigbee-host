@@ -70,58 +70,61 @@ impl ZigbeeHost {
             Addr::Short(s) => self.short_to_ieee.get(&s).copied(),
             Addr::None => None,
         };
+        let mut plaintext = Zeroizing::new([0u8; MAX_PSDU_LEN]);
         // Fast pre-decrypt drop of echoed coordinator NWK broadcasts/frames:
         // NWK FCF bit 9 = security enabled, bytes 2..4 = nwk_dst, bytes 4..6 = nwk_src, byte 7 = nwk_seq.
-        // Intercept neighbor router rebroadcasts BEFORE dropping so §3.6.6 passive-ACK cancels retries,
-        // verifying the NWK CCM* MIC when pending_passive_acks is non-empty.
+        // Intercept neighbor router rebroadcasts of coordinator-originated broadcasts BEFORE dropping
+        // so §3.6.6 passive-ACK cancels retries, reusing `plaintext` (non-coordinator broadcasts are
+        // handled after main decrypt + replay-FC verification to avoid double AES-CCM* decrypt).
         if mac.payload.len() >= 8 {
             let nwk_fcf = u16::from_le_bytes([mac.payload[0], mac.payload[1]]);
             let nwk_dst = u16::from_le_bytes([mac.payload[2], mac.payload[3]]);
             let nwk_src = u16::from_le_bytes([mac.payload[4], mac.payload[5]]);
             let nwk_seq = mac.payload[7];
-            if (nwk_fcf & (1 << 9)) != 0
-                && nwk_dst >= 0xFFF8
-                && !self.pending_passive_acks.is_empty()
-                && mac.prefix.src_addr != Addr::Short(COORDINATOR_SHORT_ADDR)
-                && mac.prefix.src_addr != Addr::Extended(self.config.ext_addr)
-                && self
-                    .pending_passive_acks
-                    .iter()
-                    .any(|p| p.src_addr == nwk_src && p.nwk_seq == nwk_seq)
-            {
-                let mut verify_buf = Zeroizing::new([0u8; MAX_PSDU_LEN]);
-                if let Ok((_, Some(aux), _)) = decrypt_nwk_frame_into(
-                    mac.payload,
-                    &self.nwk_cipher,
-                    fallback_ieee,
-                    &mut verify_buf,
-                ) {
-                    if let Some(relayer_ieee) = aux.source_ieee.or(fallback_ieee) {
-                        let fc_ok = self.devices.get(&relayer_ieee).is_none_or(|rec| {
-                            !rec.has_nwk_fc() || aux.frame_counter > rec.incoming_nwk_fc
-                        });
-                        if relayer_ieee != self.config.ext_addr
-                            && aux.key_seq_num == Some(self.config.network_key_seq_num)
-                            && fc_ok
-                        {
-                            let relayer_short = match mac.prefix.src_addr {
-                                Addr::Short(s) => Some(s),
-                                Addr::Extended(e) => self.ieee_to_short(e),
-                                Addr::None => None,
-                            }
-                            .or_else(|| self.ieee_to_short(relayer_ieee));
-                            if let Some(relayer_short) = relayer_short {
-                                self.cancel_broadcast_passive_ack(nwk_src, nwk_seq, relayer_short);
+            if (nwk_fcf & (1 << 9)) != 0 && nwk_src == COORDINATOR_SHORT_ADDR {
+                if nwk_dst >= 0xFFF8
+                    && !self.pending_passive_acks.is_empty()
+                    && mac.prefix.src_addr != Addr::Short(COORDINATOR_SHORT_ADDR)
+                    && mac.prefix.src_addr != Addr::Extended(self.config.ext_addr)
+                    && self
+                        .pending_passive_acks
+                        .iter()
+                        .any(|p| p.src_addr == nwk_src && p.nwk_seq == nwk_seq)
+                {
+                    if let Ok((_, Some(aux), _)) = decrypt_nwk_frame_into(
+                        mac.payload,
+                        &self.nwk_cipher,
+                        fallback_ieee,
+                        &mut plaintext,
+                    ) {
+                        if let Some(relayer_ieee) = aux.source_ieee.or(fallback_ieee) {
+                            let fc_ok = self.devices.get(&relayer_ieee).is_none_or(|rec| {
+                                !rec.has_nwk_fc() || aux.frame_counter > rec.incoming_nwk_fc
+                            });
+                            if relayer_ieee != self.config.ext_addr
+                                && aux.key_seq_num == Some(self.config.network_key_seq_num)
+                                && fc_ok
+                            {
+                                let relayer_short = match mac.prefix.src_addr {
+                                    Addr::Short(s) => Some(s),
+                                    Addr::Extended(e) => self.ieee_to_short(e),
+                                    Addr::None => None,
+                                }
+                                .or_else(|| self.ieee_to_short(relayer_ieee));
+                                if let Some(relayer_short) = relayer_short {
+                                    self.cancel_broadcast_passive_ack(
+                                        nwk_src,
+                                        nwk_seq,
+                                        relayer_short,
+                                    );
+                                }
                             }
                         }
                     }
                 }
-            }
-            if (nwk_fcf & (1 << 9)) != 0 && nwk_src == COORDINATOR_SHORT_ADDR {
                 return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
             }
         }
-        let mut plaintext = Zeroizing::new([0u8; MAX_PSDU_LEN]);
         let mut used_prev_nwk_key = false;
         let (nwk_header, aux_sec, payload_len) = match decrypt_nwk_frame_into(
             mac.payload,
@@ -134,7 +137,7 @@ impl ZigbeeHost {
                 // Zigbee PRO `05-3474-23` §4.7.3.12.6 (p. 523): during network key rotation,
                 // accept incoming frames encrypted with the previous network key without
                 // ever using the old key for outbound transmissions.
-                if let Some((prev_seq, _, ref prev_cipher)) = self.prev_network_key {
+                if let Some((prev_seq, _, ref prev_cipher)) = self.prev_network_key.as_deref() {
                     match decrypt_nwk_frame_into(
                         mac.payload,
                         prev_cipher,
@@ -144,7 +147,7 @@ impl ZigbeeHost {
                         Ok((hdr, Some(aux), len))
                             if hdr.frame_ctrl.security
                                 && aux.key_type == ZigbeeKeyType::NetworkKey
-                                && aux.key_seq_num == Some(prev_seq) =>
+                                && aux.key_seq_num == Some(*prev_seq) =>
                         {
                             used_prev_nwk_key = true;
                             (hdr, Some(aux), len)
@@ -244,6 +247,28 @@ impl ZigbeeHost {
                 if pending_reset_valid {
                     self.pending_tc_rejoin_fc_reset.remove(&auth_src_ieee);
                 }
+            }
+        }
+
+        if !used_prev_nwk_key
+            && deferred_nwk_fc.is_none()
+            && nwk_header.dst_addr >= 0xFFF8
+            && !self.pending_passive_acks.is_empty()
+            && mac.prefix.src_addr != Addr::Short(COORDINATOR_SHORT_ADDR)
+            && mac.prefix.src_addr != Addr::Extended(self.config.ext_addr)
+        {
+            let relayer_short = match mac.prefix.src_addr {
+                Addr::Short(s) => Some(s),
+                Addr::Extended(e) => self.ieee_to_short(e),
+                Addr::None => None,
+            }
+            .or_else(|| self.ieee_to_short(auth_src_ieee));
+            if let Some(relayer_short) = relayer_short {
+                self.cancel_broadcast_passive_ack(
+                    nwk_header.src_addr,
+                    nwk_header.seq_num,
+                    relayer_short,
+                );
             }
         }
 
@@ -382,7 +407,9 @@ impl ZigbeeHost {
                 // Zigbee PRO `05-3474-23` §3.6.2.3: if a valid NWK frame arrives from a former
                 // direct `EndDevice` child via a different MAC router (`mac_src != src_addr`),
                 // evict the stale direct child so fallback source routing seeds `&[mac_src]`.
-                if mac_src != src_addr
+                if nwk_header.dst_addr == COORDINATOR_SHORT_ADDR
+                    && !nwk_header.frame_ctrl.multicast
+                    && mac_src != src_addr
                     && mac_src != COORDINATOR_SHORT_ADDR
                     && mac_src < 0xFFF8
                     && self
@@ -979,12 +1006,10 @@ impl ZigbeeHost {
             let aps_res = if let Some(custom_key) = self.device_custom_link_key_ref(device_ieee) {
                 build_transport_key_aps(&cmd, aps_cnt, aps_fc, custom_key)
             } else {
-                build_transport_key_aps_with_cipher(
-                    &cmd,
-                    aps_cnt,
-                    aps_fc,
-                    &self.well_known_ktk_cipher,
-                )
+                let ktk_cipher = ieee802154_core::aes_ccm::Aes128::new(
+                    &crate::aps_zcl::ZIGBEE_ALLIANCE_09_KEY_TRANSPORT_KEY,
+                );
+                build_transport_key_aps_with_cipher(&cmd, aps_cnt, aps_fc, &ktk_cipher)
             };
             if let Ok(aps_bytes) = aps_res {
                 if let Ok(tk_frame) =

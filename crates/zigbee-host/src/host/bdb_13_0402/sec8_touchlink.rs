@@ -36,14 +36,17 @@ impl ZigbeeHost {
         if !dst_is_for_us || mac.prefix.fcf.security_enabled {
             return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
         }
-        let (aps, aps_len) = ApsHeader::parse(&mac.payload[2..])?;
+        let (aps, aps_len) = match ApsHeader::parse(&mac.payload[2..]) {
+            Ok(parsed) => parsed,
+            Err(ApsZclError::UnsupportedExtendedHeader) => {
+                return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
+            }
+            Err(err) => return Err(HostError::ApsZcl(err)),
+        };
         if aps.frame_type != ApsFrameType::InterPan {
             return Err(HostError::ApsZcl(ApsZclError::InvalidFrameType(
                 aps.frame_type as u8,
             )));
-        }
-        if aps.security || aps.extended_header || aps.ack_request || aps.ack_format {
-            return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
         }
         let src_pan_id = mac
             .prefix

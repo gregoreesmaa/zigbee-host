@@ -448,7 +448,7 @@ impl NvStore for FfiNvStore {
 
 /// Opaque handle exposed to C callers as `ZigbeeNcpHandle*`.
 pub struct ZigbeeNcpHandle {
-    ncp: ZigbeeNcp<FfiNvStore>,
+    ncp: Box<ZigbeeNcp<FfiNvStore>>,
     znp_tx_cb: ZigbeeNcpTxFn,
     znp_tx_ctx: *mut c_void,
     spinel_tx_cb: ZigbeeNcpTxFn,
@@ -506,7 +506,7 @@ pub unsafe extern "C" fn zigbee_ncp_create(
     // SAFETY: Caller guarantees `nv` vtable pointers and context remain valid
     // until `zigbee_ncp_destroy` is called.
     let store = unsafe { FfiNvStore::new(nv) };
-    let ncp = ZigbeeNcp::new(store, coordinator_ieee, seed);
+    let ncp = ZigbeeNcp::new_boxed(store, coordinator_ieee, seed);
     let handle = Box::new(ZigbeeNcpHandle {
         ncp,
         znp_tx_cb,

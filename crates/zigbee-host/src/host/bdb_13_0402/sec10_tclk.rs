@@ -409,10 +409,11 @@ impl ZigbeeHost {
                 out_plaintext,
             )
         } else {
+            let data_cipher = Aes128::new(&ZIGBEE_ALLIANCE_09_KEY);
             decrypt_aps_command_payload_with_cipher_into(
                 full_aps_frame,
                 aps_hdr_len,
-                &self.well_known_data_cipher,
+                &data_cipher,
                 ZigbeeKeyType::DataKey,
                 Some(device_ieee),
                 out_plaintext,
@@ -492,22 +493,14 @@ impl ZigbeeHost {
             if let Some(ic_key) = self.install_code_keys.get(&device_ieee) {
                 build_transport_link_key_aps(&cmd, aps_cnt, aps_fc, ic_key)?
             } else {
-                build_transport_link_key_aps_with_cipher(
-                    &cmd,
-                    aps_cnt,
-                    aps_fc,
-                    &self.well_known_klk_cipher,
-                )?
+                let klk_cipher = Aes128::new(&crate::aps_zcl::ZIGBEE_ALLIANCE_09_KEY_LOAD_KEY);
+                build_transport_link_key_aps_with_cipher(&cmd, aps_cnt, aps_fc, &klk_cipher)?
             }
         } else if let Some(custom_key) = self.device_custom_link_key_ref(device_ieee) {
             build_transport_link_key_aps(&cmd, aps_cnt, aps_fc, custom_key)?
         } else {
-            build_transport_link_key_aps_with_cipher(
-                &cmd,
-                aps_cnt,
-                aps_fc,
-                &self.well_known_klk_cipher,
-            )?
+            let klk_cipher = Aes128::new(&crate::aps_zcl::ZIGBEE_ALLIANCE_09_KEY_LOAD_KEY);
+            build_transport_link_key_aps_with_cipher(&cmd, aps_cnt, aps_fc, &klk_cipher)?
         };
         self.stage_pending_tclk(device_ieee, new_tclk, now_us);
         self.build_encrypted_nwk_data_spinel(src_short, true, &aps_bytes)
@@ -579,6 +572,7 @@ impl ZigbeeHost {
                     self.addr_table_dirty = true;
                     self.rx_fc_dirty = true;
                     self.invalidate_tclk_cipher_cache(cmd.src_ieee);
+                    self.invalidate_export_order();
                 } else {
                     verified = false;
                     confirm_status = APS_STATUS_SECURITY_FAIL;
@@ -655,6 +649,11 @@ impl ZigbeeHost {
             return Err(HostError::ApsZcl(ApsZclError::SecurityNotEnabled));
         }
         if req.key_type == REQUEST_KEY_TYPE_TC_LINK_KEY {
+            if use_initial_join_key && !self.install_code_keys.contains_key(&aps_originator_ieee) {
+                if self.join_uses_install_code_key || !self.is_permit_join_open(now_us) {
+                    return Err(HostError::ApsZcl(ApsZclError::SecurityNotEnabled));
+                }
+            }
             if self
                 .device_custom_link_key_ref(aps_originator_ieee)
                 .is_none()
