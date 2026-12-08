@@ -534,8 +534,8 @@ const DEV_FLAG_SENT_EXT_NONCE: u8 = 1 << 2;
 pub(in crate::host) const APS_FRAG_MAX_SLOTS: usize = 4;
 /// Maximum number of fragments per APS fragmented RX transaction.
 pub(in crate::host) const APS_FRAG_MAX_BLOCKS: u8 = 4;
-/// Maximum reassembled APS payload size in bytes.
-pub(in crate::host) const APS_FRAG_MAX_PAYLOAD: usize = 256;
+/// Maximum reassembled APS payload size in bytes (bounded by MT `AF_INCOMING_MSG` max ASDU).
+pub(in crate::host) const APS_FRAG_MAX_PAYLOAD: usize = 230;
 /// APS fragmentation reassembly TTL (8 s, matching `apscAckWaitDuration * (1 + apscMaxFrameRetries)`).
 pub(in crate::host) const APS_FRAG_TTL_US: u64 = 8_000_000;
 

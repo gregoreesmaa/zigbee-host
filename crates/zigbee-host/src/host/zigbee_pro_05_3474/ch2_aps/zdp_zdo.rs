@@ -1208,6 +1208,77 @@ impl ZigbeeHost {
                     None,
                 )));
             }
+            Some(0x0015) => {
+                if aps_payload.len() < 3 {
+                    return Err(HostError::ApsZcl(ApsZclError::TooShort));
+                }
+                let tsn = aps_payload[0];
+                let req_mask = u16::from_le_bytes([aps_payload[1], aps_payload[2]]);
+                // Primary Trust Center (bit 0 = 0x0001) | Network Manager (bit 6 = 0x0040).
+                let matched = req_mask & 0x0041;
+                if matched == 0 {
+                    return Ok(Some((HostEvent::IgnoredMacFrame(FrameType::Data), None)));
+                }
+                let matched_bytes = matched.to_le_bytes();
+                let replied =
+                    self.build_zdo_reply_spinel(src_addr, 0x8015, now_us, |_, buf| {
+                        if buf.len() < 4 {
+                            return Err(ApsZclError::BufferTooSmall);
+                        }
+                        buf[0] = tsn;
+                        buf[1] = ZDO_STATUS_SUCCESS;
+                        buf[2] = matched_bytes[0];
+                        buf[3] = matched_bytes[1];
+                        Ok(4)
+                    });
+                return Ok(Some((
+                    if replied {
+                        HostEvent::ZdoRequestReplied {
+                            src_addr,
+                            cluster_id: 0x0015,
+                            tsn,
+                        }
+                    } else {
+                        HostEvent::IgnoredMacFrame(FrameType::Data)
+                    },
+                    None,
+                )));
+            }
+            Some(cluster_id @ (0x0010 | 0x0011 | 0x0014))
+                if !is_broadcast && aps_payload.len() >= 3 =>
+            {
+                let tsn = aps_payload[0];
+                let nwk_lo = aps_payload[1];
+                let nwk_hi = aps_payload[2];
+                let has_len_byte = matches!(cluster_id, 0x0010 | 0x0011);
+                let rsp_len = if has_len_byte { 5 } else { 4 };
+                let replied =
+                    self.build_zdo_reply_spinel(src_addr, cluster_id | 0x8000, now_us, |_, buf| {
+                        if buf.len() < rsp_len {
+                            return Err(ApsZclError::BufferTooSmall);
+                        }
+                        buf[0] = tsn;
+                        buf[1] = ZDO_STATUS_NOT_SUPPORTED;
+                        buf[2] = nwk_lo;
+                        buf[3] = nwk_hi;
+                        if has_len_byte {
+                            buf[4] = 0x00;
+                        }
+                        Ok(rsp_len)
+                    });
+                return Ok(Some((
+                    if replied {
+                        HostEvent::ZdoRequestReplied {
+                            src_addr,
+                            cluster_id,
+                            tsn,
+                        }
+                    } else {
+                        HostEvent::IgnoredMacFrame(FrameType::Data)
+                    },
+                    None,
+                )));
+            }
             Some(cluster_id) if !is_broadcast && cluster_id < 0x8000 && !aps_payload.is_empty() => {
                 let tsn = aps_payload[0];
                 let replied =

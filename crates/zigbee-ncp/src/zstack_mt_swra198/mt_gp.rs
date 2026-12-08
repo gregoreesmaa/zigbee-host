@@ -293,7 +293,17 @@ impl<N: NvStore> ZigbeeNcp<N> {
                     gp.src_ieee,
                     gp.endpoint,
                 );
-                let fallback_nwk_key = if explicit_entry.is_none() && !gp.security_key {
+                let is_wildcard_ieee_with_provisioned_key = gp.app_id == GpAppId::Ieee
+                    && matches!(gp.endpoint, Some(0x00 | 0xFF))
+                    && gp.src_ieee.is_some_and(|dev_ieee| {
+                        self.gp_keys
+                            .iter()
+                            .any(|k| matches!(k.id, GpKeyId::Ieee { ieee, .. } if ieee == dev_ieee))
+                    });
+                let fallback_nwk_key = if explicit_entry.is_none()
+                    && !gp.security_key
+                    && !is_wildcard_ieee_with_provisioned_key
+                {
                     // ZGP 14-0563 §A.1.4.1.3: SecurityKey == 0 uses the shared
                     // Zigbee NWK key when no explicit per-GPD key is provisioned.
                     self.host

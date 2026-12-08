@@ -216,6 +216,11 @@ fn r1_s9_zcl_coalescing_requires_disable_default_response() {
     form_ncp(&mut ncp, 1_000);
 
     let bulbs = [0x2001u16, 0x2002u16];
+    for (i, &bulb) in bulbs.iter().enumerate() {
+        ncp.host_mut()
+            .unwrap()
+            .import_backup_device(bulb, 0x0015_8D00_2010_0001 + i as u64, None);
+    }
     ncp.register_group(0x0010, bulbs);
     // Drain initial periodic Link Status frame before measuring ZCL TX.
     ncp.tick(2_000);

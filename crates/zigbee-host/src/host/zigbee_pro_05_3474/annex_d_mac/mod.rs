@@ -23,8 +23,8 @@ use crate::host::{
     MAC_CMD_BEACON_REQUEST, MAC_CMD_COORDINATOR_REALIGNMENT, MAC_CMD_DATA_REQUEST,
     MAC_CMD_DISASSOCIATION_NOTIFICATION, MAC_CMD_ORPHAN_NOTIFICATION,
     MAC_TRANSACTION_PERSISTENCE_TIME_US, MAX_DENIED_ASSOC_INDIRECT_DEVICES,
-    MAX_INDIRECT_TX_DEVICES, MAX_INDIRECT_TX_PER_DEVICE, MAX_REJOIN_POLL_ALIASES,
-    PENDING_REJOIN_SLEEPY_TTL_US,
+    MAX_DENIED_INDIRECT_TX_PER_DEVICE, MAX_INDIRECT_TX_DEVICES, MAX_INDIRECT_TX_PER_DEVICE,
+    MAX_REJOIN_POLL_ALIASES, PENDING_REJOIN_SLEEPY_TTL_US,
 };
 use crate::nwk::{encode_zigbee_beacon_payload, DeviceType, NeighborEntry, ZigbeeBeaconPayload};
 
@@ -137,8 +137,17 @@ impl ZigbeeHost {
                         .ieee_to_short(device_ieee)
                         .filter(|&s| s != COORDINATOR_SHORT_ADDR && s < 0xFFF8);
                     let already_end_device_child = self.end_device_children.contains(&device_ieee);
-                    let (has_indirect_slot, evict_denied_ieee) =
-                        self.precheck_pending_join_indirect_slot(device_ieee, now_us);
+                    let has_verified_tclk = self
+                        .devices
+                        .get(&device_ieee)
+                        .and_then(|r| r.link_key)
+                        .is_some();
+                    let (has_indirect_slot, evict_denied_ieee) = self
+                        .precheck_pending_join_indirect_slot(
+                            device_ieee,
+                            !has_verified_tclk,
+                            now_us,
+                        );
                     if (!is_ffd
                         && !already_end_device_child
                         && self.end_device_children.len()
@@ -154,11 +163,6 @@ impl ZigbeeHost {
                     } else if let Some(short_addr) =
                         existing_short.or_else(|| self.alloc_router_short_addr())
                     {
-                        let has_verified_tclk = self
-                            .devices
-                            .get(&device_ieee)
-                            .and_then(|r| r.link_key)
-                            .is_some();
                         preserve_verified_existing = has_verified_tclk && existing_short.is_some();
                         if !preserve_verified_existing
                             && !self.bind_short_to_ieee_with_eviction(short_addr, device_ieee, true)
@@ -258,50 +262,57 @@ impl ZigbeeHost {
                     }
                 };
                 let is_denied = status != MAC_ASSOC_STATUS_SUCCESS;
-                let should_enqueue = if !is_denied {
+                let use_denied_slot = is_denied || preserve_verified_existing;
+                let should_enqueue = if !use_denied_slot {
                     true
                 } else if status == MAC_ASSOC_STATUS_PAN_ACCESS_DENIED
                     && self.ieee_to_short(device_ieee).is_some()
                 {
                     false
                 } else {
-                    self.indirect_tx_queue
-                        .get(&device_ieee)
-                        .is_some_and(|q| q.iter().all(|e| e.is_denied))
-                        || (!self.indirect_tx_queue.contains_key(&device_ieee)
-                            && self.indirect_tx_queue.len() < MAX_INDIRECT_TX_DEVICES
-                            && self
-                                .indirect_tx_queue
-                                .values()
-                                .filter(|q| q.iter().any(|e| e.is_denied))
-                                .count()
-                                < MAX_DENIED_ASSOC_INDIRECT_DEVICES)
+                    self.indirect_tx_queue.get(&device_ieee).is_some_and(|q| {
+                        (!is_denied || q.iter().all(|e| e.is_denied))
+                            && q.iter().filter(|e| e.is_denied).count()
+                                < MAX_DENIED_INDIRECT_TX_PER_DEVICE
+                            && q.len() < MAX_INDIRECT_TX_PER_DEVICE
+                    }) || (!self.indirect_tx_queue.contains_key(&device_ieee)
+                        && self.indirect_tx_queue.len() < MAX_INDIRECT_TX_DEVICES
+                        && self
+                            .indirect_tx_queue
+                            .values()
+                            .filter(|q| q.iter().any(|e| e.is_denied))
+                            .count()
+                            < MAX_DENIED_ASSOC_INDIRECT_DEVICES)
                 };
                 if should_enqueue {
                     let rsp_psdu =
                         self.build_association_response_psdu(device_ieee, assigned_short, status)?;
+                    let mut removed_indirect = false;
                     if !is_denied && !preserve_verified_existing {
                         self.mark_sent_ext_nonce_ieee(device_ieee);
                         self.pending_rejoin_sleepy.remove(&device_ieee);
-                        if self.indirect_tx_queue.remove(&device_ieee).is_some()
-                            && self.indirect_tx_queue.is_empty()
-                        {
-                            self.next_indirect_tx_expiry_us = u64::MAX;
+                        if self.indirect_tx_queue.remove(&device_ieee).is_some() {
+                            removed_indirect = true;
+                            if self.indirect_tx_queue.is_empty() {
+                                self.next_indirect_tx_expiry_us = u64::MAX;
+                            }
                         }
                         for frame in self.remove_rejoin_poll_aliases_for_ieee(device_ieee) {
                             self.push_immediate_tx(frame);
                         }
                     }
                     let was_empty = self.indirect_tx_len(device_ieee) == 0;
-                    if self.enqueue_indirect_tx_with_denied(
+                    let enqueue_ok = self.enqueue_indirect_tx_with_denied(
                         device_ieee,
                         rsp_psdu,
                         now_us,
                         None,
-                        is_denied,
-                    ) && was_empty
-                    {
+                        use_denied_slot,
+                    );
+                    if enqueue_ok && was_empty {
                         self.push_src_match_insert_immediate(device_ieee);
+                    } else if !enqueue_ok && removed_indirect {
+                        self.push_src_match_remove_immediate(device_ieee);
                     }
                 }
                 return Ok((
@@ -626,14 +637,26 @@ impl ZigbeeHost {
     pub(in crate::host) fn precheck_pending_join_indirect_slot(
         &self,
         device_ieee: u64,
+        will_arm_pending_join: bool,
         now_us: u64,
     ) -> (bool, Option<u64>) {
-        if self.indirect_tx_queue.contains_key(&device_ieee) {
+        let has_verified_tclk = self
+            .devices
+            .get(&device_ieee)
+            .is_some_and(|r| r.link_key.is_some());
+        let dst_is_unverified_pending = !has_verified_tclk
+            && (will_arm_pending_join
+                || !self.is_known_joined_device(device_ieee)
+                || self.pending_join_timeouts.contains_key(&device_ieee));
+        let already_in_queue = self.indirect_tx_queue.contains_key(&device_ieee);
+        if already_in_queue
+            && !(dst_is_unverified_pending && !self.is_unverified_pending_join_indirect(device_ieee))
+        {
             return (true, None);
         }
-        let dst_is_unverified_pending = self.is_unverified_pending_join_indirect(device_ieee);
         let needs_unverified_slot = dst_is_unverified_pending
-            && (self.is_permit_join_open(now_us)
+            && (will_arm_pending_join
+                || self.is_permit_join_open(now_us)
                 || self.pending_join_timeouts.contains_key(&device_ieee))
             && self
                 .indirect_tx_queue
@@ -641,7 +664,8 @@ impl ZigbeeHost {
                 .filter(|&&ieee| self.is_unverified_pending_join_indirect(ieee))
                 .count()
                 >= crate::host::MAX_PENDING_JOIN_INDIRECT_DEVICES;
-        let needs_global_slot = self.indirect_tx_queue.len() >= MAX_INDIRECT_TX_DEVICES;
+        let needs_global_slot =
+            !already_in_queue && self.indirect_tx_queue.len() >= MAX_INDIRECT_TX_DEVICES;
         if !needs_unverified_slot && !needs_global_slot {
             return (true, None);
         }
@@ -702,13 +726,22 @@ impl ZigbeeHost {
                 }
             }
             if self.indirect_tx_queue.len() >= MAX_INDIRECT_TX_DEVICES {
-                if !dst_is_unverified_pending {
+                if !dst_is_unverified_pending && !is_denied {
                     let evict_ieee = self
                         .indirect_tx_queue
                         .iter()
-                        .filter(|(&ieee, _)| self.is_unverified_pending_join_indirect(ieee))
+                        .filter(|(_, q)| !q.is_empty() && q.iter().all(|e| e.is_denied))
                         .min_by_key(|(&ieee, q)| (q.front().map_or(0, |e| e.enqueued_at_us), ieee))
-                        .map(|(&ieee, _)| ieee);
+                        .map(|(&ieee, _)| ieee)
+                        .or_else(|| {
+                            self.indirect_tx_queue
+                                .iter()
+                                .filter(|(&ieee, _)| self.is_unverified_pending_join_indirect(ieee))
+                                .min_by_key(|(&ieee, q)| {
+                                    (q.front().map_or(0, |e| e.enqueued_at_us), ieee)
+                                })
+                                .map(|(&ieee, _)| ieee)
+                        });
                     if let Some(evict_ieee) = evict_ieee {
                         self.indirect_tx_queue.remove(&evict_ieee);
                         self.push_src_match_remove_immediate(evict_ieee);
@@ -896,6 +929,55 @@ impl ZigbeeHost {
             self.push_src_match_remove_immediate(device_ieee);
         }
         self.push_immediate_tx(spinel_frame);
+    }
+
+    /// Enqueue the follow-up APS `Transport-Key` after MAC `AssociationResponse`.
+    ///
+    /// When `device_ieee` already has a verified TCLK (`preserve_verified_existing`),
+    /// tags the unauthenticated `Transport-Key` with `is_denied = true` under the
+    /// bounded `MAX_DENIED_INDIRECT_TX_PER_DEVICE` / `MAX_DENIED_ASSOC_INDIRECT_DEVICES`
+    /// caps so a zero-key RF attacker cannot exhaust `indirect_tx_queue` or wipe
+    /// existing sleepy-child queues during open `permit_join`, while a real
+    /// factory-reset verified-TCLK device still polls both `AssociationResponse`
+    /// and `Transport-Key`.
+    pub fn enqueue_assoc_transport_key_for_ieee(
+        &mut self,
+        device_ieee: u64,
+        short_addr: u16,
+        spinel_frame: Vec<u8>,
+        now_us: u64,
+    ) {
+        let has_verified_tclk = self
+            .devices
+            .get(&device_ieee)
+            .and_then(|r| r.link_key)
+            .is_some();
+        if !has_verified_tclk {
+            self.enqueue_indirect_or_immediate_for_ieee(device_ieee, short_addr, spinel_frame, now_us);
+            return;
+        }
+        if spinel_frame.len() <= 3 {
+            return;
+        }
+        let can_enqueue_denied = self.indirect_tx_queue.get(&device_ieee).is_some_and(|q| {
+            q.iter().filter(|e| e.is_denied).count() < MAX_DENIED_INDIRECT_TX_PER_DEVICE
+                && q.len() < MAX_INDIRECT_TX_PER_DEVICE
+        }) || (!self.indirect_tx_queue.contains_key(&device_ieee)
+            && self.indirect_tx_queue.len() < MAX_INDIRECT_TX_DEVICES
+            && self
+                .indirect_tx_queue
+                .values()
+                .filter(|q| q.iter().any(|e| e.is_denied))
+                .count()
+                < MAX_DENIED_ASSOC_INDIRECT_DEVICES);
+        if can_enqueue_denied {
+            self.enqueue_indirect_spinel_for_ieee_with_denied(
+                device_ieee,
+                spinel_frame,
+                now_us,
+                true,
+            );
+        }
     }
 
     pub(in crate::host) fn has_unexpired_indirect_aps_counter(

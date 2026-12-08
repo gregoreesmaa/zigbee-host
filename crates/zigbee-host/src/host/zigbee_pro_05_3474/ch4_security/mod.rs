@@ -485,6 +485,7 @@ impl ZigbeeHost {
                             && now_us.saturating_sub(entry.ts_us)
                                 <= crate::host::PENDING_TC_REJOIN_FC_RESET_TTL_US
                     })
+                    && (was_relayed || auth_src_ieee != aps_originator_ieee)
                 {
                     if let Some(rec) = self.ensure_device_entry_mut(aps_originator_ieee) {
                         rec.incoming_nwk_fc = 0;
@@ -665,6 +666,7 @@ impl ZigbeeHost {
                     cmd_payload,
                     aps_originator_ieee,
                     used_initial_join_key,
+                    was_relayed,
                     now_us,
                 );
             }
@@ -780,6 +782,14 @@ impl ZigbeeHost {
                         child_state_changed |= self.sleepy_neighbors.remove(&upd.device_short);
                         child_state_changed |=
                             self.end_device_timeouts.remove(&upd.device_short).is_some();
+                        self.shaper.purge_device(upd.device_short);
+                        self.clear_aps_frag_slots_for(upd.device_short, Some(upd.device_ieee));
+                        self.pending_tclk_cmd_retries
+                            .retain(|r| r.src_short != upd.device_short);
+                        self.last_confirm_keys
+                            .retain(|&(s, _, _)| s != upd.device_short);
+                        self.clear_pending_tunnel_retry(upd.device_ieee);
+                        self.pending_join_timeouts.remove(&upd.device_ieee);
                     }
                     if child_state_changed {
                         self.addr_table_dirty = true;

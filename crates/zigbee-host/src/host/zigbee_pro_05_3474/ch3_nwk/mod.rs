@@ -429,7 +429,13 @@ impl ZigbeeHost {
             let has_pending_rejoin = self
                 .pending_rejoin_sleepy
                 .get(&auth_src_ieee)
-                .is_some_and(|&ts| now_us.saturating_sub(ts) <= PENDING_REJOIN_SLEEPY_TTL_US);
+                .is_some_and(|&ts| now_us.saturating_sub(ts) <= PENDING_REJOIN_SLEEPY_TTL_US)
+                || self.pending_join_timeouts.get(&auth_src_ieee).is_some_and(|p| {
+                    p.parent_short == COORDINATOR_SHORT_ADDR
+                        && p.is_direct_end_device
+                        && p.device_short == src_addr
+                        && now_us < p.deadline_us
+                });
             if !is_exempt_cmd && !has_pending_rejoin && !is_rejoin_device_annce {
                 let is_known_child = self.end_device_children.contains(&auth_src_ieee)
                     || self
@@ -1037,7 +1043,7 @@ impl ZigbeeHost {
                 && self.is_known_joined_device(device_ieee));
         let is_sleepy_req = !req.is_ffd() && (req.capability & (1 << 3)) == 0;
         let (has_indirect_slot, evict_denied_ieee) = if !is_known && permit_open && is_sleepy_req {
-            self.precheck_pending_join_indirect_slot(device_ieee, now_us)
+            self.precheck_pending_join_indirect_slot(device_ieee, false, now_us)
         } else {
             (true, None)
         };
@@ -1230,7 +1236,7 @@ impl ZigbeeHost {
                     // indirect responses with `is_denied = true` so they share the bounded
                     // evictable cap and cannot exhaust `MAX_INDIRECT_TX_DEVICES`.
                     let is_denied = status != MAC_ASSOC_STATUS_SUCCESS;
-                    let use_denied_slot = is_denied || !permit_open;
+                    let use_denied_slot = is_denied || !permit_open || is_known;
                     let should_enqueue = if !use_denied_slot {
                         true
                     } else if status == MAC_ASSOC_STATUS_PAN_ACCESS_DENIED
@@ -1327,7 +1333,7 @@ impl ZigbeeHost {
                         );
                     }
                     if target_is_sleepy {
-                        if permit_open {
+                        if permit_open && !is_known {
                             self.enqueue_indirect_or_immediate_for_ieee(
                                 device_ieee,
                                 assigned_short,
@@ -1632,6 +1638,15 @@ impl ZigbeeHost {
             self.neighbor_link_costs.remove(&src_addr);
             child_state_changed |= self.sleepy_neighbors.remove(&src_addr);
             child_state_changed |= self.end_device_timeouts.remove(&src_addr).is_some();
+            self.clear_aps_frag_slots_for(src_addr, Some(device_ieee));
+            self.pending_tclk_cmd_retries
+                .retain(|r| r.src_short != src_addr);
+            self.last_confirm_keys.retain(|&(s, _, _)| s != src_addr);
+            self.clear_pending_tunnel_retry(device_ieee);
+            self.pending_join_timeouts.remove(&device_ieee);
+            if !leave.rejoin {
+                self.shaper.purge_device(src_addr);
+            }
             if child_state_changed {
                 self.addr_table_dirty = true;
             }

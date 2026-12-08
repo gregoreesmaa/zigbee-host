@@ -867,6 +867,7 @@ impl GpReplayTable {
                         ieee_any_max_fc =
                             Some(ieee_any_max_fc.map_or(entry.last_fc, |m| m.max(entry.last_fc)));
                         if matches!(entry.endpoint, 0x00 | 0xFF)
+                            && (is_ieee_wildcard_ep || !is_individual || entry.is_individual)
                             && ieee_wildcard_max.is_none_or(|(_, w_fc)| entry.last_fc > w_fc)
                         {
                             ieee_wildcard_max = Some((i, entry.last_fc));

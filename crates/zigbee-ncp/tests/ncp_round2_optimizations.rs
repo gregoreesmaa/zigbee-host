@@ -215,6 +215,11 @@ fn storm_shaper_coalesces_level_and_color_group_commands() {
 
     let group_id = 0x1010u16;
     let bulbs = [0x2001u16, 0x2002, 0x2003];
+    for (i, &bulb) in bulbs.iter().enumerate() {
+        ncp.host_mut()
+            .unwrap()
+            .import_backup_device(bulb, 0x0015_8D00_1010_0001 + i as u64, None);
+    }
     ncp.register_group(group_id, bulbs);
 
     // Test all 5 coalesced Level/Color command shapes:

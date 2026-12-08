@@ -272,6 +272,7 @@ pub struct ZigbeeNcp<N: NvStore> {
     persisted_aps_fc: u32,
     group_members: BTreeMap<u16, Vec<u16>>,
     non_ep1_group_members: BTreeMap<u16, Vec<(u16, u8)>>,
+    group_member_ieee: BTreeMap<u16, u64>,
     spinel_tid: u8,
     zdo_tsn: u8,
     init_nwk_fc: u32,
@@ -329,6 +330,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
             persisted_aps_fc: 0,
             group_members: BTreeMap::new(),
             non_ep1_group_members: BTreeMap::new(),
+            group_member_ieee: BTreeMap::new(),
             spinel_tid: 1,
             zdo_tsn: 1,
             init_nwk_fc: 1,
@@ -415,9 +417,19 @@ impl<N: NvStore> ZigbeeNcp<N> {
             group_id,
             members,
         );
+        if let Some(host) = self.host.as_ref() {
+            if let Some(list) = self.group_members.get(&group_id) {
+                for &m in list {
+                    if let Some(ieee) = host.short_to_ieee(m) {
+                        self.group_member_ieee.insert(m, ieee);
+                    }
+                }
+            }
+        }
     }
 
     pub(crate) fn remove_from_all_groups(&mut self, member: u16) {
+        self.group_member_ieee.remove(&member);
         remove_from_all_groups_in(
             &mut self.group_members,
             &mut self.non_ep1_group_members,
@@ -573,6 +585,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 let host = &mut self.host;
                 let group_members = &mut self.group_members;
                 let non_ep1_group_members = &mut self.non_ep1_group_members;
+                let group_member_ieee = &mut self.group_member_ieee;
                 let gp_keys = &mut self.gp_keys;
                 let gp_replay = &mut self.gp_replay;
                 let gp_commissioning_until_us = &mut self.gp_commissioning_until_us;
@@ -762,6 +775,30 @@ impl<N: NvStore> ZigbeeNcp<N> {
                                 );
                                 if gp_mutated {
                                     gp_keys_mutated = true;
+                                }
+                                if status == 0 && req.cluster_id == 0x0004 {
+                                    if let Some(h) = host.as_ref() {
+                                        for members in group_members.values() {
+                                            for &m in members {
+                                                if let Some(ieee) = h.short_to_ieee(m) {
+                                                    group_member_ieee.insert(m, ieee);
+                                                }
+                                            }
+                                        }
+                                        for members in non_ep1_group_members.values() {
+                                            for &(m, _) in members {
+                                                if let Some(ieee) = h.short_to_ieee(m) {
+                                                    group_member_ieee.insert(m, ieee);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    group_member_ieee.retain(|&m, _| {
+                                        group_members.values().any(|v| v.contains(&m))
+                                            || non_ep1_group_members
+                                                .values()
+                                                .any(|v| v.iter().any(|&(s, _)| s == m))
+                                    });
                                 }
                                 if let Some((dst_addr, aps_counter)) = deferred_ack {
                                     async_af_confirm = Some(PendingAfConfirm {
@@ -1574,10 +1611,9 @@ impl<N: NvStore> ZigbeeNcp<N> {
                     self.gp_commissioning_until_us = None;
                     self.gp_commissioning_exit_on_pairing = false;
                     self.gp_unverified_dedup.clear();
-                    if clear_state {
-                        self.group_members.clear();
-                        self.non_ep1_group_members.clear();
-                    }
+                    self.group_members.clear();
+                    self.non_ep1_group_members.clear();
+                    self.group_member_ieee.clear();
                 } else if self.host.is_some() {
                     if let Some(host) = self.host.as_mut() {
                         if host.take_addr_table_dirty() {
@@ -2154,9 +2190,16 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 && !self
                     .non_ep1_group_members
                     .get(&group_id)
-                    .is_some_and(|v| !v.is_empty())
+                    .is_some_and(|v| v.iter().any(|&(m, _)| host.short_to_ieee(m).is_some()))
             {
-                host.register_group(group_id, members.iter().copied());
+                let valid: Vec<u16> = members
+                    .iter()
+                    .copied()
+                    .filter(|&m| host.short_to_ieee(m).is_some())
+                    .collect();
+                if !valid.is_empty() {
+                    host.register_group(group_id, valid);
+                }
             }
         }
 
@@ -2277,7 +2320,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                                     aps_fc,
                                     &tc_key,
                                 ) {
-                                    host.enqueue_indirect_or_immediate_for_ieee(
+                                    host.enqueue_assoc_transport_key_for_ieee(
                                         *device_ieee,
                                         *assigned_short,
                                         tk,
@@ -2801,6 +2844,8 @@ impl<N: NvStore> ZigbeeNcp<N> {
     }
 
     pub(crate) fn register_device_addr_synced(&mut self, ext_addr: [u8; 8], short_addr: u16) {
+        let ieee = u64::from_le_bytes(ext_addr);
+        let mut invalidated: Vec<u16> = Vec::new();
         if let Some(host) = self.host.as_ref() {
             while let Some(stale) = self
                 .server
@@ -2810,9 +2855,58 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 .find(|&existing| existing != short_addr && host.short_to_ieee(existing).is_none())
             {
                 self.server.remove_assoc_short_addr(stale);
+                if !invalidated.contains(&stale) {
+                    invalidated.push(stale);
+                }
+            }
+            for members in self.group_members.values() {
+                for &m in members {
+                    if m != short_addr
+                        && host.short_to_ieee(m).is_none()
+                        && !invalidated.contains(&m)
+                    {
+                        invalidated.push(m);
+                    }
+                }
+            }
+            for members in self.non_ep1_group_members.values() {
+                for &(m, _) in members {
+                    if m != short_addr
+                        && host.short_to_ieee(m).is_none()
+                        && !invalidated.contains(&m)
+                    {
+                        invalidated.push(m);
+                    }
+                }
             }
         }
+        if let Some((&old_short, _)) = self
+            .group_member_ieee
+            .iter()
+            .find(|&(&s, &e)| e == ieee && s != short_addr)
+        {
+            if !invalidated.contains(&old_short) {
+                invalidated.push(old_short);
+            }
+        }
+        if let Some(&prev_ieee) = self.group_member_ieee.get(&short_addr) {
+            if prev_ieee != ieee && !invalidated.contains(&short_addr) {
+                invalidated.push(short_addr);
+            }
+        }
+        let before_first = self.server.assoc_devices().first().copied();
         self.server.register_device_addr(ext_addr, short_addr);
+        if let Some(evicted) = before_first {
+            if evicted != short_addr
+                && !self.server.assoc_devices().contains(&evicted)
+                && !invalidated.contains(&evicted)
+            {
+                invalidated.push(evicted);
+            }
+        }
+        for stale in invalidated {
+            self.remove_from_all_groups(stale);
+        }
     }
 
     fn alloc_spinel_tid(&mut self) -> u8 {
@@ -2975,7 +3069,7 @@ fn sync_group_to_host(
     };
     if non_ep1_group_members
         .get(&group_id)
-        .is_some_and(|v| !v.is_empty())
+        .is_some_and(|v| v.iter().any(|&(m, _)| host.short_to_ieee(m).is_some()))
     {
         host.register_group(group_id, core::iter::empty());
     } else {
@@ -2983,7 +3077,12 @@ fn sync_group_to_host(
             .get(&group_id)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        host.register_group(group_id, members.iter().copied());
+        let valid: Vec<u16> = members
+            .iter()
+            .copied()
+            .filter(|&m| host.short_to_ieee(m).is_some())
+            .collect();
+        host.register_group(group_id, valid);
     }
 }
 

@@ -562,6 +562,9 @@ fn zdo_leave_ind_rejoin_preserves_groups_and_non_rejoin_removes_them() {
     ncp.host_mut()
         .unwrap()
         .import_backup_device(dev_short, dev_ieee, None);
+    ncp.host_mut()
+        .unwrap()
+        .import_backup_device(0x3457, 0x0015_8D00_1234_5679, None);
     ncp.register_group(0x0004, [dev_short, 0x3457]);
 
     // 1. Leave with rejoin=true -> ZDO_LEAVE_IND has rejoin=1 and group membership is preserved.

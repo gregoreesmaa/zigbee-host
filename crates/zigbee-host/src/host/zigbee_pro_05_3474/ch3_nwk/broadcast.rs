@@ -71,36 +71,8 @@ impl IncomingBtt {
             .iter()
             .filter(|e| e.src_addr == src_addr)
             .count();
-        if src_count >= MAX_INCOMING_BTT_PER_SRC {
-            if let Some(oldest_idx) = self
-                .entries
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| e.src_addr == src_addr)
-                .min_by_key(|(idx, e)| (e.inserted_at_us, *idx))
-                .map(|(idx, _)| idx)
-            {
-                self.entries.remove(oldest_idx);
-            }
-        } else if self.entries.len() >= MAX_INCOMING_BTT_ENTRIES {
-            let mut over_quota_idx: Option<(usize, u64)> = None;
-            for (idx, e) in self.entries.iter().enumerate() {
-                let c = self
-                    .entries
-                    .iter()
-                    .filter(|other| other.src_addr == e.src_addr)
-                    .count();
-                if c > MAX_INCOMING_BTT_PER_SRC
-                    && over_quota_idx.is_none_or(|(_, ts)| e.inserted_at_us < ts)
-                {
-                    over_quota_idx = Some((idx, e.inserted_at_us));
-                }
-            }
-            if let Some((idx, _)) = over_quota_idx {
-                self.entries.remove(idx);
-            } else {
-                return false;
-            }
+        if src_count >= MAX_INCOMING_BTT_PER_SRC || self.entries.len() >= MAX_INCOMING_BTT_ENTRIES {
+            return false;
         }
         self.entries.push(IncomingBttEntry {
             src_addr,

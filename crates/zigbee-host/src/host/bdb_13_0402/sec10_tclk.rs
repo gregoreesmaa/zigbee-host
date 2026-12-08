@@ -845,6 +845,7 @@ impl ZigbeeHost {
     /// Dispatch an incoming APS `Request-Key` (`0x08`) command for BDB TCLK exchange
     /// (`13-0402-13` §10.3.2).
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::host) fn handle_aps_request_key_cmd(
         &mut self,
         nwk_header: &NwkHeader,
@@ -852,6 +853,7 @@ impl ZigbeeHost {
         cmd_payload: &[u8],
         aps_originator_ieee: u64,
         use_initial_join_key: bool,
+        was_relayed: bool,
         now_us: u64,
     ) -> Result<(HostEvent, Option<RxApsMeta>), HostError> {
         let src_addr = nwk_header.src_addr;
@@ -930,8 +932,13 @@ impl ZigbeeHost {
                 {
                     if pjt.device_short == src_addr {
                         if pjt.parent_short == COORDINATOR_SHORT_ADDR {
-                            self.source_routes.remove(src_addr);
-                        } else {
+                            if !was_relayed {
+                                self.source_routes.remove(src_addr);
+                            }
+                        } else if was_relayed
+                            && (!use_initial_join_key
+                                || self.source_routes.get_relays(src_addr).is_none())
+                        {
                             self.pending_rejoin_sleepy.remove(&aps_originator_ieee);
                             self.seed_fallback_source_route_from_parent(
                                 pjt.parent_short,
@@ -1088,6 +1095,7 @@ impl ZigbeeHost {
                             && now_us.saturating_sub(entry.ts_us)
                                 <= crate::host::PENDING_TC_REJOIN_FC_RESET_TTL_US
                     })
+                    && was_relayed
                 {
                     if let Some(rec) = self.ensure_device_entry_mut(verify.src_ieee) {
                         rec.incoming_nwk_fc = 0;
