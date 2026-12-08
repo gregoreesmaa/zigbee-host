@@ -14,7 +14,7 @@ crate-type = ["staticlib"]
 
 [dependencies]
 ieee802154-core = { path = "../../crates/ieee802154-core", features = ["small-crc"] }
-zigbee-ncp = { path = "../../crates/zigbee-ncp", default-features = false, features = ["ffi"] }
+zigbee-ncp = { path = "../../crates/zigbee-ncp", default-features = false, features = ["ffi", "small-crc"] }
 
 [profile.release]
 opt-level = "z"

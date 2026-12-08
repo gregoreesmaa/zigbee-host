@@ -237,7 +237,13 @@ impl ZigbeeHost {
                             && (aps.security || self.pending_tclk_keys.contains_key(&auth_src_ieee))
                     });
                 let is_read_only_node_desc_req = pending_reset_valid
-                    && self.is_permit_join_open(now_us)
+                    && (self.is_permit_join_open(now_us)
+                        || self
+                            .pending_join_timeouts
+                            .get(&auth_src_ieee)
+                            .is_some_and(|p| {
+                                now_us < p.deadline_us && p.device_short == nwk_header.src_addr
+                            }))
                     && nwk_header.frame_ctrl.frame_type == NwkFrameType::Data
                     && nwk_header.dst_addr == COORDINATOR_SHORT_ADDR
                     && ApsHeader::parse(nwk_payload).is_ok_and(|(aps, _)| {
@@ -299,6 +305,17 @@ impl ZigbeeHost {
         }
 
         let src_addr = nwk_header.src_addr;
+
+        // S11-1: If an authenticated multi-hop NWK-secured frame (strict FC check passed) arrives
+        // addressed to the coordinator, clear any stale `pending_rejoin_sleepy` marker so an
+        // active multi-hop device self-heals immediately.
+        if deferred_nwk_fc.is_none()
+            && nwk_header.dst_addr == COORDINATOR_SHORT_ADDR
+            && mac.prefix.src_addr != Addr::Short(src_addr)
+            && mac.prefix.src_addr != Addr::Extended(auth_src_ieee)
+        {
+            self.pending_rejoin_sleepy.remove(&auth_src_ieee);
+        }
 
         // Zigbee PRO `05-3474-23` §3.3.1.1.8 (p. 291) & §3.6.2.2 (p. 373):
         // A 1-hop NWK frame with `end_device_initiator == true` (FCF bit 13) from a short address
@@ -942,7 +959,9 @@ impl ZigbeeHost {
             || (status == MAC_ASSOC_STATUS_SUCCESS
                 && self.is_sleepy_direct_neighbor(assigned_short));
         if sleepy_rejoin {
-            if !self.end_device_children.contains(&device_ieee)
+            if !(!permit_open && is_known)
+                && self.source_routes.get_relays(assigned_short).is_none()
+                && !self.end_device_children.contains(&device_ieee)
                 && !self
                     .neighbors
                     .get(assigned_short)

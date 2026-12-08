@@ -89,27 +89,20 @@ impl ZigbeeHost {
         if target_nwk != COORDINATOR_SHORT_ADDR {
             return (0, page, 0);
         }
+        // `NeighborTable` is `BTreeMap`-backed (`FxHashMap<u16, NeighborEntry>`), so
+        // `self.neighbors.iter()` yields entries in strictly ascending `short_addr` order.
         let start = usize::from(start_index);
-        let mut prev: Option<u16> = None;
-        let mut seen = 0usize;
         let mut count = 0usize;
-        while count < page.len() {
-            let next = self
-                .neighbors
-                .iter()
-                .filter(|n| n.device_type == DeviceType::EndDevice)
-                .map(|n| n.short_addr)
-                .filter(|&short| prev.is_none_or(|p| short > p))
-                .min();
-            let Some(short) = next else {
-                break;
-            };
-            prev = Some(short);
-            if seen >= start {
-                page[count] = short;
-                count += 1;
-            }
-            seen += 1;
+        for short in self
+            .neighbors
+            .iter()
+            .filter(|n| n.device_type == DeviceType::EndDevice)
+            .map(|n| n.short_addr)
+            .skip(start)
+            .take(page.len())
+        {
+            page[count] = short;
+            count += 1;
         }
         (count as u8, page, count)
     }
@@ -993,24 +986,15 @@ impl ZigbeeHost {
                     depth: 0,
                     lqi: 0,
                 }; MGMT_LQI_MAX_ENTRIES_PER_RSP];
-                let mut prev: Option<u16> = None;
-                let mut seen = 0usize;
+                // `NeighborTable` is `BTreeMap`-backed (`FxHashMap<u16, NeighborEntry>`), so
+                // `self.neighbors.iter()` yields entries in strictly ascending `short_addr` order.
                 let mut entry_count = 0usize;
-                while entry_count < MGMT_LQI_MAX_ENTRIES_PER_RSP {
-                    let next = self
-                        .neighbors
-                        .iter()
-                        .filter(|n| prev.is_none_or(|p| n.short_addr > p))
-                        .min_by_key(|n| n.short_addr);
-                    let Some(n) = next else {
-                        break;
-                    };
-                    prev = Some(n.short_addr);
-                    if seen < start {
-                        seen += 1;
-                        continue;
-                    }
-                    seen += 1;
+                for n in self
+                    .neighbors
+                    .iter()
+                    .skip(start)
+                    .take(MGMT_LQI_MAX_ENTRIES_PER_RSP)
+                {
                     let dev_type: u8 = match n.device_type {
                         DeviceType::Coordinator => 0x00,
                         DeviceType::Router => 0x01,

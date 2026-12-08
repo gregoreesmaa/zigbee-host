@@ -284,6 +284,7 @@ fn orphan_guard_exempts_ed_timeout_req_and_pending_rejoin_sleepy() {
     let sed2_short = 0x2202u16;
     let sed2_ieee = 0x0015_8D00_AA01_0002u64;
     host.import_backup_device(sed2_short, sed2_ieee, Some(CUSTOM_TCLK));
+    host.permit_join(60, 2_000_000);
     let rejoin2 =
         build_unsecured_rejoin_rx(sed2_short, sed2_short, COORD_SHORT, sed2_ieee, 0x80, 3);
     host.handle_spinel_rx(&rejoin2, 2_000_000).unwrap();

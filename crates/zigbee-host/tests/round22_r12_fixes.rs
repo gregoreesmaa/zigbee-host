@@ -559,16 +559,18 @@ fn s12_1_pending_rejoin_sleepy_routes_indirectly_and_skips_stale_source_route() 
     host.handle_spinel_rx(&rr_rx, 500_000).unwrap();
     assert!(host.source_routes().get(sed_short).is_some());
 
-    // 1. Unsecured TC Rejoin with RFD sleepy cap (0x80) arms `pending_rejoin_sleepy`.
-    let rejoin_rx = build_unsecured_rejoin_rx(sed_short, sed_ieee, 0x80, 1);
-    let ev = host.handle_spinel_rx(&rejoin_rx, 1_000_000).unwrap();
+    // 1. Direct factory-reset SED MAC Association Request with RFD sleepy cap (0x80) while
+    //    Permit-Join is open arms `pending_rejoin_sleepy` even when a stale source route exists
+    //    (preserving R11 S12-1 while R13 S11-1 blocks closed-PJ / source-routed unsecured Rejoin spoofs).
+    host.permit_join(60, 1_000_000);
+    let assoc_rx = build_mac_assoc_request(sed_ieee, 0x80, 1);
+    let ev = host.handle_spinel_rx(&assoc_rx, 1_000_000).unwrap();
     assert_eq!(
         ev,
-        HostEvent::RejoinResponded {
+        HostEvent::AssociationResponded {
             device_ieee: sed_ieee,
             assigned_short: sed_short,
             status: MAC_ASSOC_STATUS_SUCCESS,
-            secured: false,
         }
     );
     assert!(host.is_sleepy_reply_target(sed_short, 1_000_000));
@@ -681,11 +683,9 @@ fn s11_1_ffd_not_sleepy_and_verify_key_enforces_ttl_direct_hop_and_child_cap() {
     let old_tclk = [0x44u8; 16];
     let new_tclk = [0x55u8; 16];
     host_exp.import_backup_device(sed_short, sed_ieee, Some(old_tclk));
+    host_exp.permit_join(60, 1_000_000);
     host_exp
-        .handle_spinel_rx(
-            &build_unsecured_rejoin_rx(sed_short, sed_ieee, 0x80, 1),
-            1_000_000,
-        )
+        .handle_spinel_rx(&build_mac_assoc_request(sed_ieee, 0x80, 1), 1_000_000)
         .unwrap();
     let _ = host_exp.tick(1_000_000);
     host_exp.register_pending_tclk(sed_ieee, new_tclk);
@@ -714,7 +714,7 @@ fn s11_1_ffd_not_sleepy_and_verify_key_enforces_ttl_direct_hop_and_child_cap() {
                 1,
                 &rk_aps,
             ),
-            2_000_000,
+            32_000_000,
         )
         .unwrap();
     // Send Verify-Key at 35_000_000 (> 30s after hint at 1_000_000).
@@ -771,6 +771,7 @@ fn s11_1_ffd_not_sleepy_and_verify_key_enforces_ttl_direct_hop_and_child_cap() {
         ..ZigbeeHostConfig::new(PAN_ID, COORD_IEEE, NWK_KEY, CHANNEL)
     });
     host_full.import_backup_device(sed_short, sed_ieee, Some(old_tclk));
+    host_full.permit_join(60, 1_000_000);
     host_full
         .handle_spinel_rx(
             &build_unsecured_rejoin_rx(sed_short, sed_ieee, 0x80, 1),
@@ -778,7 +779,6 @@ fn s11_1_ffd_not_sleepy_and_verify_key_enforces_ttl_direct_hop_and_child_cap() {
         )
         .unwrap();
     // Now fill the 1 child slot with `other_ieee`.
-    host_full.permit_join(60, 1_100_000);
     host_full
         .handle_spinel_rx(&build_mac_assoc_request(other_ieee, 0x80, 2), 1_200_000)
         .unwrap();

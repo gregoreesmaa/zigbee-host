@@ -13,6 +13,7 @@ description = "Pure-Rust no_std+alloc Zigbee PRO Coordinator Host speaking OpenT
 
 [features]
 default = []
+small-crc = ["ieee802154-core/small-crc"]
 std = []
 
 [dependencies]

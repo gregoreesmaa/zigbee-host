@@ -579,12 +579,15 @@ impl ZigbeeHost {
         // - StandardKeyType == 0x04 (Trust Center Link Key) -> verify hash or 0xAD SECURITY_FAIL
         let (mut verified, promote_pending, mut confirm_status) = match cmd.key_type {
             REQUEST_KEY_TYPE_TC_LINK_KEY => {
-                let (candidate, is_pending) =
-                    if let Some((_, _, pending)) = self.pending_tclk_keys.get(&cmd.src_ieee) {
-                        (Some(&**pending), true)
-                    } else {
-                        (self.device_custom_link_key_ref(cmd.src_ieee), false)
-                    };
+                let (candidate, is_pending) = if let Some((_, _, pending)) = self
+                    .pending_tclk_keys
+                    .get(&cmd.src_ieee)
+                    .filter(|(_, expires_at_us, _)| *expires_at_us == 0 || now_us < *expires_at_us)
+                {
+                    (Some(&**pending), true)
+                } else {
+                    (self.device_custom_link_key_ref(cmd.src_ieee), false)
+                };
                 if let Some(tclk) = candidate {
                     let expected = Zeroizing::new(derive_key_verify_hash(tclk));
                     let ok = bool::from(expected.ct_eq(&cmd.initiator_hash));
@@ -766,7 +769,8 @@ impl ZigbeeHost {
                     || (!self.is_permit_join_open(now_us)
                         && !self
                             .pending_join_timeouts
-                            .contains_key(&aps_originator_ieee))
+                            .get(&aps_originator_ieee)
+                            .is_some_and(|p| now_us < p.deadline_us))
                 {
                     return Err(HostError::ApsZcl(ApsZclError::SecurityNotEnabled));
                 }
@@ -781,7 +785,8 @@ impl ZigbeeHost {
                 if !self.is_permit_join_open(now_us)
                     && !self
                         .pending_join_timeouts
-                        .contains_key(&aps_originator_ieee)
+                        .get(&aps_originator_ieee)
+                        .is_some_and(|p| now_us < p.deadline_us)
                 {
                     return Err(HostError::ApsZcl(ApsZclError::SecurityNotEnabled));
                 }

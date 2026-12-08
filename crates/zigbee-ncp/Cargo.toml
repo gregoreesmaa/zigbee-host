@@ -17,6 +17,7 @@ crate-type = ["rlib"]
 default = ["ffi", "ffi-nv-fallback"]
 ffi = []
 ffi-nv-fallback = []
+small-crc = ["zigbee-host/small-crc", "ieee802154-core/small-crc"]
 std = ["dep:ctrlc"]
 
 [[bin]]

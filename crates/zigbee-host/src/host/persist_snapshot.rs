@@ -187,18 +187,14 @@ impl ZigbeeHost {
 
     /// Iterate over all known `(short_addr, ieee, verified_tclk)` device entries for backup
     /// export (e.g., Z-Stack `EX_ADDRMGR` / `EX_TCLK_TABLE` overlay), sorted by `ieee_addr`
-    /// so cross-table indices remain stable across `FxHashMap` resizes.
+    /// (`self.devices` is `BTreeMap`-backed, so iteration is strictly ascending by IEEE).
     pub fn export_device_entries(
         &self,
     ) -> impl Iterator<Item = (u16, u64, Option<&[u8; 16]>)> + '_ {
-        let entries: Vec<(u16, u64, Option<&[u8; 16]>)> = self
-            .devices
+        self.devices
             .iter()
             .filter(|(_, rec)| rec.short_opt().is_some() || rec.link_key.is_some())
             .map(|(&ieee, rec)| (rec.short_addr, ieee, rec.link_key.as_ref()))
-            .collect();
-        debug_assert!(entries.windows(2).all(|w| w[0].1 < w[1].1));
-        entries.into_iter()
     }
 
     /// Export the `index`-th live direct end-device child `(short_addr, addr_mgr_idx, rx_on_when_idle)`

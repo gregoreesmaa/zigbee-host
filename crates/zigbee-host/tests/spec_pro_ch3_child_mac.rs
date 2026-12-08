@@ -543,7 +543,9 @@ fn unsecured_tc_rejoin_sed_restores_child_state_on_device_annce() {
     assert!(!host.is_sleepy_direct_neighbor(sed_short));
     assert!(host.neighbors().get(sed_short).is_none());
 
-    // 1. Unsecured TC Rejoin Request with rx_on_when_idle = false (0b1000_0000).
+    // 1. Unsecured TC Rejoin Request with rx_on_when_idle = false (0b1000_0000) while Permit-Join
+    //    is open (R13 S11-1 blocks closed-PJ unauthenticated `pending_rejoin_sleepy` poisoning).
+    host.permit_join(60, 100_000);
     let rejoin_rx = build_unsecured_rejoin_rx(sed_short, sed_short, sed_ieee, 0b1000_0000, 1);
     assert_eq!(
         host.handle_spinel_rx(&rejoin_rx, 100_000).unwrap(),

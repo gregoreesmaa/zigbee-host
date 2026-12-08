@@ -1500,6 +1500,42 @@ impl StormShaper {
     #[inline]
     pub fn enqueue_light_on_off(&mut self, short_addr: u16, on: bool, now_us: u64) -> bool {
         let fresh_match = self.is_fresh_state_match(short_addr, on, now_us);
+        if !fresh_match && !self.member_to_groups.contains_key(&short_addr) {
+            // Ungrouped lights can never coalesce into an APS Groupcast: bypass the
+            // 100 ms coalesce window and enqueue directly to the paced unicast queue.
+            // Enqueue FIRST so a rejected/full unicast queue does not cancel previously
+            // queued Level/Color unicasts. `enqueue_unicast` already supersedes any
+            // in-flight/queued OnOff unicast and cancels pending verifications for
+            // `short_addr` in a single pass.
+            let tsn = self.alloc_zcl_tsn();
+            let cmd = if on { OnOffCmd::On } else { OnOffCmd::Off };
+            let zcl = build_zcl_on_off(tsn, cmd);
+            let enqueued = self.enqueue_unicast(short_addr, 1, 1, CLUSTER_ON_OFF, PROFILE_HA, zcl);
+            if enqueued {
+                if !on {
+                    if !self.pending_zcl.is_empty() {
+                        let before = self.pending_zcl.len();
+                        self.pending_zcl.retain(|(addr, _, _)| *addr != short_addr);
+                        self.stats.deduped_commands += (before - self.pending_zcl.len()) as u64;
+                    }
+                    self.cancel_level_color_unicasts(short_addr);
+                } else {
+                    if !self.pending_zcl.is_empty() {
+                        let before = self.pending_zcl.len();
+                        self.pending_zcl.retain(|(addr, _, cmd)| {
+                            !(*addr == short_addr
+                                && cmd.cluster_id == CLUSTER_LEVEL_CONTROL
+                                && cmd.cmd_id == ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF
+                                && cmd.payload_len >= 1
+                                && cmd.payload[0] == 0)
+                        });
+                        self.stats.deduped_commands += (before - self.pending_zcl.len()) as u64;
+                    }
+                    self.cancel_move_to_level_with_on_off_zero_unicasts(short_addr);
+                }
+            }
+            return enqueued;
+        }
         if !on {
             if !self.pending_zcl.is_empty() {
                 let before = self.pending_zcl.len();
@@ -1532,16 +1568,6 @@ impl StormShaper {
             }
             self.stats.deduped_commands += 1;
             return false;
-        }
-        if !self.member_to_groups.contains_key(&short_addr) {
-            // Ungrouped lights can never coalesce into an APS Groupcast: bypass the
-            // 100 ms coalesce window and enqueue directly to the paced unicast queue.
-            // `enqueue_unicast` already supersedes any in-flight/queued OnOff unicast
-            // and cancels pending verifications for `short_addr` in a single pass.
-            let tsn = self.alloc_zcl_tsn();
-            let cmd = if on { OnOffCmd::On } else { OnOffCmd::Off };
-            let zcl = build_zcl_on_off(tsn, cmd);
-            return self.enqueue_unicast(short_addr, 1, 1, CLUSTER_ON_OFF, PROFILE_HA, zcl);
         }
         self.cancel_on_off_unicasts(short_addr);
         self.cancel_pending_verifications_for(short_addr, |_| true);
@@ -1596,6 +1622,31 @@ impl StormShaper {
         cmd: CoalescedZclCmd,
         now_us: u64,
     ) -> bool {
+        if !self.member_to_groups.contains_key(&short_addr) {
+            let zcl = self.encode_coalesced_zcl(&cmd);
+            let enqueued =
+                self.enqueue_unicast(short_addr, 1, src_ep, cmd.cluster_id, PROFILE_HA, zcl);
+            if enqueued {
+                self.invalidate_state_for_level_with_on_off(short_addr, &cmd);
+                if cmd.cluster_id == CLUSTER_LEVEL_CONTROL
+                    && cmd.cmd_id == ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF
+                    && cmd.payload_len >= 1
+                {
+                    if cmd.payload[0] > 0 {
+                        if self.pending_on_off.remove_if_off(short_addr) {
+                            self.stats.deduped_commands += 1;
+                        }
+                        self.cancel_on_off_unicasts_matching(short_addr, |c| {
+                            matches!(c, 0x00 | 0x40)
+                        });
+                    } else {
+                        self.pending_on_off.remove(short_addr);
+                        self.cancel_on_off_unicasts_matching(short_addr, |c| c == 0x01);
+                    }
+                }
+            }
+            return enqueued;
+        }
         self.invalidate_state_for_level_with_on_off(short_addr, &cmd);
         if cmd.cluster_id == CLUSTER_LEVEL_CONTROL
             && cmd.cmd_id == ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF
@@ -1610,10 +1661,6 @@ impl StormShaper {
                 self.pending_on_off.remove(short_addr);
                 self.cancel_on_off_unicasts_matching(short_addr, |c| c == 0x01);
             }
-        }
-        if !self.member_to_groups.contains_key(&short_addr) {
-            let zcl = self.encode_coalesced_zcl(&cmd);
-            return self.enqueue_unicast(short_addr, 1, src_ep, cmd.cluster_id, PROFILE_HA, zcl);
         }
         // Supersede any stale in-flight or queued unicast for the same (short_addr, ep=1, cluster)
         // whose command axis is superseded by `cmd` (preserving orthogonal Hue vs Saturation).
@@ -3448,8 +3495,11 @@ impl StormShaper {
 
             let pick_bq = match (pg_eligible, bq_eligible) {
                 (Some(pi), Some(bi)) => {
-                    class_rank(self.broadcast_queue[bi].class)
-                        < class_rank(self.pending_groupcasts[pi].class)
+                    let bq_rank = class_rank(self.broadcast_queue[bi].class);
+                    let pg_rank = class_rank(self.pending_groupcasts[pi].class);
+                    bq_rank < pg_rank
+                        || (bq_rank == pg_rank
+                            && self.broadcast_queue[bi].seq < self.pending_groupcasts[pi].seq)
                 }
                 (None, Some(_)) => true,
                 _ => false,

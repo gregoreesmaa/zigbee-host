@@ -161,8 +161,9 @@ impl ZigbeeHost {
                 Ok((fc, len)) => (fc, len, false, false),
                 Err(err) => {
                     let pending_res = if let Some((_, _, pending_key)) =
-                        self.pending_tclk_keys.get(&aps_originator_ieee)
-                    {
+                        self.pending_tclk_keys.get(&aps_originator_ieee).filter(
+                            |(_, expires_at_us, _)| *expires_at_us == 0 || now_us < *expires_at_us,
+                        ) {
                         let pending_cipher = Aes128::new(pending_key);
                         Some(decrypt_aps_command_payload_with_cipher_into(
                             nwk_payload,
