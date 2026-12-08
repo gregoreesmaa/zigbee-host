@@ -1478,16 +1478,19 @@ impl ZigbeeHost {
                     continue;
                 }
                 let aps_bytes = self.pending_tclk_cmd_retries[ck_idx].aps_bytes.clone();
-                self.pending_tclk_cmd_retries[ck_idx].retries_left = self.pending_tclk_cmd_retries
-                    [ck_idx]
+                let retries_left = self.pending_tclk_cmd_retries[ck_idx]
                     .retries_left
                     .saturating_sub(1);
-                if self.pending_tclk_cmd_retries[ck_idx].retries_left == 0 {
+                self.pending_tclk_cmd_retries[ck_idx].retries_left = retries_left;
+                if retries_left == 0 {
                     self.pending_tclk_cmd_retries.remove(ck_idx);
                 } else {
                     self.pending_tclk_cmd_retries[ck_idx].next_retry_us =
                         now_us.saturating_add(TCLK_CMD_RETRY_INTERVAL_US);
                     ck_idx += 1;
+                }
+                if retries_left <= TCLK_CMD_MAX_RETRIES.saturating_sub(2) {
+                    self.source_routes.failover(src_short);
                 }
                 if let Ok(frame) = self.build_encrypted_nwk_data_spinel(src_short, true, &aps_bytes)
                 {
@@ -1598,7 +1601,12 @@ impl ZigbeeHost {
                             }
                             emit(&spinel_buf[..len]);
                         }
-                        Err(HostError::Frame(FrameError::BufferTooSmall)) => {
+                        Err(
+                            HostError::Frame(FrameError::BufferTooSmall)
+                            | HostError::Nwk(
+                                NwkError::BufferTooSmall | NwkError::FrameCounterExhausted,
+                            ),
+                        ) => {
                             self.shaper.abort_in_flight(dst_addr, aps_counter);
                             self.record_aps_tx_failure(dst_addr, aps_counter);
                         }

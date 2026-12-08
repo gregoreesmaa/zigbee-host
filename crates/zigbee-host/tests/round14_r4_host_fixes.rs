@@ -591,11 +591,11 @@ fn r4_s11_2_tc_rejoin_fc_reset_requires_key_proof() {
         4,
         &verify_aps,
     );
+    // Round 11 S11-1: an APS-unsecured Verify-Key with stale NWK FC is immediately rejected
+    // with ReplayDetected when no pending TCLK is staged.
     assert_eq!(
-        host.handle_spinel_rx(&rx_verify, 4_000_000).unwrap(),
-        HostEvent::TclkVerified {
-            device_ieee: dev_ieee
-        }
+        host.handle_spinel_rx(&rx_verify, 4_000_000),
+        Err(HostError::Nwk(NwkError::ReplayDetected))
     );
 
     // Subsequent Data frame with NWK FC = 3 is STILL rejected because NWK FC was not re-anchored.

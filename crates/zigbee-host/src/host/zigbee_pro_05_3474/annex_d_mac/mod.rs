@@ -175,6 +175,9 @@ impl ZigbeeHost {
                                 // so a legitimate factory-reset device can still complete TCLK
                                 // re-pairing after permit-join closes (S12-3).
                                 self.record_pending_tc_rejoin_fc_reset(device_ieee, now_us);
+                                if !is_ffd && (capability & (1 << 3)) == 0 {
+                                    self.record_pending_rejoin_sleepy(device_ieee, now_us);
+                                }
                             } else {
                                 self.source_routes.remove(short_addr);
                                 self.aps_dup_table.remove_src(short_addr);

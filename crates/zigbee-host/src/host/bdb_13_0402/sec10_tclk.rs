@@ -26,7 +26,7 @@ use crate::host::{
     MAX_PENDING_TCLK, MAX_PENDING_TCLK_CMD_RETRIES, TCLK_CMD_MAX_RETRIES,
     TCLK_CMD_RETRY_INTERVAL_US,
 };
-use crate::nwk::{build_leave_cmd, LeaveCmd, NwkHeader, ZigbeeKeyType};
+use crate::nwk::{build_leave_cmd, DeviceType, LeaveCmd, NeighborEntry, NwkHeader, ZigbeeKeyType};
 
 pub(in crate::host) const TCLK_CIPHER_CACHE_CAP: usize = 4;
 /// Capacity of the compact TCLK / join / APS-command diagnostic ring buffer.
@@ -646,12 +646,45 @@ impl ZigbeeHost {
                     if !blocked_by_tclk_collision {
                         self.handle_direct_child_roamed(pjt.parent_short, src_short, cmd.src_ieee);
                         self.bind_short_to_ieee(src_short, cmd.src_ieee);
-                        self.seed_fallback_source_route_from_parent(
-                            pjt.parent_short,
-                            src_short,
-                            now_us,
-                        );
+                        if pjt.parent_short == COORDINATOR_SHORT_ADDR {
+                            self.source_routes.remove(src_short);
+                        } else {
+                            self.seed_fallback_source_route_from_parent(
+                                pjt.parent_short,
+                                src_short,
+                                now_us,
+                            );
+                        }
                     }
+                }
+            }
+            if self.pending_rejoin_sleepy.remove(&cmd.src_ieee).is_some()
+                && pending_join.is_none_or(|pjt| pjt.parent_short == COORDINATOR_SHORT_ADDR)
+                && src_short != COORDINATOR_SHORT_ADDR
+                && src_short < 0xFFF8
+            {
+                let mut child_state_changed = false;
+                if self.config.max_end_device_children > 0
+                    && (self.end_device_children.contains(&cmd.src_ieee)
+                        || self.end_device_children.len()
+                            < usize::from(self.config.max_end_device_children))
+                {
+                    child_state_changed |= self.add_end_device_child(cmd.src_ieee);
+                    self.child_keepalive_received.insert(cmd.src_ieee);
+                }
+                child_state_changed |= self.set_neighbor_rx_on_when_idle(src_short, false);
+                self.upsert_neighbor(NeighborEntry {
+                    short_addr: src_short,
+                    ext_addr: Some(cmd.src_ieee),
+                    device_type: DeviceType::EndDevice,
+                    incoming_cost: 1,
+                    outgoing_cost: 1,
+                    age: 0,
+                    lqi: 255,
+                    last_seen_us: now_us,
+                });
+                if child_state_changed {
+                    self.addr_table_dirty = true;
                 }
             }
         }
@@ -773,11 +806,15 @@ impl ZigbeeHost {
                     .copied()
                 {
                     if pjt.device_short == src_addr {
-                        self.seed_fallback_source_route_from_parent(
-                            pjt.parent_short,
-                            src_addr,
-                            now_us,
-                        );
+                        if pjt.parent_short == COORDINATOR_SHORT_ADDR {
+                            self.source_routes.remove(src_addr);
+                        } else {
+                            self.seed_fallback_source_route_from_parent(
+                                pjt.parent_short,
+                                src_addr,
+                                now_us,
+                            );
+                        }
                     }
                 }
             }

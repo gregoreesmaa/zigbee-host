@@ -230,8 +230,10 @@ impl ZigbeeHost {
                 let is_candidate_aps_cmd = pending_reset_valid
                     && nwk_header.frame_ctrl.frame_type == NwkFrameType::Data
                     && nwk_header.dst_addr == COORDINATOR_SHORT_ADDR
-                    && ApsHeader::parse(nwk_payload)
-                        .is_ok_and(|(aps, _)| aps.frame_type == ApsFrameType::Command);
+                    && ApsHeader::parse(nwk_payload).is_ok_and(|(aps, _)| {
+                        aps.frame_type == ApsFrameType::Command
+                            && (aps.security || self.pending_tclk_keys.contains_key(&auth_src_ieee))
+                    });
                 let is_read_only_node_desc_req = pending_reset_valid
                     && self.is_permit_join_open(now_us)
                     && nwk_header.frame_ctrl.frame_type == NwkFrameType::Data
