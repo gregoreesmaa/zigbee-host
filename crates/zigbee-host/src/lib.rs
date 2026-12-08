@@ -4152,6 +4152,7 @@ mod tests {
 
         let router_short = 0x2222u16;
         let router_ieee = 0x0015_8D00_AAAA_2222u64;
+        host.import_backup_device(router_short, router_ieee, None);
         let spoof_short = 0x7777u16;
         let spoof_ieee = 0x0015_8D00_DEAD_0001u64;
 
@@ -5943,7 +5944,8 @@ mod tests {
         );
         host.handle_spinel_rx(&annce_rx, 1_000).unwrap();
 
-        // 1. Unencrypted Update-Device(DeviceLeft) from an unprovisioned attacker IEEE MUST be rejected!
+        // 1. Unencrypted Update-Device(DeviceLeft) from a known unprovisioned-TCLK router MUST be rejected!
+        host.import_backup_device(attacker_short, attacker_ieee, None);
         let fake_left = UpdateDeviceCommand {
             device_ieee: victim_ieee,
             device_short: victim_short,
@@ -7175,6 +7177,7 @@ mod tests {
 
         let attacker_short = 0x6601u16;
         let attacker_ieee = 0x0015_8D00_BAD0_0001u64;
+        host.import_backup_device(attacker_short, attacker_ieee, None);
         let victim_short = 0x4401u16;
         let victim_ieee = 0x0015_8D00_AAAA_4401u64;
         let victim_tclk = [0x33u8; 16];
@@ -18084,6 +18087,7 @@ mod tests {
         let dev_ieee = 0x0015_8D00_0904_0001u64;
         let router_short = 0x2001u16;
         let router_ieee = 0x0015_8D00_0904_0002u64;
+        host.import_backup_device(router_short, router_ieee, None);
 
         assert!(host.enqueue_unicast(
             dev_short,

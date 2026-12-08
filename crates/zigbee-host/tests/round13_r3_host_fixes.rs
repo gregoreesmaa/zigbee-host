@@ -1311,6 +1311,7 @@ fn test_diag_dev_leave_ring_dedup() {
     for i in 0u16..5 {
         let router_short = 0x2000 + i;
         let router_ieee = 0x0015_8D00_9999_0000 + u64::from(i);
+        host.import_backup_device(router_short, router_ieee, None);
         let aps_cmd = encrypt_aps_cmd(
             10 + i as u8,
             1,

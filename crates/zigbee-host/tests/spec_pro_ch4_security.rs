@@ -406,6 +406,7 @@ fn spec_4_4_9_2_update_device_from_well_known_key_router_accepted() {
     // Parent router uses well-known ZigBeeAlliance09 (NO unique TCLK provisioned).
     let router_short = 0x2001u16;
     let router_ieee = 0x0015_8D00_2001_0001u64;
+    host.import_backup_device(router_short, router_ieee, None);
 
     // 1. StandardUnsecuredJoin for an install-code child.
     let ic_child_short = 0x3001u16;
@@ -585,6 +586,7 @@ fn spec_4_7_3_trust_center_rejoin_well_known_key_policy_and_nwk_fc_reset() {
 
     let router_short = 0x2010u16;
     let router_ieee = 0x0015_8D00_2010_0001u64;
+    host.import_backup_device(router_short, router_ieee, None);
     let ha12_short = 0x4010u16;
     let ha12_ieee = 0x0015_8D00_4010_0001u64;
 
@@ -701,6 +703,7 @@ fn spec_4_7_3_trust_center_rejoin_well_known_key_policy_and_nwk_fc_reset() {
     let mut strict_cfg = ZigbeeHostConfig::new(TEST_PAN_ID, COORD_IEEE, TEST_NWK_KEY, TEST_CHANNEL);
     strict_cfg.allow_rejoins_with_well_known_key = false;
     let mut strict_host = ZigbeeHost::new(strict_cfg);
+    strict_host.import_backup_device(router_short, router_ieee, None);
     strict_host.handle_spinel_rx(&annce_rx, 1_000).unwrap();
     let _ = strict_host.tick(1_000); // Drain §3.6.6 broadcast relay of Device_annce
     strict_host.handle_spinel_rx(&tcr_rx, 2_000).unwrap();

@@ -93,21 +93,76 @@ impl ZigbeeHost {
         frames
     }
 
-    /// Build Spinel `PROP_VALUE_INSERT` frames for `MAC_SRC_MATCH_SHORT_ENTRIES` and
-    /// `MAC_SRC_MATCH_EXT_ENTRIES` (`openthread-spinel.h`) for `dst_ieee`.
-    pub(in crate::host) fn build_src_match_insert_frames(&mut self, dst_ieee: u64) -> Vec<Vec<u8>> {
-        let short_opt = self.ieee_to_short(dst_ieee);
-        let mut frames = Vec::with_capacity(usize::from(short_opt.is_some()) + 1);
-        if let Some(short_addr) = short_opt {
-            frames.push(self.encode_spinel_insert(
+    /// Push Spinel `PROP_VALUE_INSERT` frames for `MAC_SRC_MATCH_SHORT_ENTRIES` and
+    /// `MAC_SRC_MATCH_EXT_ENTRIES` directly onto `immediate_tx` without heap allocation.
+    pub(in crate::host) fn push_src_match_insert_immediate(&mut self, dst_ieee: u64) {
+        let mut buf = [0u8; 24];
+        if let Some(short_addr) = self.ieee_to_short(dst_ieee) {
+            let len = self.encode_spinel_cmd_into(
+                SpinelCmd::PropValueInsert,
                 SpinelProp::MacSrcMatchShortEntries,
                 &short_addr.to_le_bytes(),
-            ));
+                &mut buf,
+            );
+            self.push_immediate_tx_slice(&buf[..len]);
         }
-        frames.push(
-            self.encode_spinel_insert(SpinelProp::MacSrcMatchExtEntries, &dst_ieee.to_be_bytes()),
+        let len = self.encode_spinel_cmd_into(
+            SpinelCmd::PropValueInsert,
+            SpinelProp::MacSrcMatchExtEntries,
+            &dst_ieee.to_be_bytes(),
+            &mut buf,
         );
-        frames
+        self.push_immediate_tx_slice(&buf[..len]);
+    }
+
+    /// Emit Spinel `PROP_VALUE_INSERT` frames for `MAC_SRC_MATCH_SHORT_ENTRIES` and
+    /// `MAC_SRC_MATCH_EXT_ENTRIES` directly to `emit` without heap allocation.
+    pub(in crate::host) fn emit_src_match_insert(
+        &mut self,
+        dst_ieee: u64,
+        mut emit: impl FnMut(&[u8]),
+    ) {
+        let mut buf = [0u8; 24];
+        if let Some(short_addr) = self.ieee_to_short(dst_ieee) {
+            let len = self.encode_spinel_cmd_into(
+                SpinelCmd::PropValueInsert,
+                SpinelProp::MacSrcMatchShortEntries,
+                &short_addr.to_le_bytes(),
+                &mut buf,
+            );
+            emit(&buf[..len]);
+        }
+        let len = self.encode_spinel_cmd_into(
+            SpinelCmd::PropValueInsert,
+            SpinelProp::MacSrcMatchExtEntries,
+            &dst_ieee.to_be_bytes(),
+            &mut buf,
+        );
+        emit(&buf[..len]);
+    }
+
+    /// Push Spinel `PROP_VALUE_REMOVE` frames for `MAC_SRC_MATCH_SHORT_ENTRIES`,
+    /// `MAC_SRC_MATCH_EXT_ENTRIES`, and any temporary rejoin poll aliases directly onto
+    /// `immediate_tx` without heap allocation.
+    pub(in crate::host) fn push_src_match_remove_immediate(&mut self, dst_ieee: u64) {
+        let mut buf = [0u8; 24];
+        if let Some(short_addr) = self.ieee_to_short(dst_ieee) {
+            let len = self.encode_spinel_cmd_into(
+                SpinelCmd::PropValueRemove,
+                SpinelProp::MacSrcMatchShortEntries,
+                &short_addr.to_le_bytes(),
+                &mut buf,
+            );
+            self.push_immediate_tx_slice(&buf[..len]);
+        }
+        let len = self.encode_spinel_cmd_into(
+            SpinelCmd::PropValueRemove,
+            SpinelProp::MacSrcMatchExtEntries,
+            &dst_ieee.to_be_bytes(),
+            &mut buf,
+        );
+        self.push_immediate_tx_slice(&buf[..len]);
+        self.push_remove_rejoin_poll_aliases_immediate(dst_ieee);
     }
 
     /// Encode an IEEE 802.15.4 Data frame directly into a Spinel `IID 1` `PropValueSet(StreamRaw)`
@@ -231,12 +286,13 @@ impl ZigbeeHost {
         Ok(out)
     }
 
-    pub(in crate::host) fn encode_spinel_cmd(
+    pub(in crate::host) fn encode_spinel_cmd_into(
         &mut self,
         cmd: SpinelCmd,
         prop: SpinelProp,
         payload: &[u8],
-    ) -> Vec<u8> {
+        out: &mut [u8],
+    ) -> usize {
         let tid = self.alloc_spinel_tid();
         let frame = SpinelFrame {
             header: SpinelHeader::new(Iid::Zigbee, tid),
@@ -244,10 +300,20 @@ impl ZigbeeHost {
             prop: Some(prop),
             payload,
         };
-        let mut out = vec![0u8; payload.len() + 16];
-        let Ok(len) = encode_spinel_frame(&frame, &mut out) else {
+        let Ok(len) = encode_spinel_frame(&frame, out) else {
             panic!("spinel buffer sized");
         };
+        len
+    }
+
+    pub(in crate::host) fn encode_spinel_cmd(
+        &mut self,
+        cmd: SpinelCmd,
+        prop: SpinelProp,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut out = vec![0u8; payload.len() + 16];
+        let len = self.encode_spinel_cmd_into(cmd, prop, payload, &mut out);
         out.truncate(len);
         out
     }
@@ -283,5 +349,42 @@ impl ZigbeeHost {
         let t = self.spinel_tid;
         self.spinel_tid = (self.spinel_tid % 15) + 1;
         t
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::ZigbeeHostConfig;
+
+    #[test]
+    fn r15_s12_2_encode_spinel_cmd_into_matches_encode_spinel_cmd() {
+        let cfg = ZigbeeHostConfig::new(0x1A62, 0x0012_4B00_1122_3344, [0x5Au8; 16], 15);
+        let mut h1 = ZigbeeHost::new(cfg.clone());
+        let mut h2 = ZigbeeHost::new(cfg);
+
+        let cases: &[(SpinelCmd, SpinelProp, &[u8])] = &[
+            (
+                SpinelCmd::PropValueSet,
+                SpinelProp::StreamRaw,
+                &[0x61, 0x88, 0x01, 0x62, 0x1A, 0x34, 0x12, 0x00, 0x00],
+            ),
+            (
+                SpinelCmd::PropValueInsert,
+                SpinelProp::MacSrcMatchShortEntries,
+                &0x3456u16.to_le_bytes(),
+            ),
+            (
+                SpinelCmd::PropValueRemove,
+                SpinelProp::MacSrcMatchExtEntries,
+                &0x0015_8D00_1234_5678u64.to_be_bytes(),
+            ),
+        ];
+        let mut buf = [0u8; 3 + MAX_PSDU_LEN];
+        for &(cmd, prop, payload) in cases {
+            let expected = h1.encode_spinel_cmd(cmd, prop, payload);
+            let len = h2.encode_spinel_cmd_into(cmd, prop, payload, &mut buf);
+            assert_eq!(&buf[..len], expected.as_slice());
+        }
     }
 }

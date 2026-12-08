@@ -25,7 +25,7 @@ impl ZigbeeHost {
             return;
         }
         if short_addr != COORDINATOR_SHORT_ADDR && short_addr < 0xFFF8 {
-            self.bind_short_to_ieee_inner(short_addr, ieee, true);
+            self.bind_short_to_ieee_inner(short_addr, ieee, true, false);
         }
         if let Some(key) = tclk {
             let rec = self.ensure_trusted_device_entry_mut(ieee);
@@ -366,7 +366,7 @@ impl ZigbeeHost {
             let has_valid_short =
                 dev.short_addr != COORDINATOR_SHORT_ADDR && dev.short_addr < 0xFFF8;
             if has_valid_short {
-                self.bind_short_to_ieee_inner(dev.short_addr, dev.ieee_addr, true);
+                self.bind_short_to_ieee_inner(dev.short_addr, dev.ieee_addr, true, false);
             }
             let dev_has_nwk_fc = dev.has_nwk_fc || dev.incoming_nwk_fc > 0;
             let dev_has_aps_fc = dev.has_aps_fc || dev.incoming_aps_fc > 0;

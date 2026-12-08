@@ -11,7 +11,7 @@ use ieee802154_core::frame::{
     build_frame, parse_frame, Addr, AddrMode, FrameBuilder, FrameControl, FrameType, FrameVersion,
     ParsedFrame, MAX_PSDU_LEN,
 };
-use ieee802154_core::spinel::SpinelProp;
+use ieee802154_core::spinel::{SpinelCmd, SpinelProp};
 
 use super::ch3_nwk::routing::lqi_to_link_cost;
 use crate::fxhash::insertion_sort_by_key;
@@ -154,7 +154,7 @@ impl ZigbeeHost {
                             .is_some();
                         preserve_verified_existing = has_verified_tclk && existing_short.is_some();
                         if !preserve_verified_existing
-                            && !self.bind_short_to_ieee(short_addr, device_ieee)
+                            && !self.bind_short_to_ieee_with_eviction(short_addr, device_ieee, true)
                         {
                             (MAC_BROADCAST_ADDR, MAC_ASSOC_STATUS_PAN_AT_CAPACITY)
                         } else {
@@ -163,9 +163,7 @@ impl ZigbeeHost {
                                     if self.indirect_tx_queue.is_empty() {
                                         self.next_indirect_tx_expiry_us = u64::MAX;
                                     }
-                                    for frame in self.build_src_match_remove_frames(evict_ieee) {
-                                        self.push_immediate_tx(frame);
-                                    }
+                                    self.push_src_match_remove_immediate(evict_ieee);
                                 }
                             }
                             if preserve_verified_existing {
@@ -289,9 +287,7 @@ impl ZigbeeHost {
                         is_denied,
                     ) && was_empty
                     {
-                        for frame in self.build_src_match_insert_frames(device_ieee) {
-                            self.push_immediate_tx(frame);
-                        }
+                        self.push_src_match_insert_immediate(device_ieee);
                     }
                 }
                 return Ok((
@@ -409,8 +405,14 @@ impl ZigbeeHost {
                             psdu[body_len..].copy_from_slice(&fcs.to_le_bytes());
                         }
                     }
-                    let spinel = self.encode_spinel_set(SpinelProp::StreamRaw, &psdu);
-                    self.push_immediate_tx(spinel);
+                    let mut spinel_buf = [0u8; 3 + MAX_PSDU_LEN];
+                    let len = self.encode_spinel_cmd_into(
+                        SpinelCmd::PropValueSet,
+                        SpinelProp::StreamRaw,
+                        &psdu,
+                        &mut spinel_buf,
+                    );
+                    self.push_immediate_tx_slice(&spinel_buf[..len]);
                     for mut followup_psdu in direct_followup {
                         if followup_psdu.len() >= 5
                             && matches!(followup_psdu[0] & 0x07, 0x01 | 0x03)
@@ -421,18 +423,20 @@ impl ZigbeeHost {
                             let fcs = ieee802154_fcs(&followup_psdu[..body_len]);
                             followup_psdu[body_len..].copy_from_slice(&fcs.to_le_bytes());
                         }
-                        let followup_spinel =
-                            self.encode_spinel_set(SpinelProp::StreamRaw, &followup_psdu);
-                        self.push_immediate_tx(followup_spinel);
+                        let followup_len = self.encode_spinel_cmd_into(
+                            SpinelCmd::PropValueSet,
+                            SpinelProp::StreamRaw,
+                            &followup_psdu,
+                            &mut spinel_buf,
+                        );
+                        self.push_immediate_tx_slice(&spinel_buf[..followup_len]);
                     }
                     true
                 } else {
                     false
                 };
                 if queue_emptied {
-                    for frame in self.build_src_match_remove_frames(device_ieee) {
-                        self.push_immediate_tx(frame);
-                    }
+                    self.push_src_match_remove_immediate(device_ieee);
                 } else if !frame_sent {
                     // 05-3474-23 R23.1 §3.6.10.4 & §3.6.10.4.1 (p. 402; R21/R22 §3.6.11.2):
                     // When an aged-out direct SED polls via MAC Data Request with no pending
@@ -681,9 +685,7 @@ impl ZigbeeHost {
                 is_denied,
             ) && was_empty
             {
-                for frame in self.build_src_match_insert_frames(device_ieee) {
-                    self.push_immediate_tx(frame);
-                }
+                self.push_src_match_insert_immediate(device_ieee);
             }
         } else {
             self.push_immediate_tx(spinel_frame);
@@ -736,7 +738,16 @@ impl ZigbeeHost {
     ) {
         if self.is_sleepy_reply_target(dst_short, now_us) && spinel_frame.len() > 3 {
             if let Some(dst_ieee) = self.short_to_ieee.get(&dst_short).copied() {
-                self.enqueue_indirect_spinel_for_ieee(dst_ieee, spinel_frame.to_vec(), now_us);
+                let was_empty = self.indirect_tx_len(dst_ieee) == 0;
+                if self.enqueue_indirect_tx_inner(
+                    dst_ieee,
+                    spinel_frame[3..].to_vec(),
+                    now_us,
+                    None,
+                ) && was_empty
+                {
+                    self.push_src_match_insert_immediate(dst_ieee);
+                }
                 return;
             }
         }
@@ -774,9 +785,7 @@ impl ZigbeeHost {
                 self.next_indirect_tx_expiry_us = u64::MAX;
             }
             if emptied && !is_sleepy {
-                for frame in self.build_src_match_remove_frames(device_ieee) {
-                    self.push_immediate_tx(frame);
-                }
+                self.push_src_match_remove_immediate(device_ieee);
             }
         }
         if (has_pending || is_sleepy) && spinel_frame.len() > 3 {
@@ -877,6 +886,35 @@ impl ZigbeeHost {
                 &old_short.to_le_bytes(),
             );
             self.push_immediate_tx(frame);
+        }
+    }
+
+    pub(in crate::host) fn push_remove_rejoin_poll_aliases_immediate(&mut self, device_ieee: u64) {
+        if self.rejoin_poll_aliases.is_empty() {
+            return;
+        }
+        let mut old_shorts = [0u16; MAX_REJOIN_POLL_ALIASES];
+        let mut count = 0usize;
+        self.rejoin_poll_aliases.retain(|&s, &mut ieee| {
+            if ieee == device_ieee {
+                if count < old_shorts.len() {
+                    old_shorts[count] = s;
+                    count += 1;
+                }
+                false
+            } else {
+                true
+            }
+        });
+        let mut buf = [0u8; 24];
+        for &s in &old_shorts[..count] {
+            let len = self.encode_spinel_cmd_into(
+                SpinelCmd::PropValueRemove,
+                SpinelProp::MacSrcMatchShortEntries,
+                &s.to_le_bytes(),
+                &mut buf,
+            );
+            self.push_immediate_tx_slice(&buf[..len]);
         }
     }
 

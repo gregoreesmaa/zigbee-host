@@ -143,6 +143,10 @@ impl ZigbeeHost {
         aps: &ApsHeader,
         aps_len: usize,
         nwk_payload: &[u8],
+        auth_src_ieee: u64,
+        auth_src_was_known: bool,
+        auth_src_was_bound: bool,
+        nwk_src_was_known: bool,
         aps_originator_ieee: u64,
         deferred_nwk_fc: Option<(u64, u32)>,
         now_us: u64,
@@ -361,12 +365,21 @@ impl ZigbeeHost {
                     None,
                 ));
             }
+            let originator_was_known = self.install_code_keys.contains_key(&aps_originator_ieee)
+                || if aps_originator_ieee == auth_src_ieee {
+                    auth_src_was_known || auth_src_was_bound
+                } else if nwk_header.src_ieee == Some(aps_originator_ieee) {
+                    nwk_src_was_known
+                } else {
+                    was_in_devices
+                        || self.short_to_ieee.get(&src_addr) == Some(&aps_originator_ieee)
+                };
             let res = match self.dispatch_aps_command_payload(
                 nwk_header,
                 aps,
                 &aps_dec_buf[..dec_len],
                 aps_originator_ieee,
-                was_in_devices,
+                originator_was_known,
                 used_initial_join_key,
                 verified_pending_aps_fc,
                 deferred_nwk_fc,
@@ -488,12 +501,21 @@ impl ZigbeeHost {
                 ));
             }
             let was_in_devices = self.devices.contains_key(&aps_originator_ieee);
+            let originator_was_known = self.install_code_keys.contains_key(&aps_originator_ieee)
+                || if aps_originator_ieee == auth_src_ieee {
+                    auth_src_was_known || auth_src_was_bound
+                } else if nwk_header.src_ieee == Some(aps_originator_ieee) {
+                    nwk_src_was_known
+                } else {
+                    was_in_devices
+                        || self.short_to_ieee.get(&src_addr) == Some(&aps_originator_ieee)
+                };
             let res = match self.dispatch_aps_command_payload(
                 nwk_header,
                 aps,
                 &nwk_payload[aps_len..],
                 aps_originator_ieee,
-                was_in_devices,
+                originator_was_known,
                 false,
                 verified_pending_aps_fc,
                 deferred_nwk_fc,
@@ -543,7 +565,7 @@ impl ZigbeeHost {
         aps: &ApsHeader,
         cmd_payload: &[u8],
         aps_originator_ieee: u64,
-        was_in_devices: bool,
+        originator_was_known: bool,
         used_initial_join_key: bool,
         verified_pending_aps_fc: Option<u32>,
         deferred_nwk_fc: Option<(u64, u32)>,
@@ -563,9 +585,7 @@ impl ZigbeeHost {
                         aps.delivery_mode as u8,
                     )));
                 }
-                let is_known_originator = was_in_devices
-                    || self.short_to_ieee.get(&src_addr) == Some(&aps_originator_ieee);
-                if !is_known_originator {
+                if !originator_was_known {
                     return Err(HostError::ApsZcl(ApsZclError::Crypto(CcmError::AuthFailed)));
                 }
                 let originator_has_unique_key = self
@@ -722,7 +742,11 @@ impl ZigbeeHost {
                         upd.device_ieee,
                     );
                     if upd.device_short != COORDINATOR_SHORT_ADDR && upd.device_short < 0xFFF8 {
-                        if !self.bind_short_to_ieee(upd.device_short, upd.device_ieee) {
+                        if !self.bind_short_to_ieee_with_eviction(
+                            upd.device_short,
+                            upd.device_ieee,
+                            true,
+                        ) {
                             return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
                         }
                         self.seed_fallback_source_route_from_parent(
@@ -901,7 +925,11 @@ impl ZigbeeHost {
                         upd.device_ieee,
                     );
                     if upd.device_short != COORDINATOR_SHORT_ADDR && upd.device_short < 0xFFF8 {
-                        if !self.bind_short_to_ieee(upd.device_short, upd.device_ieee) {
+                        if !self.bind_short_to_ieee_with_eviction(
+                            upd.device_short,
+                            upd.device_ieee,
+                            true,
+                        ) {
                             return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
                         }
                         self.seed_fallback_source_route_from_parent(

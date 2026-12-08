@@ -1573,6 +1573,22 @@ impl SourceRouteCache {
         }
     }
 
+    /// Remove the failed primary route for `dst_addr` and promote the next backup route ONLY
+    /// when a backup route exists (`list.len() > 1`). If `dst_addr` has only a single route
+    /// (e.g., a parent-seeded fallback route for a multi-hop child), leaves it intact and
+    /// returns `false`.
+    pub fn failover_if_backup(&mut self, dst_addr: u16) -> bool {
+        let Some(list) = self.routes.get_mut(&dst_addr) else {
+            return false;
+        };
+        if list.len() > 1 {
+            list.remove(0);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn remove(&mut self, dst_addr: u16) -> Option<SourceRouteEntry> {
         self.routes.remove(&dst_addr).and_then(|mut v| {
             if v.is_empty() {

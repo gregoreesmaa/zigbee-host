@@ -649,7 +649,10 @@ fn router_update_device_route_record_and_nwk_leave_emit_zdo_indications() {
     let _ = ncp.drain_znp_tx();
     let _ = ncp.drain_spinel_tx();
 
-    // 1. Router (0x1000) sends NWK-encrypted APS Update-Device for child 0x3456.
+    // 1. Router (0x1000) is an already-joined mesh router sending NWK-encrypted APS Update-Device for child 0x3456.
+    ncp.host_mut()
+        .expect("host active")
+        .import_backup_device(ROUTER_SHORT, ROUTER_IEEE, None);
     let upd = UpdateDeviceCommand {
         device_ieee: CHILD_IEEE,
         device_short: CHILD_SHORT,

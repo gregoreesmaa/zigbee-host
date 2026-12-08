@@ -3038,6 +3038,9 @@ impl<N: NvStore> ZnpServer<N> {
                     && end <= populated_len
                     && &stack_buf[offset..end] == chunk
                 {
+                    if sys_id == NV_SYS_ID_OSAL && sub_id == NV_OSAL_SUB_ID {
+                        self.sync_from_osal_nv(item_id, &stack_buf[..populated_len]);
+                    }
                     return ZnpStatus::Success.as_u8();
                 }
                 let final_len = populated_len.max(end);
@@ -3059,6 +3062,9 @@ impl<N: NvStore> ZnpServer<N> {
         let mut data = match existing {
             Some(mut d) => {
                 if end <= d.len() && &d[offset..end] == chunk {
+                    if sys_id == NV_SYS_ID_OSAL && sub_id == NV_OSAL_SUB_ID {
+                        self.sync_from_osal_nv(item_id, &d);
+                    }
                     d.as_mut_slice().zeroize();
                     return ZnpStatus::Success.as_u8();
                 }
@@ -3069,6 +3075,9 @@ impl<N: NvStore> ZnpServer<N> {
                     let mut d = vec![0u8; def_len];
                     let _ = fill_nv_default(sys_id, item_id, sub_id, &mut d);
                     if end <= d.len() && &d[offset..end] == chunk {
+                        if sys_id == NV_SYS_ID_OSAL && sub_id == NV_OSAL_SUB_ID {
+                            self.sync_from_osal_nv(item_id, &d);
+                        }
                         d.as_mut_slice().zeroize();
                         return ZnpStatus::Success.as_u8();
                     }

@@ -1320,7 +1320,16 @@ impl ZigbeeHost {
     }
 
     fn bind_short_to_ieee(&mut self, short_addr: u16, device_ieee: u64) -> bool {
-        self.bind_short_to_ieee_inner(short_addr, device_ieee, false)
+        self.bind_short_to_ieee_inner(short_addr, device_ieee, false, false)
+    }
+
+    fn bind_short_to_ieee_with_eviction(
+        &mut self,
+        short_addr: u16,
+        device_ieee: u64,
+        allow_bound_eviction: bool,
+    ) -> bool {
+        self.bind_short_to_ieee_inner(short_addr, device_ieee, false, allow_bound_eviction)
     }
 
     fn bind_short_to_ieee_inner(
@@ -1328,6 +1337,7 @@ impl ZigbeeHost {
         short_addr: u16,
         device_ieee: u64,
         trusted: bool,
+        allow_bound_eviction: bool,
     ) -> bool {
         if self.short_to_ieee.get(&short_addr) == Some(&device_ieee) {
             return true;
@@ -1335,7 +1345,9 @@ impl ZigbeeHost {
         let rec = if trusted {
             self.ensure_trusted_device_entry_mut(device_ieee)
         } else {
-            let Some(rec) = self.ensure_device_entry_mut(device_ieee) else {
+            let Some(rec) =
+                self.ensure_device_entry_mut_with_policy(device_ieee, allow_bound_eviction)
+            else {
                 return false;
             };
             rec
@@ -1513,7 +1525,15 @@ impl ZigbeeHost {
                     ck_idx += 1;
                 }
                 if retries_left <= TCLK_CMD_MAX_RETRIES.saturating_sub(2) {
-                    self.source_routes.failover(src_short);
+                    let had_route = self.source_routes.get(src_short).is_some();
+                    let promoted = if self.neighbors.get(src_short).is_some() {
+                        self.source_routes.failover(src_short)
+                    } else {
+                        self.source_routes.failover_if_backup(src_short)
+                    };
+                    if had_route && !promoted {
+                        self.maybe_enqueue_failover_mtorr(now_us);
+                    }
                 }
                 if let Ok(frame) = self.build_encrypted_nwk_data_spinel(src_short, true, &aps_bytes)
                 {
@@ -1615,9 +1635,7 @@ impl ZigbeeHost {
                                         Some(aps_counter),
                                     ) && was_empty
                                     {
-                                        for frame in self.build_src_match_insert_frames(dst_ieee) {
-                                            emit(&frame);
-                                        }
+                                        self.emit_src_match_insert(dst_ieee, &mut emit);
                                     }
                                     continue;
                                 }
@@ -1661,9 +1679,7 @@ impl ZigbeeHost {
                                     Some(aps_counter),
                                 ) && was_empty
                                 {
-                                    for frame in self.build_src_match_insert_frames(dst_ieee) {
-                                        emit(&frame);
-                                    }
+                                    self.emit_src_match_insert(dst_ieee, &mut emit);
                                 }
                                 continue;
                             }
@@ -1850,13 +1866,9 @@ impl ZigbeeHost {
     #[inline(never)]
     fn purge_device_state(&mut self, short_addr: u16, device_ieee: u64) {
         if self.indirect_tx_queue.remove(&device_ieee).is_some() {
-            for frame in self.build_src_match_remove_frames(device_ieee) {
-                self.push_immediate_tx(frame);
-            }
+            self.push_src_match_remove_immediate(device_ieee);
         }
-        for frame in self.remove_rejoin_poll_aliases_for_ieee(device_ieee) {
-            self.push_immediate_tx(frame);
-        }
+        self.push_remove_rejoin_poll_aliases_immediate(device_ieee);
         self.pending_rejoin_sleepy.remove(&device_ieee);
         self.pending_tc_rejoin_fc_reset.remove(&device_ieee);
         self.pending_join_timeouts.remove(&device_ieee);

@@ -4098,3 +4098,57 @@ fn r6_f9_1_f9_2_f9_3_set_channel_nib_mask_and_nv_fast_paths() {
         Some(vec![0u8; 32])
     );
 }
+
+#[test]
+fn r15_o9_1_write_nv_slice_unchanged_bytes_still_syncs_osal_nv() {
+    let mut server = new_server();
+    let _ = server.set_network_formed(0x1A62, [0xEE; 8], 15);
+    assert_eq!(server.pan_id(), 0x1A62);
+    assert_eq!(
+        server.nv().get_osal(NV_PANID),
+        Some(0x1A62u16.to_le_bytes().to_vec())
+    );
+
+    // Diverge server.pan_id() from NV_PANID by updating NV_NIB's nwkPanId field (bytes 33..35).
+    let mut nib = server.nv().get_osal(NV_NIB).expect("NV_NIB present");
+    nib[33..35].copy_from_slice(&0x5678u16.to_le_bytes());
+    let out_nib = wire_dispatch(
+        &mut server,
+        SysOsalNvWriteReq {
+            id: NV_NIB,
+            offset: 0,
+            value: nib,
+        }
+        .to_frame(),
+    );
+    assert_eq!(
+        out_nib.responses[0].payload,
+        vec![ZnpStatus::Success.as_u8()]
+    );
+    assert_eq!(server.pan_id(), 0x5678);
+    assert_eq!(
+        server.nv().get_osal(NV_PANID),
+        Some(0x1A62u16.to_le_bytes().to_vec())
+    );
+
+    // Writing the already-stored NV_PANID bytes (0x1A62) hits the unchanged-bytes fast path
+    // in write_nv_slice and MUST still call sync_from_osal_nv to resync server.pan_id().
+    let out_pan = wire_dispatch(
+        &mut server,
+        SysOsalNvWriteReq {
+            id: NV_PANID,
+            offset: 0,
+            value: 0x1A62u16.to_le_bytes().to_vec(),
+        }
+        .to_frame(),
+    );
+    assert_eq!(
+        out_pan.responses[0].payload,
+        vec![ZnpStatus::Success.as_u8()]
+    );
+    assert_eq!(
+        server.pan_id(),
+        0x1A62,
+        "O9-1: unchanged-bytes SYS_OSAL_NV_WRITE fast path must still resync server.pan_id()"
+    );
+}

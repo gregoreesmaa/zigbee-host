@@ -245,6 +245,7 @@ fn aps_unicast_command_ack_request_false_rejects_non_tclk_dup_but_allows_tclk_re
 
     let router_short = 0x2500u16;
     let router_ieee = 0x0015_8D00_2500_0001u64;
+    host.import_backup_device(router_short, router_ieee, None);
     let child_short = 0x2501u16;
     let child_ieee = 0x0015_8D00_2501_0002u64;
     let t0 = 20_000_000u64;

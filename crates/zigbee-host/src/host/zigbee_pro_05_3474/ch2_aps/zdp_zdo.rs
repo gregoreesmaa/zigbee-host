@@ -21,7 +21,8 @@ use crate::aps_zcl::{
 };
 use crate::host::bdb_13_0402::sec10_tclk::DIAG_NODE_DESC_REQ0;
 use crate::host::{
-    HostError, HostEvent, RxApsMeta, ZigbeeHost, COORDINATOR_SHORT_ADDR, MAX_LOCAL_ENDPOINTS,
+    HostError, HostEvent, RxApsMeta, ZigbeeHost, COORDINATOR_SHORT_ADDR, MAX_DEVICES,
+    MAX_LOCAL_ENDPOINTS,
 };
 use crate::nwk::{
     DeviceType, NeighborEntry, NwkHeader, NWK_BROADCAST_ALL, NWK_BROADCAST_ROUTERS,
@@ -190,7 +191,22 @@ impl ZigbeeHost {
                     }
                     self.source_routes.invalidate_addr(old_short);
                 }
-                self.bind_short_to_ieee(annce.nwk_addr, annce.ieee_addr);
+                let annce_known = self
+                    .devices
+                    .get(&annce.ieee_addr)
+                    .is_some_and(|rec| rec.short_opt().is_some() || rec.link_key.is_some());
+                let permit_open = self.is_permit_join_open(now_us);
+                let allow_annce_bind = annce_known
+                    || ((!self.join_uses_install_code_key
+                        || self.install_code_keys.contains_key(&annce.ieee_addr))
+                        && (permit_open || self.devices.len() < MAX_DEVICES));
+                if allow_annce_bind {
+                    self.bind_short_to_ieee_with_eviction(
+                        annce.nwk_addr,
+                        annce.ieee_addr,
+                        permit_open,
+                    );
+                }
                 let dev_type = if annce.is_ffd() {
                     self.pending_rejoin_sleepy.remove(&annce.ieee_addr);
                     child_state_changed |= self.remove_end_device_child(annce.ieee_addr);

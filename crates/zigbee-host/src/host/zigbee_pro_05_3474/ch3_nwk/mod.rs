@@ -202,7 +202,18 @@ impl ZigbeeHost {
             return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
         }
         let permit_join_open = self.is_permit_join_open(now_us);
-        let auth_src_was_known = self.devices.contains_key(&auth_src_ieee);
+        let auth_src_was_known = self
+            .devices
+            .get(&auth_src_ieee)
+            .is_some_and(|rec| rec.short_opt().is_some() || rec.link_key.is_some());
+        let auth_src_was_bound =
+            self.short_to_ieee.get(&nwk_header.src_addr) == Some(&auth_src_ieee);
+        let nwk_src_was_known = nwk_header.src_ieee.is_some_and(|ieee| {
+            self.devices
+                .get(&ieee)
+                .is_some_and(|rec| rec.short_opt().is_some() || rec.link_key.is_some())
+                || self.short_to_ieee.get(&nwk_header.src_addr) == Some(&ieee)
+        });
         let is_direct_from_auth_src = mac.prefix.src_addr == Addr::Short(nwk_header.src_addr)
             || mac.prefix.src_addr == Addr::Extended(auth_src_ieee);
         let mut deferred_nwk_fc: Option<(u64, u32)> = None;
@@ -453,15 +464,16 @@ impl ZigbeeHost {
         }
         if allow_nwk_side_effects {
             if let (Addr::Short(mac_src), Some(aux_ieee)) = (mac.prefix.src_addr, aux.source_ieee) {
-                let allow_aux_bind = permit_join_open
-                    || (if aux_ieee == auth_src_ieee {
-                        auth_src_was_known
-                    } else {
-                        self.devices.contains_key(&aux_ieee)
-                    })
-                    || (self.devices.len() < MAX_DEVICES
-                        && (!self.join_uses_install_code_key
-                            || self.install_code_keys.contains_key(&aux_ieee)));
+                let install_code_ok = !self.join_uses_install_code_key
+                    || self.install_code_keys.contains_key(&aux_ieee);
+                let allow_aux_bind = (if aux_ieee == auth_src_ieee {
+                    auth_src_was_known
+                } else {
+                    self.devices
+                        .get(&aux_ieee)
+                        .is_some_and(|rec| rec.short_opt().is_some() || rec.link_key.is_some())
+                }) || (install_code_ok
+                    && (permit_join_open || self.devices.len() < MAX_DEVICES));
                 if allow_aux_bind
                     && mac_src == src_addr
                     && mac_src != COORDINATOR_SHORT_ADDR
@@ -472,7 +484,7 @@ impl ZigbeeHost {
                     && !self.short_to_ieee.contains_key(&mac_src)
                     && self.ieee_to_short(aux_ieee).is_none()
                 {
-                    self.bind_short_to_ieee(mac_src, aux_ieee);
+                    self.bind_short_to_ieee_with_eviction(mac_src, aux_ieee, permit_join_open);
                 }
             }
             if src_addr != COORDINATOR_SHORT_ADDR && src_addr < 0xFFF8 {
@@ -480,22 +492,23 @@ impl ZigbeeHost {
                     let is_one_hop = mac.prefix.src_addr == Addr::Short(src_addr);
                     let valid_ieee =
                         nwk_ieee != 0 && nwk_ieee != u64::MAX && nwk_ieee != self.config.ext_addr;
-                    let allow_nwk_bind = permit_join_open
-                        || (if nwk_ieee == auth_src_ieee {
-                            auth_src_was_known
-                        } else {
-                            self.devices.contains_key(&nwk_ieee)
-                        })
-                        || (self.devices.len() < MAX_DEVICES
-                            && (!self.join_uses_install_code_key
-                                || self.install_code_keys.contains_key(&nwk_ieee)));
+                    let install_code_ok = !self.join_uses_install_code_key
+                        || self.install_code_keys.contains_key(&nwk_ieee);
+                    let allow_nwk_bind = (if nwk_ieee == auth_src_ieee {
+                        auth_src_was_known
+                    } else {
+                        self.devices
+                            .get(&nwk_ieee)
+                            .is_some_and(|rec| rec.short_opt().is_some() || rec.link_key.is_some())
+                    }) || (install_code_ok
+                        && (permit_join_open || self.devices.len() < MAX_DEVICES));
                     if valid_ieee
                         && allow_nwk_bind
                         && (!is_one_hop || nwk_ieee == auth_src_ieee)
                         && !self.short_to_ieee.contains_key(&src_addr)
                         && self.ieee_to_short(nwk_ieee).is_none()
                     {
-                        self.bind_short_to_ieee(src_addr, nwk_ieee);
+                        self.bind_short_to_ieee_with_eviction(src_addr, nwk_ieee, permit_join_open);
                     }
                 }
                 if let Addr::Short(mac_src) = mac.prefix.src_addr {
@@ -651,6 +664,9 @@ impl ZigbeeHost {
             mac.prefix.src_addr,
             &aux,
             auth_src_ieee,
+            auth_src_was_known,
+            auth_src_was_bound,
+            nwk_src_was_known,
             nwk_payload,
             deferred_nwk_fc,
             had_pending_tc_rejoin,
@@ -948,7 +964,11 @@ impl ZigbeeHost {
                         // DEV_FLAG_SENT_EXT_NONCE.
                         if is_known {
                             (short_addr, MAC_ASSOC_STATUS_SUCCESS)
-                        } else if !self.bind_short_to_ieee(short_addr, device_ieee) {
+                        } else if !self.bind_short_to_ieee_with_eviction(
+                            short_addr,
+                            device_ieee,
+                            permit_open,
+                        ) {
                             (MAC_BROADCAST_ADDR, MAC_ASSOC_STATUS_PAN_AT_CAPACITY)
                         } else {
                             if let Some(rec) = self.devices.get_mut(&device_ieee) {
