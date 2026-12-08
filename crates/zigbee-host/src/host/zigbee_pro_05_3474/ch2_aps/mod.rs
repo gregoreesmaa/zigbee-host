@@ -12,12 +12,13 @@ use ieee802154_core::frame::{Addr, FrameError, MAX_PSDU_LEN};
 use zeroize::Zeroizing;
 
 use crate::aps_zcl::{
-    build_aps_ack_into, build_aps_frag_ack_into, parse_zcl_read_attributes_response,
-    parse_zcl_report_attributes, scan_zcl_read_attr_rsp_on_off, scan_zcl_report_on_off,
-    ApsDeliveryMode, ApsFrameType, ApsHeader, ApsZclError, OnOffCmd, ZclFrameType, ZclHeader,
-    CLUSTER_ON_OFF, PROFILE_HA, PROFILE_ZDO, ZCL_CMD_READ_ATTRIBUTES_RESPONSE,
-    ZCL_CMD_REPORT_ATTRIBUTES, ZDO_DEVICE_ANNCE,
+    build_aps_ack_into, build_aps_frag_ack_into, scan_zcl_read_attr_rsp_on_off,
+    scan_zcl_report_on_off, ApsDeliveryMode, ApsFrameType, ApsHeader, ApsZclError, OnOffCmd,
+    ZclFrameType, ZclHeader, CLUSTER_ON_OFF, PROFILE_HA, PROFILE_ZDO,
+    ZCL_CMD_READ_ATTRIBUTES_RESPONSE, ZCL_CMD_REPORT_ATTRIBUTES, ZDO_DEVICE_ANNCE,
 };
+#[cfg(feature = "zcl-attr-parse")]
+use crate::aps_zcl::{parse_zcl_read_attributes_response, parse_zcl_report_attributes};
 use crate::host::bdb_13_0402::sec10_tclk::{DIAG_APS_CMD_ERR, DIAG_CONFIRM_KEY_ACK};
 use crate::host::{
     HostError, HostEvent, RxApsMeta, ZigbeeHost, APS_FRAG_MAX_BLOCKS, APS_FRAG_MAX_PAYLOAD,
@@ -556,7 +557,14 @@ impl ZigbeeHost {
         if aps.profile_id == Some(PROFILE_HA) {
             if let Ok((zcl_hdr, _)) = ZclHeader::parse(aps_payload) {
                 if zcl_hdr.frame_type == ZclFrameType::Global {
-                    if raw_zcl_only {
+                    #[cfg(feature = "zcl-attr-parse")]
+                    let run_raw_scan = raw_zcl_only;
+                    #[cfg(not(feature = "zcl-attr-parse"))]
+                    let run_raw_scan = {
+                        let _ = raw_zcl_only;
+                        true
+                    };
+                    if run_raw_scan {
                         if cluster_id == CLUSTER_ON_OFF && src_ep == 1 {
                             if zcl_hdr.cmd_id == ZCL_CMD_REPORT_ATTRIBUTES {
                                 scan_zcl_report_on_off(aps_payload, |on| {
@@ -568,91 +576,98 @@ impl ZigbeeHost {
                                 });
                             }
                         }
-                    } else if zcl_hdr.cmd_id == ZCL_CMD_REPORT_ATTRIBUTES {
-                        match parse_zcl_report_attributes(aps_payload) {
-                            Ok((_, reports)) => {
-                                if zcl_hdr.manufacturer_code.is_none()
-                                    && cluster_id == CLUSTER_ON_OFF
-                                    && src_ep == 1
-                                {
-                                    scan_zcl_report_on_off(aps_payload, |on| {
-                                        self.shaper.confirm_light_state(src_addr, on, now_us);
+                    } else {
+                        #[cfg(feature = "zcl-attr-parse")]
+                        if zcl_hdr.cmd_id == ZCL_CMD_REPORT_ATTRIBUTES {
+                            match parse_zcl_report_attributes(aps_payload) {
+                                Ok((_, reports)) => {
+                                    if zcl_hdr.manufacturer_code.is_none()
+                                        && cluster_id == CLUSTER_ON_OFF
+                                        && src_ep == 1
+                                    {
+                                        scan_zcl_report_on_off(aps_payload, |on| {
+                                            self.shaper.confirm_light_state(src_addr, on, now_us);
+                                        });
+                                    }
+                                    let meta = capture_meta.then(|| {
+                                        self.build_rx_aps_meta(
+                                            nwk_header,
+                                            mac_src,
+                                            aps,
+                                            aps_payload.to_vec(),
+                                        )
                                     });
+                                    return Ok((
+                                        HostEvent::AttributeReports {
+                                            src_addr,
+                                            src_ep,
+                                            cluster_id,
+                                            reports,
+                                        },
+                                        meta,
+                                    ));
                                 }
-                                let meta = capture_meta.then(|| {
-                                    self.build_rx_aps_meta(
-                                        nwk_header,
-                                        mac_src,
-                                        aps,
-                                        aps_payload.to_vec(),
-                                    )
-                                });
-                                return Ok((
-                                    HostEvent::AttributeReports {
-                                        src_addr,
-                                        src_ep,
-                                        cluster_id,
-                                        reports,
-                                    },
-                                    meta,
-                                ));
+                                Err(
+                                    ApsZclError::UnsupportedDataType(_)
+                                    | ApsZclError::InvalidStatus(_),
+                                ) => {
+                                    if zcl_hdr.manufacturer_code.is_none()
+                                        && cluster_id == CLUSTER_ON_OFF
+                                        && src_ep == 1
+                                    {
+                                        scan_zcl_report_on_off(aps_payload, |on| {
+                                            self.shaper.confirm_light_state(src_addr, on, now_us);
+                                        });
+                                    }
+                                }
+                                Err(e) => return Err(e.into()),
                             }
-                            Err(
-                                ApsZclError::UnsupportedDataType(_) | ApsZclError::InvalidStatus(_),
-                            ) => {
-                                if zcl_hdr.manufacturer_code.is_none()
-                                    && cluster_id == CLUSTER_ON_OFF
-                                    && src_ep == 1
-                                {
-                                    scan_zcl_report_on_off(aps_payload, |on| {
-                                        self.shaper.confirm_light_state(src_addr, on, now_us);
+                        } else if zcl_hdr.cmd_id == ZCL_CMD_READ_ATTRIBUTES_RESPONSE {
+                            match parse_zcl_read_attributes_response(aps_payload) {
+                                Ok((_, records)) => {
+                                    if zcl_hdr.manufacturer_code.is_none()
+                                        && cluster_id == CLUSTER_ON_OFF
+                                        && src_ep == 1
+                                    {
+                                        scan_zcl_read_attr_rsp_on_off(aps_payload, |is_on| {
+                                            self.shaper
+                                                .confirm_light_state(src_addr, is_on, now_us);
+                                        });
+                                    }
+                                    let meta = capture_meta.then(|| {
+                                        self.build_rx_aps_meta(
+                                            nwk_header,
+                                            mac_src,
+                                            aps,
+                                            aps_payload.to_vec(),
+                                        )
                                     });
+                                    return Ok((
+                                        HostEvent::ReadAttributesResponse {
+                                            src_addr,
+                                            src_ep,
+                                            cluster_id,
+                                            records,
+                                        },
+                                        meta,
+                                    ));
                                 }
-                            }
-                            Err(e) => return Err(e.into()),
-                        }
-                    } else if zcl_hdr.cmd_id == ZCL_CMD_READ_ATTRIBUTES_RESPONSE {
-                        match parse_zcl_read_attributes_response(aps_payload) {
-                            Ok((_, records)) => {
-                                if zcl_hdr.manufacturer_code.is_none()
-                                    && cluster_id == CLUSTER_ON_OFF
-                                    && src_ep == 1
-                                {
-                                    scan_zcl_read_attr_rsp_on_off(aps_payload, |is_on| {
-                                        self.shaper.confirm_light_state(src_addr, is_on, now_us);
-                                    });
+                                Err(
+                                    ApsZclError::UnsupportedDataType(_)
+                                    | ApsZclError::InvalidStatus(_),
+                                ) => {
+                                    if zcl_hdr.manufacturer_code.is_none()
+                                        && cluster_id == CLUSTER_ON_OFF
+                                        && src_ep == 1
+                                    {
+                                        scan_zcl_read_attr_rsp_on_off(aps_payload, |is_on| {
+                                            self.shaper
+                                                .confirm_light_state(src_addr, is_on, now_us);
+                                        });
+                                    }
                                 }
-                                let meta = capture_meta.then(|| {
-                                    self.build_rx_aps_meta(
-                                        nwk_header,
-                                        mac_src,
-                                        aps,
-                                        aps_payload.to_vec(),
-                                    )
-                                });
-                                return Ok((
-                                    HostEvent::ReadAttributesResponse {
-                                        src_addr,
-                                        src_ep,
-                                        cluster_id,
-                                        records,
-                                    },
-                                    meta,
-                                ));
+                                Err(e) => return Err(e.into()),
                             }
-                            Err(
-                                ApsZclError::UnsupportedDataType(_) | ApsZclError::InvalidStatus(_),
-                            ) => {
-                                if zcl_hdr.manufacturer_code.is_none()
-                                    && cluster_id == CLUSTER_ON_OFF
-                                    && src_ep == 1
-                                {
-                                    scan_zcl_read_attr_rsp_on_off(aps_payload, |is_on| {
-                                        self.shaper.confirm_light_state(src_addr, is_on, now_us);
-                                    });
-                                }
-                            }
-                            Err(e) => return Err(e.into()),
                         }
                     }
                 }

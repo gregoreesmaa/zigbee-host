@@ -29,6 +29,6 @@ required-features = ["std"]
 ctrlc = { version = "3.4", features = ["termination"], optional = true }
 ieee802154-core = { version = "0.1.0", path = "../ieee802154-core" }
 subtle = { version = "2.6", default-features = false }
-zigbee-host = { version = "0.1.0", path = "../zigbee-host" }
+zigbee-host = { version = "0.1.0", path = "../zigbee-host", default-features = false }
 zigbee-znp = { version = "0.1.0", path = "../zigbee-znp" }
 zeroize = { version = "1.8", default-features = false }

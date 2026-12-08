@@ -2050,7 +2050,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
             // (`associated_devices_t`: shortAddr u16 LE [0..2], addrIdx u16 LE [2..4],
             // nodeRelation u8 [4] where CHILD_RFD = 1, CHILD_RFD_RX_IDLE = 2).
             for sub_id in 0u16..256 {
-                let mut dev_buf = [0u8; 5];
+                let mut dev_buf = [0u8; UtilAssocFindDeviceRsp::WIRE_LEN];
                 if self
                     .server
                     .nv()

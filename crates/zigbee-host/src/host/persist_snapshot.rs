@@ -111,6 +111,25 @@ impl ZigbeeHost {
                     .and_then(|rec| rec.link_key.as_ref())
                     .is_some()
             }));
+        self.sorted_direct_ed_entries.clear();
+        if !self.end_device_children.is_empty() {
+            self.sorted_direct_ed_entries.extend(
+                self.sorted_export_ieees
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(ami_idx, &ieee)| {
+                        if !self.end_device_children.contains(&ieee) {
+                            return None;
+                        }
+                        let short_addr = self.devices.get(&ieee)?.short_addr;
+                        if short_addr != COORDINATOR_SHORT_ADDR && short_addr < 0xFFF8 {
+                            Some((short_addr, ami_idx as u16))
+                        } else {
+                            None
+                        }
+                    }),
+            );
+        }
         self.export_order_dirty = false;
     }
 
@@ -205,22 +224,7 @@ impl ZigbeeHost {
             return None;
         }
         self.refresh_export_order();
-        let (ami_idx, short_addr) = self
-            .sorted_export_ieees
-            .iter()
-            .enumerate()
-            .filter_map(|(ami_idx, &ieee)| {
-                if !self.end_device_children.contains(&ieee) {
-                    return None;
-                }
-                let short_addr = self.devices.get(&ieee)?.short_addr;
-                if short_addr != COORDINATOR_SHORT_ADDR && short_addr < 0xFFF8 {
-                    Some((ami_idx as u16, short_addr))
-                } else {
-                    None
-                }
-            })
-            .nth(index)?;
+        let (short_addr, ami_idx) = *self.sorted_direct_ed_entries.get(index)?;
         let rx_on_when_idle = !self.sleepy_neighbors.contains(&short_addr);
         Some((short_addr, ami_idx, rx_on_when_idle))
     }

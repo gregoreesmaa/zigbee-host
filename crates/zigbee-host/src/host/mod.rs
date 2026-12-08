@@ -775,6 +775,7 @@ pub struct ZigbeeHost {
     devices: FxHashMap<u64, DeviceRecord>,
     sorted_export_ieees: Vec<u64>,
     sorted_link_key_ieees: Vec<u64>,
+    sorted_direct_ed_entries: Vec<(u16, u16)>,
     export_order_dirty: bool,
     device_access_seq: u32,
     local_endpoints: Vec<LocalEndpointDesc>,
@@ -919,6 +920,7 @@ impl ZigbeeHost {
             devices: FxHashMap::default(),
             sorted_export_ieees: Vec::new(),
             sorted_link_key_ieees: Vec::new(),
+            sorted_direct_ed_entries: Vec::new(),
             export_order_dirty: true,
             device_access_seq: 0,
             local_endpoints: Vec::new(),
@@ -1002,6 +1004,7 @@ impl ZigbeeHost {
         self.export_order_dirty = true;
         self.sorted_export_ieees.clear();
         self.sorted_link_key_ieees.clear();
+        self.sorted_direct_ed_entries.clear();
     }
 
     /// Register (or replace) a local coordinator application endpoint descriptor used to answer

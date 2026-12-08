@@ -12,9 +12,10 @@ categories = ["embedded", "no-std", "network-programming", "hardware-support"]
 description = "Pure-Rust no_std+alloc Zigbee PRO Coordinator Host speaking OpenThread Multi-IID Spinel (IID 1) with NWK/APS CCM* security and Multi-PAN Storm Shaper"
 
 [features]
-default = []
+default = ["zcl-attr-parse"]
 small-crc = ["ieee802154-core/small-crc"]
 std = []
+zcl-attr-parse = []
 
 [dependencies]
 ieee802154-core = { version = "0.1.0", path = "../ieee802154-core" }

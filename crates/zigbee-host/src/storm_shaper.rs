@@ -1283,11 +1283,15 @@ impl StormShaper {
         if self.has_opposing_queued_groupcast(short_addr, target_on) {
             return false;
         }
-        if self
-            .unicast_queue
-            .iter()
-            .any(|tx| tx.dst_addr == short_addr && Self::is_uncancelled_state_mutating_tx(tx))
-        {
+        let on_off_barrier = self.unicast_barrier_start(short_addr, 1, CLUSTER_ON_OFF);
+        if self.unicast_queue.iter().enumerate().any(|(idx, tx)| {
+            tx.dst_addr == short_addr
+                && if idx < on_off_barrier {
+                    Self::is_state_mutating_on_off_or_level(tx.cluster_id, tx.dst_ep, &tx.payload)
+                } else {
+                    Self::is_uncancelled_state_mutating_tx(tx)
+                }
+        }) {
             return false;
         }
         if self

@@ -29,6 +29,7 @@ impl ZigbeeHost {
         self.clear_aged_out_child(device_ieee);
         let inserted = if !self.end_device_children.contains(&device_ieee) {
             self.end_device_children.push(device_ieee);
+            self.invalidate_export_order();
             true
         } else {
             false
@@ -169,6 +170,7 @@ impl ZigbeeHost {
             self.end_device_children.swap_remove(pos);
             self.current_end_device_children =
                 self.end_device_children.len().min(u8::MAX as usize) as u8;
+            self.invalidate_export_order();
             true
         } else {
             false
