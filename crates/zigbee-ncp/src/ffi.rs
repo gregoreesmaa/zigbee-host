@@ -383,14 +383,18 @@ impl NvStore for FfiNvStore {
     }
 
     fn len(&self, sys_id: u8, item_id: u16, sub_id: u16) -> Option<usize> {
+        self.try_len(sys_id, item_id, sub_id).ok().flatten()
+    }
+
+    fn try_len(&self, sys_id: u8, item_id: u16, sub_id: u16) -> Result<Option<usize>, ()> {
         #[cfg(feature = "ffi-nv-fallback")]
         if let Some(ref mem) = self.fallback {
-            return mem.len(sys_id, item_id, sub_id);
+            return mem.try_len(sys_id, item_id, sub_id);
         }
         let key = pack_key(sys_id, item_id, sub_id);
         match self.cache.borrow().entries.get(&key) {
-            Some(CacheEntry::Present(v)) => return Some(v.len()),
-            Some(CacheEntry::Missing) => return None,
+            Some(CacheEntry::Present(v)) => return Ok(Some(v.len())),
+            Some(CacheEntry::Missing) => return Ok(None),
             None => {}
         }
 
@@ -399,15 +403,17 @@ impl NvStore for FfiNvStore {
             let n = unsafe { len_fn(self.vtable.ctx, sys_id, item_id, sub_id) };
             if n == NV_NOT_FOUND {
                 self.cache.borrow_mut().insert(key, CacheEntry::Missing);
-                None
+                Ok(None)
             } else if n >= 0 {
-                Some(n as usize)
+                Ok(Some(n as usize))
             } else {
-                None
+                Err(())
             }
         } else {
             // Fallback: probe via `get` if `len` was not supplied.
-            let get_fn = self.vtable.get?;
+            let Some(get_fn) = self.vtable.get else {
+                return Ok(None);
+            };
             let mut buf = vec![0u8; DEFAULT_NV_READ_CAP];
             // SAFETY: Caller guarantees `vtable.get` and `vtable.ctx` are valid,
             // and `buf` provides `buf.len()` writable bytes.
@@ -424,7 +430,7 @@ impl NvStore for FfiNvStore {
             if n == NV_NOT_FOUND {
                 buf.zeroize();
                 self.cache.borrow_mut().insert(key, CacheEntry::Missing);
-                None
+                Ok(None)
             } else if n >= 0 {
                 let n_usize = n as usize;
                 let written = n_usize.min(buf.len());
@@ -437,10 +443,10 @@ impl NvStore for FfiNvStore {
                 } else {
                     buf.zeroize();
                 }
-                Some(written)
+                Ok(Some(written))
             } else {
                 buf.zeroize();
-                None
+                Err(())
             }
         }
     }
@@ -747,5 +753,49 @@ mod tests {
         assert_eq!(store.get(0x01, 0x004C, 0), Some(payload.clone()));
         // Writing the exact same cached bytes on a read-only vtable (`set: None`) MUST fail.
         assert!(!store.try_set(0x01, 0x004C, 0, &payload));
+    }
+
+    #[test]
+    fn ffi_nv_store_try_len_returns_err_on_io_failure() {
+        unsafe extern "C" fn io_err_len(
+            _ctx: *mut c_void,
+            _sys_id: u8,
+            _item_id: u16,
+            _sub_id: u16,
+        ) -> i32 {
+            -2
+        }
+        unsafe extern "C" fn io_err_get(
+            _ctx: *mut c_void,
+            _sys_id: u8,
+            _item_id: u16,
+            _sub_id: u16,
+            _out_buf: *mut u8,
+            _buf_cap: usize,
+        ) -> i32 {
+            -3
+        }
+
+        let store_len = unsafe {
+            FfiNvStore::new(ZigbeeNcpNvVtable {
+                ctx: core::ptr::null_mut(),
+                get: Some(io_err_get),
+                set: None,
+                del: None,
+                len: Some(io_err_len),
+            })
+        };
+        assert_eq!(store_len.try_len(0x00, 0x0090, 0), Err(()));
+
+        let store_get = unsafe {
+            FfiNvStore::new(ZigbeeNcpNvVtable {
+                ctx: core::ptr::null_mut(),
+                get: Some(io_err_get),
+                set: None,
+                del: None,
+                len: None,
+            })
+        };
+        assert_eq!(store_get.try_len(0x00, 0x0090, 0), Err(()));
     }
 }

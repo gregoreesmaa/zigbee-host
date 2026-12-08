@@ -196,7 +196,27 @@ impl ZigbeeHost {
                 }
                 let mut child_state_changed = false;
                 let mut cleared_sleepy = false;
-                if let Some(old_short) = self
+                if let Some(parent_short) = tc_rejoin_parent {
+                    self.handle_direct_child_roamed(parent_short, annce.nwk_addr, annce.ieee_addr);
+                    if !self.bind_short_to_ieee_with_eviction(
+                        annce.nwk_addr,
+                        annce.ieee_addr,
+                        true,
+                    ) {
+                        return Ok(Some((HostEvent::IgnoredMacFrame(FrameType::Data), None)));
+                    }
+                    self.seed_fallback_source_route_from_parent(
+                        parent_short,
+                        annce.nwk_addr,
+                        now_us,
+                    );
+                    if let Some(entry) = self.pending_tc_rejoin_fc_reset.get_mut(&annce.ieee_addr) {
+                        entry.tc_rejoin_new_short = None;
+                    }
+                    if is_direct_hop {
+                        self.pending_tc_rejoin_fc_reset.remove(&annce.ieee_addr);
+                    }
+                } else if let Some(old_short) = self
                     .ieee_to_short(annce.ieee_addr)
                     .filter(|&s| s != annce.nwk_addr)
                 {
@@ -205,33 +225,7 @@ impl ZigbeeHost {
                         .get(&annce.ieee_addr)
                         .and_then(|r| r.link_key.as_ref())
                         .is_some();
-                    if let Some(parent_short) = tc_rejoin_parent {
-                        self.handle_direct_child_roamed(
-                            parent_short,
-                            annce.nwk_addr,
-                            annce.ieee_addr,
-                        );
-                        if !self.bind_short_to_ieee_with_eviction(
-                            annce.nwk_addr,
-                            annce.ieee_addr,
-                            true,
-                        ) {
-                            return Ok(Some((HostEvent::IgnoredMacFrame(FrameType::Data), None)));
-                        }
-                        self.seed_fallback_source_route_from_parent(
-                            parent_short,
-                            annce.nwk_addr,
-                            now_us,
-                        );
-                        if let Some(entry) =
-                            self.pending_tc_rejoin_fc_reset.get_mut(&annce.ieee_addr)
-                        {
-                            entry.tc_rejoin_new_short = None;
-                        }
-                        if is_direct_hop {
-                            self.pending_tc_rejoin_fc_reset.remove(&annce.ieee_addr);
-                        }
-                    } else if annce_has_tclk || !self.is_permit_join_open(now_us) {
+                    if annce_has_tclk || !self.is_permit_join_open(now_us) {
                         return Ok(Some((HostEvent::IgnoredMacFrame(FrameType::Data), None)));
                     } else {
                         self.neighbors.remove(old_short);

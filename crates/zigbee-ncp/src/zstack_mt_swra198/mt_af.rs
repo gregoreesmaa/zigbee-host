@@ -24,7 +24,8 @@ use crate::ncp::{
     flush_host_spinel_into, is_zcl_remove_all_groups, parse_coalesced_light_zcl,
     parse_zcl_add_group_id, parse_zcl_on_off_state, parse_zcl_remove_group_id,
     push_spinel_tx_with_channel_into, register_group_member_ep_in, remove_from_all_groups_ep_in,
-    remove_from_group_ep_in, FrameQueue, ZigbeeNcp, MAC_BROADCAST_ADDR, NWK_BROADCAST_RX_ON_IDLE,
+    remove_from_group_ep_in, FrameQueue, ZigbeeNcp, COORD_SHORT_ADDR, MAC_BROADCAST_ADDR,
+    NWK_BROADCAST_RX_ON_IDLE,
 };
 use crate::zstack_mt_swra198::mt_gp::{
     sniff_zcl_gp_commissioning_mode, sniff_zcl_gp_pairing, GpKeyEntry,
@@ -254,23 +255,6 @@ pub(crate) fn handle_send_af_data(
     let is_green_power = req.dst_endpoint == ENDPOINT_GREEN_POWER
         || req.src_endpoint == ENDPOINT_GREEN_POWER
         || req.cluster_id == CLUSTER_GREEN_POWER;
-    let gp_keys_mutated = if is_green_power {
-        sniff_zcl_gp_commissioning_mode(
-            gp_commissioning_until_us,
-            gp_commissioning_exit_on_pairing,
-            req.data,
-            now_us,
-        );
-        sniff_zcl_gp_pairing(
-            gp_keys,
-            gp_replay,
-            gp_commissioning_until_us,
-            gp_commissioning_exit_on_pairing,
-            req.data,
-        )
-    } else {
-        false
-    };
     let (profile_id, effective_src_ep) = if is_green_power {
         (PROFILE_GP, ENDPOINT_GREEN_POWER)
     } else {
@@ -284,7 +268,7 @@ pub(crate) fn handle_send_af_data(
         let dst_ieee = u64::from_le_bytes(req.dst_addr);
         match host.ieee_to_short(dst_ieee) {
             Some(short) => short,
-            None => return (ZnpStatus::Failure.as_u8(), gp_keys_mutated, None),
+            None => return (ZnpStatus::Failure.as_u8(), false, None),
         }
     } else {
         req.dst_short_addr()
@@ -302,7 +286,7 @@ pub(crate) fn handle_send_af_data(
             let hdr_len = aps.encode_into(&mut aps_buf);
             let total = hdr_len + req.data.len();
             if total > MAX_PSDU_LEN - 37 {
-                return (ZnpStatus::InvalidParam.as_u8(), gp_keys_mutated, None);
+                return (ZnpStatus::InvalidParam.as_u8(), false, None);
             }
             aps_buf[hdr_len..total].copy_from_slice(req.data);
             let ok = host.enqueue_aps_broadcast(
@@ -342,7 +326,7 @@ pub(crate) fn handle_send_af_data(
             let hdr_len = aps.encode_into(&mut aps_buf);
             let total = hdr_len + req.data.len();
             if total > MAX_PSDU_LEN - 37 {
-                return (ZnpStatus::InvalidParam.as_u8(), gp_keys_mutated, None);
+                return (ZnpStatus::InvalidParam.as_u8(), false, None);
             }
             aps_buf[hdr_len..total].copy_from_slice(req.data);
             let ok = host.enqueue_aps_broadcast(nwk_dst, req.radius, aps_buf[..total].to_vec());
@@ -374,7 +358,7 @@ pub(crate) fn handle_send_af_data(
                 let hdr_len = aps.encode_into(&mut aps_buf);
                 let total = hdr_len + req.data.len();
                 if total > MAX_PSDU_LEN - 37 {
-                    return (ZnpStatus::InvalidParam.as_u8(), gp_keys_mutated, None);
+                    return (ZnpStatus::InvalidParam.as_u8(), false, None);
                 }
                 aps_buf[hdr_len..total].copy_from_slice(req.data);
                 let ok =
@@ -392,7 +376,7 @@ pub(crate) fn handle_send_af_data(
                 }
 
                 if req.data.len() > host.max_unicast_payload_len(dst_short) {
-                    return (ZnpStatus::InvalidParam.as_u8(), gp_keys_mutated, None);
+                    return (ZnpStatus::InvalidParam.as_u8(), false, None);
                 }
 
                 let ack_req = (req.options & AF_OPT_ACK_REQUEST) != 0;
@@ -500,7 +484,30 @@ pub(crate) fn handle_send_af_data(
                 ok
             }
         }
-        _ => return (ZnpStatus::UnsupportedMode.as_u8(), gp_keys_mutated, None),
+        _ => return (ZnpStatus::UnsupportedMode.as_u8(), false, None),
+    };
+
+    let gp_keys_mutated = if tx_ok
+        && req.cluster_id == CLUSTER_GREEN_POWER
+        && (matches!(req.dst_addr_mode, 0x01 | 0x0F)
+            || dst_short == COORD_SHORT_ADDR
+            || dst_short >= 0xFFF8)
+    {
+        sniff_zcl_gp_commissioning_mode(
+            gp_commissioning_until_us,
+            gp_commissioning_exit_on_pairing,
+            req.data,
+            now_us,
+        );
+        sniff_zcl_gp_pairing(
+            gp_keys,
+            gp_replay,
+            gp_commissioning_until_us,
+            gp_commissioning_exit_on_pairing,
+            req.data,
+        )
+    } else {
+        false
     };
 
     let status = if tx_ok {

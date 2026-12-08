@@ -519,7 +519,7 @@ pub enum HostEvent {
 }
 
 /// Sentinel short address in [`DeviceRecord`] when no valid 16-bit address is bound.
-const SHORT_ADDR_UNKNOWN: u16 = 0xFFFF;
+pub(in crate::host) const SHORT_ADDR_UNKNOWN: u16 = 0xFFFF;
 /// [`DeviceRecord::flags`] bit indicating `incoming_nwk_fc` has been initialized.
 const DEV_FLAG_HAS_NWK_FC: u8 = 1 << 0;
 /// [`DeviceRecord::flags`] bit indicating `incoming_aps_fc` has been initialized.

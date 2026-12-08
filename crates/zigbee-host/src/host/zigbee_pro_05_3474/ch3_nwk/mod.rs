@@ -1043,7 +1043,7 @@ impl ZigbeeHost {
                 && self.is_known_joined_device(device_ieee));
         let is_sleepy_req = !req.is_ffd() && (req.capability & (1 << 3)) == 0;
         let (has_indirect_slot, evict_denied_ieee) = if !is_known && permit_open && is_sleepy_req {
-            self.precheck_pending_join_indirect_slot(device_ieee, false, now_us)
+            self.precheck_pending_join_indirect_slot(device_ieee, true, now_us)
         } else {
             (true, None)
         };
@@ -1184,6 +1184,7 @@ impl ZigbeeHost {
                 device_ieee,
                 &rsp_bytes,
             ) {
+                let mut removed_indirect = false;
                 if status == MAC_ASSOC_STATUS_SUCCESS && !is_known {
                     self.record_pending_join_timeout(
                         device_ieee,
@@ -1191,7 +1192,7 @@ impl ZigbeeHost {
                         assigned_short,
                         now_us,
                     );
-                    let removed_indirect = self.indirect_tx_queue.remove(&device_ieee).is_some();
+                    removed_indirect = self.indirect_tx_queue.remove(&device_ieee).is_some();
                     if removed_indirect && self.indirect_tx_queue.is_empty() {
                         self.next_indirect_tx_expiry_us = u64::MAX;
                     }
@@ -1285,7 +1286,7 @@ impl ZigbeeHost {
                             self.register_rejoin_poll_alias(mac_dst, device_ieee);
                         }
                     }
-                    if pruned_empty && !enqueued {
+                    if (pruned_empty || removed_indirect) && !enqueued {
                         self.push_src_match_remove_immediate(device_ieee);
                     }
                 } else {

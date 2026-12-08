@@ -133,6 +133,15 @@ pub trait NvStore {
     /// Return the byte length of `(sys_id, item_id, sub_id)`, if present.
     fn len(&self, sys_id: u8, item_id: u16, sub_id: u16) -> Option<usize>;
 
+    /// Fallible byte length lookup for `(sys_id, item_id, sub_id)`.
+    ///
+    /// Returns `Ok(Some(len))` when present, `Ok(None)` when definitely absent,
+    /// or `Err(())` on transient storage/I/O errors so mutating commands can
+    /// fail closed rather than treating an I/O error as "not found".
+    fn try_len(&self, sys_id: u8, item_id: u16, sub_id: u16) -> Result<Option<usize>, ()> {
+        Ok(self.len(sys_id, item_id, sub_id))
+    }
+
     /// Return `true` if `(sys_id, item_id, sub_id)` exists in the store.
     fn exists(&self, sys_id: u8, item_id: u16, sub_id: u16) -> bool {
         self.len(sys_id, item_id, sub_id).is_some()

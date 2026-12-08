@@ -22,7 +22,7 @@ use crate::host::bdb_13_0402::sec10_tclk::{
 };
 use crate::host::{
     HostError, HostEvent, RxApsMeta, ZigbeeHost, COORDINATOR_SHORT_ADDR, DEV_FLAG_HAS_APS_FC,
-    DEV_FLAG_HAS_NWK_FC, DEV_FLAG_SENT_EXT_NONCE,
+    DEV_FLAG_HAS_NWK_FC, DEV_FLAG_SENT_EXT_NONCE, SHORT_ADDR_UNKNOWN,
 };
 use crate::nwk::{NwkError, NwkFrameControl, NwkHeader, ZigbeeKeyType, NWK_BROADCAST_RX_ON_IDLE};
 use crate::storm_shaper::BroadcastTx;
@@ -476,17 +476,33 @@ impl ZigbeeHost {
                         rec.flags |= DEV_FLAG_HAS_NWK_FC;
                         self.rx_fc_dirty = true;
                     }
-                    self.pending_tc_rejoin_fc_reset.remove(&fc_ieee);
-                } else if self
-                    .pending_tc_rejoin_fc_reset
-                    .remove(&aps_originator_ieee)
-                    .is_some_and(|entry| {
-                        entry.allow_fc_reset
-                            && now_us.saturating_sub(entry.ts_us)
-                                <= crate::host::PENDING_TC_REJOIN_FC_RESET_TTL_US
-                    })
-                    && (was_relayed || auth_src_ieee != aps_originator_ieee)
+                    if let Some(entry) = self.pending_tc_rejoin_fc_reset.get_mut(&fc_ieee) {
+                        if entry.tc_rejoin_new_short.is_some() {
+                            entry.allow_fc_reset = false;
+                        } else {
+                            self.pending_tc_rejoin_fc_reset.remove(&fc_ieee);
+                        }
+                    }
+                } else if (was_relayed || auth_src_ieee != aps_originator_ieee)
+                    && self
+                        .pending_tc_rejoin_fc_reset
+                        .get(&aps_originator_ieee)
+                        .is_some_and(|entry| {
+                            entry.allow_fc_reset
+                                && now_us.saturating_sub(entry.ts_us)
+                                    <= crate::host::PENDING_TC_REJOIN_FC_RESET_TTL_US
+                        })
                 {
+                    if let Some(entry) = self
+                        .pending_tc_rejoin_fc_reset
+                        .get_mut(&aps_originator_ieee)
+                    {
+                        if entry.tc_rejoin_new_short.is_some() {
+                            entry.allow_fc_reset = false;
+                        } else {
+                            self.pending_tc_rejoin_fc_reset.remove(&aps_originator_ieee);
+                        }
+                    }
                     if let Some(rec) = self.ensure_device_entry_mut(aps_originator_ieee) {
                         rec.incoming_nwk_fc = 0;
                         rec.flags &= !DEV_FLAG_HAS_NWK_FC;
@@ -788,9 +804,11 @@ impl ZigbeeHost {
                             .retain(|r| r.src_short != upd.device_short);
                         self.last_confirm_keys
                             .retain(|&(s, _, _)| s != upd.device_short);
-                        self.clear_pending_tunnel_retry(upd.device_ieee);
-                        self.pending_join_timeouts.remove(&upd.device_ieee);
+                    } else {
+                        self.clear_aps_frag_slots_for(SHORT_ADDR_UNKNOWN, Some(upd.device_ieee));
                     }
+                    self.clear_pending_tunnel_retry(upd.device_ieee);
+                    self.pending_join_timeouts.remove(&upd.device_ieee);
                     if child_state_changed {
                         self.addr_table_dirty = true;
                     }
@@ -1064,9 +1082,10 @@ impl ZigbeeHost {
                     let tc_rejoin_new_short = if originator_has_unique_key
                         && upd.device_short != COORDINATOR_SHORT_ADDR
                         && upd.device_short < 0xFFF8
-                        && self
-                            .ieee_to_short(upd.device_ieee)
-                            .is_some_and(|old_short| old_short != upd.device_short)
+                        && (parent_short != COORDINATOR_SHORT_ADDR
+                            || self
+                                .ieee_to_short(upd.device_ieee)
+                                .is_some_and(|old_short| old_short != upd.device_short))
                         && self
                             .short_to_ieee
                             .get(&upd.device_short)

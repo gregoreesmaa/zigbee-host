@@ -587,6 +587,12 @@ impl<N: NvStore> ZnpServer<N> {
         self.assoc_relations.remove(&short_addr);
     }
 
+    /// Clear all tracked associated device entries and their node relations.
+    pub fn clear_assoc_devices(&mut self) {
+        self.assoc_devices.clear();
+        self.assoc_relations.clear();
+    }
+
     /// Notify the ZNP server that the host stack has formed/restored the network.
     ///
     /// Transitions device state to [`ZdoDeviceState::ZbCoord`] and returns the
@@ -776,10 +782,19 @@ impl<N: NvStore> ZnpServer<N> {
 
     /// Build `ZDO_LEAVE_IND` frame.
     pub fn build_zdo_leave_ind(&mut self, ind: &ZdoLeaveInd) -> MtFrame {
-        if ind.rejoin == 0 {
-            self.addr_mgr.remove(&u64::from_le_bytes(ind.ext_addr));
-            self.assoc_devices.retain(|&a| a != ind.src_addr);
-            self.assoc_relations.remove(&ind.src_addr);
+        if ind.rejoin == 0 && !self.use_external_addr_mgr {
+            let ieee = u64::from_le_bytes(ind.ext_addr);
+            let old_short = self.addr_mgr.remove(&ieee);
+            if let Some(s) = old_short {
+                if !self.addr_mgr.values().any(|&v| v == s) {
+                    self.assoc_devices.retain(|&a| a != s);
+                    self.assoc_relations.remove(&s);
+                }
+            }
+            if !self.addr_mgr.values().any(|&v| v == ind.src_addr) {
+                self.assoc_devices.retain(|&a| a != ind.src_addr);
+                self.assoc_relations.remove(&ind.src_addr);
+            }
         }
         ind.to_frame()
     }
@@ -1039,41 +1054,45 @@ impl<N: NvStore> ZnpServer<N> {
                 };
                 match parsed {
                     Some((id, item_len, init_data)) => {
-                        let status = if self
-                            .nv_effective_len(NV_SYS_ID_OSAL, id, NV_OSAL_SUB_ID)
-                            .is_some()
-                        {
-                            ZnpStatus::Success.as_u8()
-                        } else {
-                            let target_len = usize::from(item_len).max(init_data.len());
-                            if target_len > MAX_NV_ITEM_LEN {
-                                ZnpStatus::NvBadItemLen.as_u8()
-                            } else if target_len <= 256 {
-                                let mut buf = Zeroizing::new([0u8; 256]);
-                                let copy_len = init_data.len().min(target_len);
-                                buf[..copy_len].copy_from_slice(&init_data[..copy_len]);
-                                if self.nv.try_set(
-                                    NV_SYS_ID_OSAL,
-                                    id,
-                                    NV_OSAL_SUB_ID,
-                                    &buf[..target_len],
-                                ) {
-                                    self.clear_virtual_nv_tombstone(
+                        let status = match self.nv_try_effective_len(
+                            NV_SYS_ID_OSAL,
+                            id,
+                            NV_OSAL_SUB_ID,
+                        ) {
+                            Err(()) => ZnpStatus::NvOperFailed.as_u8(),
+                            Ok(Some(_)) => ZnpStatus::Success.as_u8(),
+                            Ok(None) => {
+                                let target_len = usize::from(item_len).max(init_data.len());
+                                if target_len > MAX_NV_ITEM_LEN {
+                                    ZnpStatus::NvBadItemLen.as_u8()
+                                } else if target_len <= 256 {
+                                    let mut buf = Zeroizing::new([0u8; 256]);
+                                    let copy_len = init_data.len().min(target_len);
+                                    buf[..copy_len].copy_from_slice(&init_data[..copy_len]);
+                                    if self.nv.try_set(
                                         NV_SYS_ID_OSAL,
                                         id,
                                         NV_OSAL_SUB_ID,
-                                    );
-                                    self.sync_from_osal_nv(id, &buf[..target_len]);
-                                    ZnpStatus::NvItemUninit.as_u8()
+                                        &buf[..target_len],
+                                    ) {
+                                        self.clear_virtual_nv_tombstone(
+                                            NV_SYS_ID_OSAL,
+                                            id,
+                                            NV_OSAL_SUB_ID,
+                                        );
+                                        self.sync_from_osal_nv(id, &buf[..target_len]);
+                                        ZnpStatus::NvItemUninit.as_u8()
+                                    } else {
+                                        ZnpStatus::NvOperFailed.as_u8()
+                                    }
                                 } else {
-                                    ZnpStatus::NvOperFailed.as_u8()
-                                }
-                            } else {
-                                let mut buf = vec![0u8; target_len];
-                                let copy_len = init_data.len().min(target_len);
-                                buf[..copy_len].copy_from_slice(&init_data[..copy_len]);
-                                let status =
-                                    if self.nv.try_set(NV_SYS_ID_OSAL, id, NV_OSAL_SUB_ID, &buf) {
+                                    let mut buf = vec![0u8; target_len];
+                                    let copy_len = init_data.len().min(target_len);
+                                    buf[..copy_len].copy_from_slice(&init_data[..copy_len]);
+                                    let status = if self
+                                        .nv
+                                        .try_set(NV_SYS_ID_OSAL, id, NV_OSAL_SUB_ID, &buf)
+                                    {
                                         self.clear_virtual_nv_tombstone(
                                             NV_SYS_ID_OSAL,
                                             id,
@@ -1084,8 +1103,9 @@ impl<N: NvStore> ZnpServer<N> {
                                     } else {
                                         ZnpStatus::NvOperFailed.as_u8()
                                     };
-                                buf.as_mut_slice().zeroize();
-                                status
+                                    buf.as_mut_slice().zeroize();
+                                    status
+                                }
                             }
                         };
                         emit_status_srsp(
@@ -1155,17 +1175,39 @@ impl<N: NvStore> ZnpServer<N> {
             }
             sys_cmd::OSAL_NV_DELETE => match SysOsalNvDeleteReq::decode(frame.payload) {
                 Ok(req) => {
-                    let status = match self.nv_effective_len(NV_SYS_ID_OSAL, req.id, NV_OSAL_SUB_ID)
-                    {
-                        None => ZnpStatus::NvItemUninit.as_u8(),
-                        Some(len) if len != usize::from(req.item_len) => {
+                    let status = match self.nv.try_len(NV_SYS_ID_OSAL, req.id, NV_OSAL_SUB_ID) {
+                        Err(()) => ZnpStatus::NvOperFailed.as_u8(),
+                        Ok(Some(len)) if len != usize::from(req.item_len) => {
                             ZnpStatus::NvBadItemLen.as_u8()
                         }
-                        Some(_) => {
-                            let _ = self.nv.delete_osal(req.id);
-                            let _ =
-                                self.tombstone_virtual_nv(NV_SYS_ID_OSAL, req.id, NV_OSAL_SUB_ID);
-                            ZnpStatus::Success.as_u8()
+                        Ok(Some(_)) => {
+                            if self.nv.delete_osal(req.id) {
+                                let _ = self.tombstone_virtual_nv(
+                                    NV_SYS_ID_OSAL,
+                                    req.id,
+                                    NV_OSAL_SUB_ID,
+                                );
+                                ZnpStatus::Success.as_u8()
+                            } else {
+                                ZnpStatus::NvOperFailed.as_u8()
+                            }
+                        }
+                        Ok(None) => {
+                            match self.nv_default_len_active(NV_SYS_ID_OSAL, req.id, NV_OSAL_SUB_ID)
+                            {
+                                None => ZnpStatus::NvItemUninit.as_u8(),
+                                Some(len) if len != usize::from(req.item_len) => {
+                                    ZnpStatus::NvBadItemLen.as_u8()
+                                }
+                                Some(_) => {
+                                    let _ = self.tombstone_virtual_nv(
+                                        NV_SYS_ID_OSAL,
+                                        req.id,
+                                        NV_OSAL_SUB_ID,
+                                    );
+                                    ZnpStatus::Success.as_u8()
+                                }
+                            }
                         }
                     };
                     emit_status_srsp(MtSubsys::Sys, sys_cmd::OSAL_NV_DELETE, status, on_response);
@@ -1294,24 +1336,26 @@ impl<N: NvStore> ZnpServer<N> {
                 Ok(req) => {
                     let (sys_id, item_id, sub_id) =
                         normalize_nv_key(req.sys_id, req.item_id, req.sub_id);
-                    let status = if self.nv.exists(sys_id, item_id, sub_id) {
-                        ZnpStatus::NvOperFailed.as_u8()
-                    } else if req.length as usize > MAX_NV_ITEM_LEN {
-                        ZnpStatus::NvBadItemLen.as_u8()
-                    } else {
-                        static ZEROS: [u8; 256] = [0u8; 256];
-                        let len = req.length as usize;
-                        let written = if len <= ZEROS.len() {
-                            self.nv.try_set(sys_id, item_id, sub_id, &ZEROS[..len])
-                        } else {
-                            let zeros = vec![0u8; len];
-                            self.nv.try_set(sys_id, item_id, sub_id, &zeros)
-                        };
-                        if written {
-                            self.clear_virtual_nv_tombstone(sys_id, item_id, sub_id);
-                            ZnpStatus::Success.as_u8()
-                        } else {
-                            ZnpStatus::NvOperFailed.as_u8()
+                    let status = match self.nv.try_len(sys_id, item_id, sub_id) {
+                        Err(()) | Ok(Some(_)) => ZnpStatus::NvOperFailed.as_u8(),
+                        Ok(None) if req.length as usize > MAX_NV_ITEM_LEN => {
+                            ZnpStatus::NvBadItemLen.as_u8()
+                        }
+                        Ok(None) => {
+                            static ZEROS: [u8; 256] = [0u8; 256];
+                            let len = req.length as usize;
+                            let written = if len <= ZEROS.len() {
+                                self.nv.try_set(sys_id, item_id, sub_id, &ZEROS[..len])
+                            } else {
+                                let zeros = vec![0u8; len];
+                                self.nv.try_set(sys_id, item_id, sub_id, &zeros)
+                            };
+                            if written {
+                                self.clear_virtual_nv_tombstone(sys_id, item_id, sub_id);
+                                ZnpStatus::Success.as_u8()
+                            } else {
+                                ZnpStatus::NvOperFailed.as_u8()
+                            }
                         }
                     };
                     emit_status_srsp(MtSubsys::Sys, sys_cmd::NV_CREATE, status, on_response);
@@ -1329,12 +1373,23 @@ impl<N: NvStore> ZnpServer<N> {
                 Ok(req) => {
                     let (sys_id, item_id, sub_id) =
                         normalize_nv_key(req.sys_id, req.item_id, req.sub_id);
-                    let deleted_stored = self.nv.delete(sys_id, item_id, sub_id);
-                    let tombstoned = self.tombstone_virtual_nv(sys_id, item_id, sub_id);
-                    let status = if deleted_stored || tombstoned {
-                        ZnpStatus::Success.as_u8()
-                    } else {
-                        ZnpStatus::NvOperFailed.as_u8()
+                    let status = match self.nv.try_len(sys_id, item_id, sub_id) {
+                        Err(()) => ZnpStatus::NvOperFailed.as_u8(),
+                        Ok(Some(_)) => {
+                            if self.nv.delete(sys_id, item_id, sub_id) {
+                                let _ = self.tombstone_virtual_nv(sys_id, item_id, sub_id);
+                                ZnpStatus::Success.as_u8()
+                            } else {
+                                ZnpStatus::NvOperFailed.as_u8()
+                            }
+                        }
+                        Ok(None) => {
+                            if self.tombstone_virtual_nv(sys_id, item_id, sub_id) {
+                                ZnpStatus::Success.as_u8()
+                            } else {
+                                ZnpStatus::NvOperFailed.as_u8()
+                            }
+                        }
                     };
                     emit_status_srsp(MtSubsys::Sys, sys_cmd::NV_DELETE, status, on_response);
                 }
@@ -2856,6 +2911,19 @@ impl<N: NvStore> ZnpServer<N> {
             .or_else(|| self.nv_default_len_active(sys_id, item_id, sub_id))
     }
 
+    #[inline]
+    fn nv_try_effective_len(
+        &self,
+        sys_id: u8,
+        item_id: u16,
+        sub_id: u16,
+    ) -> Result<Option<usize>, ()> {
+        match self.nv.try_len(sys_id, item_id, sub_id)? {
+            Some(len) => Ok(Some(len)),
+            None => Ok(self.nv_default_len_active(sys_id, item_id, sub_id)),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     fn emit_nv_read_rsp(
@@ -3014,7 +3082,10 @@ impl<N: NvStore> ZnpServer<N> {
         if end > MAX_NV_ITEM_LEN {
             return ZnpStatus::NvBadItemLen.as_u8();
         }
-        let existing_len = self.nv.len(sys_id, item_id, sub_id);
+        let existing_len = match self.nv.try_len(sys_id, item_id, sub_id) {
+            Ok(len) => len,
+            Err(()) => return ZnpStatus::NvOperFailed.as_u8(),
+        };
         if end <= 256 {
             let default_len = if existing_len.is_none() {
                 self.nv_default_len_active(sys_id, item_id, sub_id)

@@ -855,6 +855,7 @@ impl GpReplayTable {
         let mut exact_idx: Option<usize> = None;
         let mut ieee_wildcard_max: Option<(usize, u32)> = None;
         let mut ieee_any_max_fc: Option<u32> = None;
+        let mut ieee_any_individual = false;
         let is_ieee_wildcard_ep = app_id == GpAppId::Ieee && matches!(ep, 0x00 | 0xFF);
 
         for (i, entry) in self.entries.iter().enumerate() {
@@ -864,13 +865,18 @@ impl GpReplayTable {
                         exact_idx = Some(i);
                     }
                     if app_id == GpAppId::Ieee {
-                        ieee_any_max_fc =
-                            Some(ieee_any_max_fc.map_or(entry.last_fc, |m| m.max(entry.last_fc)));
-                        if matches!(entry.endpoint, 0x00 | 0xFF)
-                            && (is_ieee_wildcard_ep || !is_individual || entry.is_individual)
-                            && ieee_wildcard_max.is_none_or(|(_, w_fc)| entry.last_fc > w_fc)
-                        {
-                            ieee_wildcard_max = Some((i, entry.last_fc));
+                        if entry.is_individual {
+                            ieee_any_individual = true;
+                        }
+                        if !is_individual || entry.is_individual {
+                            ieee_any_max_fc = Some(
+                                ieee_any_max_fc.map_or(entry.last_fc, |m| m.max(entry.last_fc)),
+                            );
+                            if matches!(entry.endpoint, 0x00 | 0xFF)
+                                && ieee_wildcard_max.is_none_or(|(_, w_fc)| entry.last_fc > w_fc)
+                            {
+                                ieee_wildcard_max = Some((i, entry.last_fc));
+                            }
                         }
                     }
                 }
@@ -887,12 +893,18 @@ impl GpReplayTable {
 
         if app_id == GpAppId::Ieee {
             if is_ieee_wildcard_ep {
+                if !is_individual && ieee_any_individual {
+                    return Err(GpError::ReplayDetected);
+                }
                 if let Some(max_fc) = ieee_any_max_fc {
                     if fc <= max_fc {
                         return Err(GpError::ReplayDetected);
                     }
                 }
                 if let Some(idx) = exact_idx.or_else(|| ieee_wildcard_max.map(|(i, _)| i)) {
+                    if !is_individual && self.entries[idx].is_individual {
+                        return Err(GpError::ReplayDetected);
+                    }
                     self.seq = self.seq.wrapping_add(1);
                     let entry = &mut self.entries[idx];
                     entry.last_fc = fc;
@@ -902,11 +914,17 @@ impl GpReplayTable {
                 }
             } else {
                 if let Some(idx) = exact_idx {
+                    if !is_individual && self.entries[idx].is_individual {
+                        return Err(GpError::ReplayDetected);
+                    }
                     if fc <= self.entries[idx].last_fc {
                         return Err(GpError::ReplayDetected);
                     }
                 }
-                if let Some((_, w_fc)) = ieee_wildcard_max {
+                if let Some((w_idx, w_fc)) = ieee_wildcard_max {
+                    if !is_individual && self.entries[w_idx].is_individual {
+                        return Err(GpError::ReplayDetected);
+                    }
                     if fc <= w_fc {
                         return Err(GpError::ReplayDetected);
                     }
@@ -922,6 +940,9 @@ impl GpReplayTable {
             }
         } else if let Some(idx) = exact_idx {
             let entry = &mut self.entries[idx];
+            if !is_individual && entry.is_individual {
+                return Err(GpError::ReplayDetected);
+            }
             if fc <= entry.last_fc {
                 return Err(GpError::ReplayDetected);
             }
@@ -989,6 +1010,23 @@ impl GpReplayTable {
             ),
         };
         self.check_and_update_ep_with_key_type(frame.app_id, device_id, endpoint, fc, is_individual)
+    }
+
+    /// Return `true` if the replay table holds an occupied individual-key (`is_individual == true`)
+    /// entry matching `(app_id, device_id, ep)` (exact match, stored wildcard `0x00`/`0xFF`, or
+    /// any endpoint for that IEEE when incoming `ep` is `0x00`/`0xFF`).
+    pub fn has_individual_ep(&self, app_id: GpAppId, device_id: u64, ep: u8) -> bool {
+        let ep = Self::normalize_endpoint(app_id, ep);
+        let is_ieee_wildcard_ep = app_id == GpAppId::Ieee && matches!(ep, 0x00 | 0xFF);
+        self.entries.iter().any(|e| {
+            e.occupied
+                && e.is_individual
+                && e.app_id == app_id
+                && e.device_id == device_id
+                && (e.endpoint == ep
+                    || (app_id == GpAppId::Ieee
+                        && (is_ieee_wildcard_ep || matches!(e.endpoint, 0x00 | 0xFF))))
+        })
     }
 
     /// Return the last accepted security frame counter for `(app_id, device_id)` (endpoint `0`).

@@ -196,8 +196,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
         now_us: u64,
     ) {
         if !rejoin {
-            self.remove_from_all_groups(short_addr);
-            self.server.remove_assoc_short_addr(short_addr);
+            self.remove_device_on_leave(short_addr, ieee);
         }
         let (request, remove_children) = self
             .host

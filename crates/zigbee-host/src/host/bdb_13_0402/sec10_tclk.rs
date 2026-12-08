@@ -699,13 +699,20 @@ impl ZigbeeHost {
                                     .is_some()
                         });
                     if !blocked_by_tclk_collision {
+                        let preserved_route = (pjt.parent_short != COORDINATOR_SHORT_ADDR
+                            && was_relayed)
+                            .then(|| self.source_routes.get_relays(src_short).map(<[u16]>::to_vec))
+                            .flatten();
                         self.handle_direct_child_roamed(pjt.parent_short, src_short, cmd.src_ieee);
                         self.bind_short_to_ieee(src_short, cmd.src_ieee);
                         if pjt.parent_short == COORDINATOR_SHORT_ADDR {
                             if !was_relayed {
                                 self.source_routes.remove(src_short);
                             }
-                        } else {
+                        } else if let Some(relays) = preserved_route {
+                            self.source_routes.insert(src_short, relays, now_us);
+                        } else if was_relayed && self.source_routes.get_relays(src_short).is_none()
+                        {
                             self.seed_fallback_source_route_from_parent(
                                 pjt.parent_short,
                                 src_short,
@@ -935,16 +942,15 @@ impl ZigbeeHost {
                             if !was_relayed {
                                 self.source_routes.remove(src_addr);
                             }
-                        } else if was_relayed
-                            && (!use_initial_join_key
-                                || self.source_routes.get_relays(src_addr).is_none())
-                        {
+                        } else if was_relayed {
                             self.pending_rejoin_sleepy.remove(&aps_originator_ieee);
-                            self.seed_fallback_source_route_from_parent(
-                                pjt.parent_short,
-                                src_addr,
-                                now_us,
-                            );
+                            if self.source_routes.get_relays(src_addr).is_none() {
+                                self.seed_fallback_source_route_from_parent(
+                                    pjt.parent_short,
+                                    src_addr,
+                                    now_us,
+                                );
+                            }
                         }
                     }
                 }
@@ -1086,17 +1092,30 @@ impl ZigbeeHost {
                         rec.flags |= DEV_FLAG_HAS_NWK_FC;
                         self.rx_fc_dirty = true;
                     }
-                    self.pending_tc_rejoin_fc_reset.remove(&fc_ieee);
-                } else if self
-                    .pending_tc_rejoin_fc_reset
-                    .remove(&verify.src_ieee)
-                    .is_some_and(|entry| {
-                        entry.allow_fc_reset
-                            && now_us.saturating_sub(entry.ts_us)
-                                <= crate::host::PENDING_TC_REJOIN_FC_RESET_TTL_US
-                    })
-                    && was_relayed
+                    if let Some(entry) = self.pending_tc_rejoin_fc_reset.get_mut(&fc_ieee) {
+                        if entry.tc_rejoin_new_short.is_some() {
+                            entry.allow_fc_reset = false;
+                        } else {
+                            self.pending_tc_rejoin_fc_reset.remove(&fc_ieee);
+                        }
+                    }
+                } else if was_relayed
+                    && self
+                        .pending_tc_rejoin_fc_reset
+                        .get(&verify.src_ieee)
+                        .is_some_and(|entry| {
+                            entry.allow_fc_reset
+                                && now_us.saturating_sub(entry.ts_us)
+                                    <= crate::host::PENDING_TC_REJOIN_FC_RESET_TTL_US
+                        })
                 {
+                    if let Some(entry) = self.pending_tc_rejoin_fc_reset.get_mut(&verify.src_ieee) {
+                        if entry.tc_rejoin_new_short.is_some() {
+                            entry.allow_fc_reset = false;
+                        } else {
+                            self.pending_tc_rejoin_fc_reset.remove(&verify.src_ieee);
+                        }
+                    }
                     if let Some(rec) = self.ensure_device_entry_mut(verify.src_ieee) {
                         rec.incoming_nwk_fc = 0;
                         rec.flags &= !DEV_FLAG_HAS_NWK_FC;

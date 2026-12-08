@@ -142,12 +142,55 @@ impl ZigbeeHost {
                         .get(&device_ieee)
                         .and_then(|r| r.link_key)
                         .is_some();
-                    let (has_indirect_slot, evict_denied_ieee) = self
+                    let will_preserve_verified_existing =
+                        has_verified_tclk && existing_short.is_some();
+                    let (mut has_indirect_slot, mut evict_denied_ieee) = self
                         .precheck_pending_join_indirect_slot(
                             device_ieee,
                             !has_verified_tclk,
                             now_us,
                         );
+                    if has_indirect_slot
+                        && will_preserve_verified_existing
+                        && !self.indirect_tx_queue.contains_key(&device_ieee)
+                    {
+                        let denied_devices_count = self
+                            .indirect_tx_queue
+                            .values()
+                            .filter(|q| q.iter().any(|e| e.is_denied))
+                            .count();
+                        if denied_devices_count >= MAX_DENIED_ASSOC_INDIRECT_DEVICES {
+                            let candidate = evict_denied_ieee
+                                .filter(|&evict_ieee| {
+                                    self.devices
+                                        .get(&evict_ieee)
+                                        .and_then(|r| r.link_key)
+                                        .is_none()
+                                })
+                                .or_else(|| {
+                                    self.indirect_tx_queue
+                                        .iter()
+                                        .filter(|(&ieee, q)| {
+                                            !q.is_empty()
+                                                && q.iter().all(|e| e.is_denied)
+                                                && self
+                                                    .devices
+                                                    .get(&ieee)
+                                                    .and_then(|r| r.link_key)
+                                                    .is_none()
+                                        })
+                                        .min_by_key(|(&ieee, q)| {
+                                            (q.front().map_or(0, |e| e.enqueued_at_us), ieee)
+                                        })
+                                        .map(|(&ieee, _)| ieee)
+                                });
+                            if let Some(evict_ieee) = candidate {
+                                evict_denied_ieee = Some(evict_ieee);
+                            } else {
+                                has_indirect_slot = false;
+                            }
+                        }
+                    }
                     if (!is_ffd
                         && !already_end_device_child
                         && self.end_device_children.len()

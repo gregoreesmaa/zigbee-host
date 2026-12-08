@@ -56,7 +56,9 @@ fn lookup_gp_key(
         GpAppId::Ieee => src_ieee.and_then(|ieee| {
             let ep = endpoint.unwrap_or(0);
             // 14-0563-19 §A.3.6.1.3 (p. 184): match exact (IEEE, endpoint) first;
-            // fall back to wildcard endpoint 0xFF or 0x00 only if no exact entry exists.
+            // fall back to wildcard endpoint 0xFF or 0x00, or if the incoming frame
+            // carries a wildcard endpoint (0x00 | 0xFF), fall back to any provisioned
+            // endpoint for that IEEE.
             gp_keys
                 .iter()
                 .find(|e| e.id == GpKeyId::Ieee { ieee, endpoint: ep })
@@ -70,6 +72,13 @@ fn lookup_gp_key(
                             } if k_ieee == ieee
                         )
                     })
+                })
+                .or_else(|| {
+                    matches!(ep, 0x00 | 0xFF).then(|| {
+                        gp_keys.iter().find(|e| {
+                            matches!(e.id, GpKeyId::Ieee { ieee: k_ieee, .. } if k_ieee == ieee)
+                        })
+                    })?
                 })
                 .map(|e| (Zeroizing::new(*e.key), e.sec_key_type))
         }),
@@ -140,6 +149,17 @@ impl<N: NvStore> ZigbeeNcp<N> {
                         mutated = true;
                     }
                 } else {
+                    if let GpKeyId::Ieee { ieee, endpoint } = key_id {
+                        if matches!(endpoint, 0x00 | 0xFF) {
+                            self.gp_keys.retain(|e| {
+                                !matches!(
+                                    e.id,
+                                    GpKeyId::Ieee { ieee: k_ieee, endpoint: k_ep }
+                                        if k_ieee == ieee && !matches!(k_ep, 0x00 | 0xFF)
+                                )
+                            });
+                        }
+                    }
                     if self.gp_keys.len() >= MAX_GP_KEYS {
                         self.gp_keys.remove(0);
                     }
@@ -148,6 +168,14 @@ impl<N: NvStore> ZigbeeNcp<N> {
                         key,
                         sec_key_type,
                     });
+                    if let Some(replay) = self.gp_replay.as_deref_mut() {
+                        let (app_id, dev_id, ep) = key_id.to_app_device_and_ep();
+                        if app_id == GpAppId::Ieee && matches!(ep, 0x00 | 0xFF) {
+                            replay.remove_all_ep(app_id, dev_id);
+                        } else {
+                            replay.remove_ep(app_id, dev_id, ep);
+                        }
+                    }
                     mutated = true;
                 }
             }
@@ -300,9 +328,19 @@ impl<N: NvStore> ZigbeeNcp<N> {
                             .iter()
                             .any(|k| matches!(k.id, GpKeyId::Ieee { ieee, .. } if ieee == dev_ieee))
                     });
+                let dev_id_for_replay = match gp.app_id {
+                    GpAppId::SrcId => gp.src_id.map(u64::from),
+                    GpAppId::Ieee => gp.src_ieee,
+                };
+                let has_pinned_individual_replay = dev_id_for_replay.is_some_and(|dev_id| {
+                    self.gp_replay.as_deref().is_some_and(|r| {
+                        r.has_individual_ep(gp.app_id, dev_id, gp.endpoint.unwrap_or(0))
+                    })
+                });
                 let fallback_nwk_key = if explicit_entry.is_none()
                     && !gp.security_key
                     && !is_wildcard_ieee_with_provisioned_key
+                    && !has_pinned_individual_replay
                 {
                     // ZGP 14-0563 §A.1.4.1.3: SecurityKey == 0 uses the shared
                     // Zigbee NWK key when no explicit per-GPD key is provisioned.
@@ -679,6 +717,17 @@ pub(crate) fn sniff_zcl_gp_pairing(
                     mutated = true;
                 }
             } else {
+                if let GpKeyId::Ieee { ieee, endpoint } = key_id {
+                    if matches!(endpoint, 0x00 | 0xFF) {
+                        gp_keys.retain(|e| {
+                            !matches!(
+                                e.id,
+                                GpKeyId::Ieee { ieee: k_ieee, endpoint: k_ep }
+                                    if k_ieee == ieee && !matches!(k_ep, 0x00 | 0xFF)
+                            )
+                        });
+                    }
+                }
                 if gp_keys.len() >= MAX_GP_KEYS {
                     gp_keys.remove(0);
                 }
@@ -687,6 +736,14 @@ pub(crate) fn sniff_zcl_gp_pairing(
                     key,
                     sec_key_type,
                 });
+                if let Some(replay) = gp_replay.as_deref_mut() {
+                    let (gp_app_id, dev_id, ep) = key_id.to_app_device_and_ep();
+                    if gp_app_id == GpAppId::Ieee && matches!(ep, 0x00 | 0xFF) {
+                        replay.remove_all_ep(gp_app_id, dev_id);
+                    } else {
+                        replay.remove_ep(gp_app_id, dev_id, ep);
+                    }
+                }
                 mutated = true;
             }
         }
