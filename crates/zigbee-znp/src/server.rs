@@ -1111,14 +1111,13 @@ impl<N: NvStore> ZnpServer<N> {
             }
             sys_cmd::SET_EXTADDR => match SysSetExtAddrReq::decode(frame.payload) {
                 Ok(req) => {
-                    self.ieee_addr = req.ext_addr;
-                    self.set_osal_if_changed(NV_EXTADDR, &req.ext_addr);
-                    emit_status_srsp(
-                        MtSubsys::Sys,
-                        sys_cmd::SET_EXTADDR,
-                        ZnpStatus::Success.as_u8(),
-                        on_response,
-                    );
+                    let status = if self.set_osal_if_changed(NV_EXTADDR, &req.ext_addr) {
+                        self.ieee_addr = req.ext_addr;
+                        ZnpStatus::Success.as_u8()
+                    } else {
+                        ZnpStatus::NvOperFailed.as_u8()
+                    };
+                    emit_status_srsp(MtSubsys::Sys, sys_cmd::SET_EXTADDR, status, on_response);
                 }
                 Err(_) => {
                     emit_status_srsp(

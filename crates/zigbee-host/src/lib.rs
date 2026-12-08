@@ -10644,6 +10644,7 @@ mod tests {
             &mut sp_buf,
         )
         .unwrap();
+        host.import_backup_device(relay_short, relay_ieee, None);
         host.permit_join(60, 0);
         assert_eq!(
             host.handle_spinel_rx(&sp_buf[..sp_len], 1_000).unwrap(),

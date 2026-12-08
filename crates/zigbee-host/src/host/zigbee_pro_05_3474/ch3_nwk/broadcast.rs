@@ -30,6 +30,10 @@ pub(in crate::host) const MAX_INCOMING_BTT_ENTRIES: usize = 32;
 /// noisy or compromised sender from exhausting all 32 BTT slots and blackholing other sources.
 pub(in crate::host) const MAX_INCOMING_BTT_PER_SRC: usize = 6;
 
+/// Maximum concurrent incoming BTT entries held by untrusted (unknown & unbound) senders while
+/// Permit-Join is open (`4`), preventing fabricated `aux.source_ieee` floods from exhausting BTT.
+pub(in crate::host) const MAX_INCOMING_BTT_UNTRUSTED: usize = 4;
+
 /// Single Broadcast Transaction Record (`05-3474-23` §3.6.6 Table 3-81, p. 394).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct IncomingBttEntry {
@@ -37,6 +41,7 @@ struct IncomingBttEntry {
     auth_src_ieee: u64,
     seq_num: u8,
     inserted_at_us: u64,
+    trusted: bool,
 }
 
 /// Incoming NWK Broadcast Transaction Table (BTT) keyed on `(src_addr, seq_num)` with
@@ -62,6 +67,7 @@ impl IncomingBtt {
         src_addr: u16,
         auth_src_ieee: u64,
         seq_num: u8,
+        trusted: bool,
         now_us: u64,
     ) -> bool {
         self.entries
@@ -83,17 +89,36 @@ impl IncomingBtt {
             .iter()
             .filter(|e| e.auth_src_ieee == auth_src_ieee)
             .count();
-        if src_count >= MAX_INCOMING_BTT_PER_SRC
-            || ieee_count >= MAX_INCOMING_BTT_PER_SRC
-            || self.entries.len() >= MAX_INCOMING_BTT_ENTRIES
-        {
+        if src_count >= MAX_INCOMING_BTT_PER_SRC || ieee_count >= MAX_INCOMING_BTT_PER_SRC {
             return false;
+        }
+        if !trusted {
+            let untrusted_count = self.entries.iter().filter(|e| !e.trusted).count();
+            if untrusted_count >= MAX_INCOMING_BTT_UNTRUSTED
+                || self.entries.len() >= MAX_INCOMING_BTT_ENTRIES
+            {
+                return false;
+            }
+        } else if self.entries.len() >= MAX_INCOMING_BTT_ENTRIES {
+            let evict_idx = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| !e.trusted)
+                .min_by_key(|(_, e)| e.inserted_at_us)
+                .map(|(idx, _)| idx);
+            if let Some(idx) = evict_idx {
+                self.entries.remove(idx);
+            } else {
+                return false;
+            }
         }
         self.entries.push(IncomingBttEntry {
             src_addr,
             auth_src_ieee,
             seq_num,
             inserted_at_us: now_us,
+            trusted,
         });
         true
     }
@@ -250,17 +275,19 @@ impl ZigbeeHost {
         mac_src: Addr,
         auth_src_ieee: u64,
         nwk_payload: &[u8],
+        auth_src_trusted: bool,
         now_us: u64,
     ) -> Result<bool, HostError> {
         if !self.incoming_btt.record(
             nwk_header.src_addr,
             auth_src_ieee,
             nwk_header.seq_num,
+            auth_src_trusted,
             now_us,
         ) {
             return Ok(false);
         }
-        if nwk_header.radius > 1 {
+        if auth_src_trusted && nwk_header.radius > 1 {
             let mut relay_hdr = nwk_header.clone();
             relay_hdr.radius -= 1;
             relay_hdr.frame_ctrl.discover_route = NwkDiscoverRoute::Suppress;

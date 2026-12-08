@@ -432,6 +432,7 @@ fn nwk_multicast_frame_delivered_locally_and_deduplicated() {
 
     let src_short = 0x2401u16;
     let src_ieee = 0x0015_8D00_AA03_0001u64;
+    host.import_backup_device(src_short, src_ieee, None);
     let group_id = 0x1234u16;
     let mut aps = ApsHeader {
         frame_type: ApsFrameType::Data,

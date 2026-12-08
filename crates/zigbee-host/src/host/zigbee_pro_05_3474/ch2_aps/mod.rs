@@ -173,8 +173,9 @@ impl ZigbeeHost {
                     .is_none()
             });
             if holder_has_no_tclk {
-                let is_direct_hop =
-                    mac_src == Addr::Short(src_addr) || mac_src == Addr::Extended(auth_src_ieee);
+                let is_direct_hop = mac_src == Addr::Short(src_addr)
+                    || (mac_src == Addr::Extended(auth_src_ieee)
+                        && self.ieee_to_short(auth_src_ieee).is_none_or(|s| s == src_addr));
                 let explicit_ieee = nwk_header
                     .src_ieee
                     .or(aps_aux_source_ieee)
@@ -813,6 +814,39 @@ impl ZigbeeHost {
         now_us: u64,
     ) {
         self.maybe_enqueue_aps_ack_with_direct_pjt(src_addr, aps, None, true, now_us);
+    }
+
+    pub(in crate::host) fn maybe_enqueue_aps_ack_with_relays(
+        &mut self,
+        src_addr: u16,
+        aps: &ApsHeader,
+        relay_override: &[u16],
+        exempt_headroom: bool,
+    ) {
+        if !self.current_rx_mac_src_ok {
+            return;
+        }
+        if aps.ack_request
+            && aps.delivery_mode == ApsDeliveryMode::Unicast
+            && src_addr != COORDINATOR_SHORT_ADDR
+            && src_addr < 0xFFF8
+        {
+            if !exempt_headroom
+                && self.immediate_tx.len() >= crate::host::MAX_IMMEDIATE_TX.saturating_sub(8)
+            {
+                return;
+            }
+            let mut ack_buf = [0u8; 9];
+            let ack_len = build_aps_ack_into(aps, &mut ack_buf);
+            if let Ok(frame) = self.build_encrypted_nwk_data_spinel_with_relays(
+                src_addr,
+                true,
+                Some(relay_override),
+                &ack_buf[..ack_len],
+            ) {
+                self.push_immediate_tx_slice(&frame);
+            }
+        }
     }
 
     fn maybe_enqueue_aps_ack_with_direct_pjt(

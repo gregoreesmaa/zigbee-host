@@ -1911,10 +1911,17 @@ impl<N: NvStore> ZigbeeNcp<N> {
                             }
                             if let Some(last_fc) = entry.last_fc {
                                 let (gp_app_id, dev_id, ep) = key_id.to_app_device_and_ep();
+                                let is_individual = matches!(restored_key_type & 0x07, 4 | 7)
+                                    || (restored_key_type == 0
+                                        && !bool::from(entry.key.ct_eq(&key[..])));
                                 self.gp_replay
                                     .get_or_insert_with(|| Box::new(GpReplayTable::new()))
                                     .seed_last_fc_ep_with_key_type(
-                                        gp_app_id, dev_id, ep, last_fc, true,
+                                        gp_app_id,
+                                        dev_id,
+                                        ep,
+                                        last_fc,
+                                        is_individual,
                                     );
                             }
                         }
@@ -1929,19 +1936,24 @@ impl<N: NvStore> ZigbeeNcp<N> {
                         _ => None,
                     };
                     if let Some(gp_app_id) = gp_app_id {
-                        let is_individual = self.gp_keys.iter().any(|k| match (&k.id, gp_app_id) {
-                            (GpKeyId::SrcId(src_id), GpAppId::SrcId) => {
-                                u64::from(*src_id) == entry.device_id
-                            }
-                            (GpKeyId::Ieee { ieee, endpoint }, GpAppId::Ieee) => {
-                                *ieee == entry.device_id
-                                    && (*endpoint == entry.endpoint
-                                        || *endpoint == 0x00
-                                        || *endpoint == 0xFF
-                                        || entry.endpoint == 0x00
-                                        || entry.endpoint == 0xFF)
-                            }
-                            _ => false,
+                        let is_individual = self.gp_keys.iter().any(|k| {
+                            let key_is_individual = matches!(k.sec_key_type & 0x07, 4 | 7)
+                                || (k.sec_key_type == 0 && !bool::from(k.key.ct_eq(&key[..])));
+                            key_is_individual
+                                && match (&k.id, gp_app_id) {
+                                    (GpKeyId::SrcId(src_id), GpAppId::SrcId) => {
+                                        u64::from(*src_id) == entry.device_id
+                                    }
+                                    (GpKeyId::Ieee { ieee, endpoint }, GpAppId::Ieee) => {
+                                        *ieee == entry.device_id
+                                            && (*endpoint == entry.endpoint
+                                                || *endpoint == 0x00
+                                                || *endpoint == 0xFF
+                                                || entry.endpoint == 0x00
+                                                || entry.endpoint == 0xFF)
+                                    }
+                                    _ => false,
+                                }
                         });
                         self.gp_replay
                             .get_or_insert_with(|| Box::new(GpReplayTable::new()))

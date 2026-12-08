@@ -247,6 +247,7 @@ impl ZigbeeHost {
                                 }
                             }
                             let mut preserve_awake = false;
+                            let mut is_known_router_existing = false;
                             if preserve_verified_existing {
                                 // S11-1: Do not let an unauthenticated MAC Association Request
                                 // wipe routing/dedup/child/indirect state of an already-bound
@@ -262,6 +263,7 @@ impl ZigbeeHost {
                                     .neighbors
                                     .get(short_addr)
                                     .is_some_and(|_| !self.sleepy_neighbors.contains(&short_addr));
+                                is_known_router_existing = is_known_router;
                                 preserve_awake = is_known_router || is_awake_direct_neighbor;
                                 if !is_ffd
                                     && (capability & (1 << 3)) == 0
@@ -332,7 +334,7 @@ impl ZigbeeHost {
                                 COORDINATOR_SHORT_ADDR,
                                 short_addr,
                                 now_us,
-                                !is_ffd && !preserve_awake,
+                                !is_ffd && !is_known_router_existing,
                                 rx_on_when_idle || preserve_awake,
                             );
                             (short_addr, MAC_ASSOC_STATUS_SUCCESS)
@@ -1259,13 +1261,43 @@ impl ZigbeeHost {
             || old_short >= 0xFFF8
             || self.short_to_ieee.contains_key(&old_short)
             || self.rejoin_poll_aliases.contains_key(&old_short)
+            || self.rejoin_poll_aliases.values().any(|&ieee| ieee == device_ieee)
         {
             return;
         }
-        if !self.rejoin_poll_aliases.contains_key(&old_short)
-            && self.rejoin_poll_aliases.len() >= MAX_REJOIN_POLL_ALIASES
-        {
-            return;
+        if self.rejoin_poll_aliases.len() >= MAX_REJOIN_POLL_ALIASES {
+            let incoming_is_denied_only = self
+                .indirect_tx_queue
+                .get(&device_ieee)
+                .is_some_and(|q| !q.is_empty() && q.iter().all(|e| e.is_denied))
+                && !self.is_known_joined_device(device_ieee);
+            if incoming_is_denied_only {
+                return;
+            }
+            let evict_short = self
+                .rejoin_poll_aliases
+                .iter()
+                .filter(|(_, &ieee)| {
+                    self.indirect_tx_queue
+                        .get(&ieee)
+                        .is_none_or(|q| q.iter().all(|e| e.is_denied))
+                })
+                .min_by_key(|(&s, _)| s)
+                .map(|(&s, _)| s);
+            if let Some(evict_short) = evict_short {
+                self.rejoin_poll_aliases.remove(&evict_short);
+                let mut buf = [0u8; 24];
+                if let Ok(len) = self.encode_spinel_cmd_into(
+                    SpinelCmd::PropValueRemove,
+                    SpinelProp::MacSrcMatchShortEntries,
+                    &evict_short.to_le_bytes(),
+                    &mut buf,
+                ) {
+                    self.push_immediate_tx_slice(&buf[..len]);
+                }
+            } else {
+                return;
+            }
         }
         if self
             .rejoin_poll_aliases

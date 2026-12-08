@@ -1327,8 +1327,10 @@ impl StormShaper {
                 {
                     return true;
                 }
-                if cluster_id == CLUSTER_ON_OFF
-                    && matches!(u.cluster_id, CLUSTER_LEVEL_CONTROL | CLUSTER_COLOR_CONTROL)
+                if ((cluster_id == CLUSTER_ON_OFF
+                    && matches!(u.cluster_id, CLUSTER_LEVEL_CONTROL | CLUSTER_COLOR_CONTROL))
+                    || (cluster_id == CLUSTER_LEVEL_CONTROL
+                        && u.cluster_id == CLUSTER_COLOR_CONTROL))
                     && u.payload.len() >= 3
                     && (u.payload[0] & 0x03) == 0x01
                 {

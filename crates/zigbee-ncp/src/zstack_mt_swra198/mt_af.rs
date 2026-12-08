@@ -506,6 +506,7 @@ pub(crate) fn handle_send_af_data(
             gp_replay,
             gp_commissioning_until_us,
             gp_commissioning_exit_on_pairing,
+            Some(&host.config().network_key),
             req.data,
         )
     } else {

@@ -1108,7 +1108,7 @@ impl GpReplayTable {
         for (i, entry) in self.entries.iter_mut().enumerate() {
             if entry.occupied {
                 if entry.app_id == app_id && entry.device_id == device_id && entry.endpoint == ep {
-                    if last_fc > entry.last_fc {
+                    if (!entry.is_individual && is_individual) || last_fc > entry.last_fc {
                         entry.last_fc = last_fc;
                     }
                     self.seq = self.seq.wrapping_add(1);

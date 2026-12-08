@@ -537,6 +537,8 @@ fn r7_g7_1_g7_2_g7_3_g7_4_passive_ack_delay_bidir_conflict_and_relay_idx0() {
 
     // G7-1: Broadcast from r1 (radius=10) queues DelayedBroadcastRelay expecting ONLY r2 (bidirectional).
     // Before jitter fires, r2 rebroadcasts -> pre-populated expected_relayers becomes empty -> NO passive-ACK retry!
+    host.import_backup_device(r1_short, r1_ieee, None);
+    host.import_backup_device(r2_short, r2_ieee, None);
     let bcast_payload = ApsHeader::unicast_ha(1, 1, CLUSTER_ON_OFF, 1, false).encode();
     host.handle_spinel_rx(
         &build_nwk_rx(

@@ -278,6 +278,9 @@ fn b3_mt_zdo_local_end_device_nwk_addr_truncation_invalid_reqtype_and_broadcast_
     let _ = ncp.drain_znp_tx();
     let router_short = 0x4455u16;
     let router_ieee = 0x0015_8D00_4455_0001u64;
+    ncp.host_mut()
+        .unwrap()
+        .import_backup_device(router_short, router_ieee, None);
     let mut rsp_aps =
         ApsHeader::zdo(ApsDeliveryMode::Broadcast, ZDO_NWK_ADDR_RSP, 5, false).encode();
     rsp_aps.push(0x09); // TSN

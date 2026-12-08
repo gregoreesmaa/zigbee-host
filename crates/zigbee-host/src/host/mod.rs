@@ -576,6 +576,8 @@ pub(in crate::host) struct PendingTclkCmdRetry {
     pub(in crate::host) aps_bytes: Vec<u8>,
     pub(in crate::host) next_retry_us: u64,
     pub(in crate::host) retries_left: u8,
+    pub(in crate::host) relay_override: [u16; crate::nwk::MAX_SOURCE_ROUTE_HOPS],
+    pub(in crate::host) relay_override_len: u8,
 }
 
 /// Pending single bounded retry for a multi-hop `APS Tunnel-Data(Transport-Key)` command
@@ -836,6 +838,9 @@ pub struct ZigbeeHost {
     unsecured_rejoin_last_us: FxHashMap<u64, u64>,
     unsecured_rejoin_window_start_us: u64,
     unsecured_rejoin_window_count: u8,
+    router_tc_rejoin_last_us: FxHashMap<u64, u64>,
+    router_tc_rejoin_window_start_us: u64,
+    router_tc_rejoin_window_count: u8,
     denied_assoc_window_start_us: u64,
     denied_assoc_window_count: u8,
     denied_rejoin_window_start_us: u64,
@@ -994,6 +999,9 @@ impl ZigbeeHost {
             unsecured_rejoin_last_us: FxHashMap::default(),
             unsecured_rejoin_window_start_us: 0,
             unsecured_rejoin_window_count: 0,
+            router_tc_rejoin_last_us: FxHashMap::default(),
+            router_tc_rejoin_window_start_us: 0,
+            router_tc_rejoin_window_count: 0,
             denied_assoc_window_start_us: 0,
             denied_assoc_window_count: 0,
             denied_rejoin_window_start_us: 0,
@@ -1233,6 +1241,7 @@ impl ZigbeeHost {
         };
         if clamped > 0 && !was_open {
             self.unsecured_rejoin_last_us.clear();
+            self.router_tc_rejoin_last_us.clear();
         }
     }
 
@@ -1637,13 +1646,18 @@ impl ZigbeeHost {
             if now_us >= self.pending_tclk_cmd_retries[ck_idx].next_retry_us {
                 let src_short = self.pending_tclk_cmd_retries[ck_idx].src_short;
                 let aps_counter = self.pending_tclk_cmd_retries[ck_idx].aps_counter;
-                if self
-                    .short_to_ieee
-                    .get(&src_short)
-                    .copied()
-                    .is_some_and(|dst_ieee| {
-                        self.has_unexpired_indirect_aps_counter(dst_ieee, aps_counter, now_us)
-                    })
+                let relay_override = self.pending_tclk_cmd_retries[ck_idx].relay_override;
+                let relay_override_len =
+                    usize::from(self.pending_tclk_cmd_retries[ck_idx].relay_override_len)
+                        .min(relay_override.len());
+                if relay_override_len == 0
+                    && self
+                        .short_to_ieee
+                        .get(&src_short)
+                        .copied()
+                        .is_some_and(|dst_ieee| {
+                            self.has_unexpired_indirect_aps_counter(dst_ieee, aps_counter, now_us)
+                        })
                 {
                     self.pending_tclk_cmd_retries[ck_idx].next_retry_us =
                         now_us.saturating_add(TCLK_CMD_RETRY_INTERVAL_US);
@@ -1662,29 +1676,41 @@ impl ZigbeeHost {
                         now_us.saturating_add(TCLK_CMD_RETRY_INTERVAL_US);
                     ck_idx += 1;
                 }
-                if retries_left <= TCLK_CMD_MAX_RETRIES.saturating_sub(2) {
-                    let had_route = self.source_routes.get(src_short).is_some();
-                    let promoted = if self
-                        .neighbors
-                        .get(src_short)
-                        .is_some_and(|n| n.outgoing_cost > 0)
-                    {
-                        self.source_routes.failover(src_short)
-                    } else {
-                        self.source_routes.failover_if_backup(src_short)
-                    };
-                    if had_route && !promoted {
-                        self.maybe_enqueue_failover_mtorr(now_us);
-                    }
-                }
-                if let Ok(frame) = self.build_encrypted_nwk_data_spinel(src_short, true, &aps_bytes)
-                {
-                    self.enqueue_reply_spinel_with_aps_counter(
+                if relay_override_len > 0 {
+                    if let Ok(frame) = self.build_encrypted_nwk_data_spinel_with_relays(
                         src_short,
-                        frame,
-                        now_us,
-                        Some(aps_counter),
-                    );
+                        true,
+                        Some(&relay_override[..relay_override_len]),
+                        &aps_bytes,
+                    ) {
+                        self.push_immediate_tx(frame);
+                    }
+                } else {
+                    if retries_left <= TCLK_CMD_MAX_RETRIES.saturating_sub(2) {
+                        let had_route = self.source_routes.get(src_short).is_some();
+                        let promoted = if self
+                            .neighbors
+                            .get(src_short)
+                            .is_some_and(|n| n.outgoing_cost > 0)
+                        {
+                            self.source_routes.failover(src_short)
+                        } else {
+                            self.source_routes.failover_if_backup(src_short)
+                        };
+                        if had_route && !promoted {
+                            self.maybe_enqueue_failover_mtorr(now_us);
+                        }
+                    }
+                    if let Ok(frame) =
+                        self.build_encrypted_nwk_data_spinel(src_short, true, &aps_bytes)
+                    {
+                        self.enqueue_reply_spinel_with_aps_counter(
+                            src_short,
+                            frame,
+                            now_us,
+                            Some(aps_counter),
+                        );
+                    }
                 }
             } else {
                 ck_idx += 1;

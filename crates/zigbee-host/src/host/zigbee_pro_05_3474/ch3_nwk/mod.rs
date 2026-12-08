@@ -527,10 +527,15 @@ impl ZigbeeHost {
                 now_us,
             );
         } else if nwk_header.frame_ctrl.multicast {
+            let auth_src_trusted = auth_src_was_known || auth_src_was_bound;
+            if !permit_join_open && !auth_src_trusted {
+                return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
+            }
             if !self.incoming_btt.record(
                 nwk_header.src_addr,
                 auth_src_ieee,
                 nwk_header.seq_num,
+                auth_src_trusted,
                 now_us,
             ) {
                 return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
@@ -547,16 +552,21 @@ impl ZigbeeHost {
                     nwk_payload.first(),
                     Some(&NWK_CMD_LINK_STATUS | &NWK_CMD_ROUTE_REQUEST)
                 );
-            if !is_dedicated_nwk_cmd
-                && !self.handle_incoming_broadcast(
+            if !is_dedicated_nwk_cmd {
+                let auth_src_trusted = auth_src_was_known || auth_src_was_bound;
+                if !permit_join_open && !auth_src_trusted {
+                    return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
+                }
+                if !self.handle_incoming_broadcast(
                     &nwk_header,
                     mac.prefix.src_addr,
                     auth_src_ieee,
                     nwk_payload,
+                    auth_src_trusted,
                     now_us,
-                )?
-            {
-                return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
+                )? {
+                    return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
+                }
             }
         }
         if allow_nwk_side_effects {
@@ -1003,16 +1013,14 @@ impl ZigbeeHost {
         Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None))
     }
 
-    /// Enforce the per-IEEE cooldown (5 s open, 15 s closed) and global rate limit
-    /// (4/s open, 2/s closed) on unsecured NWK Rejoin Requests and unauthenticated/closed-join
-    /// `Update-Device(TrustCenterRejoin)` frames BEFORE allocating `aps_frame_counter` or
-    /// transmitting responses (`S11-1`/`S11-3`). Returns `true` if allowed, `false` if throttled.
-    pub(in crate::host) fn check_and_record_unsecured_rejoin_rate_limit(
-        &mut self,
+    fn check_and_record_rejoin_rate_limit_in(
+        last_us_map: &mut crate::fxhash::FxHashMap<u64, u64>,
+        window_start_us: &mut u64,
+        window_count: &mut u8,
+        permit_open: bool,
         device_ieee: u64,
         now_us: u64,
     ) -> bool {
-        let permit_open = self.is_permit_join_open(now_us);
         let per_ieee_cooldown_us = if permit_open {
             UNSECURED_REJOIN_PER_IEEE_COOLDOWN_US
         } else {
@@ -1023,41 +1031,77 @@ impl ZigbeeHost {
         } else {
             UNSECURED_REJOIN_CLOSED_GLOBAL_MAX_PER_SEC
         };
-        if let Some(&last_us) = self.unsecured_rejoin_last_us.get(&device_ieee) {
+        if let Some(&last_us) = last_us_map.get(&device_ieee) {
             if now_us.saturating_sub(last_us) < per_ieee_cooldown_us {
                 return false;
             }
         }
-        if self.unsecured_rejoin_window_count > 0
-            && now_us.saturating_sub(self.unsecured_rejoin_window_start_us)
-                < UNSECURED_REJOIN_GLOBAL_WINDOW_US
+        if *window_count > 0
+            && now_us.saturating_sub(*window_start_us) < UNSECURED_REJOIN_GLOBAL_WINDOW_US
         {
-            if self.unsecured_rejoin_window_count >= global_max_per_sec {
+            if *window_count >= global_max_per_sec {
                 return false;
             }
         } else {
-            self.unsecured_rejoin_window_start_us = now_us;
-            self.unsecured_rejoin_window_count = 0;
+            *window_start_us = now_us;
+            *window_count = 0;
         }
-        if !self.unsecured_rejoin_last_us.contains_key(&device_ieee)
-            && self.unsecured_rejoin_last_us.len() >= UNSECURED_REJOIN_COOLDOWN_CAP
+        if !last_us_map.contains_key(&device_ieee)
+            && last_us_map.len() >= UNSECURED_REJOIN_COOLDOWN_CAP
         {
-            self.unsecured_rejoin_last_us
-                .retain(|_, &mut ts| now_us.saturating_sub(ts) < per_ieee_cooldown_us);
-            if self.unsecured_rejoin_last_us.len() >= UNSECURED_REJOIN_COOLDOWN_CAP {
-                if let Some(oldest_ieee) = self
-                    .unsecured_rejoin_last_us
+            last_us_map.retain(|_, &mut ts| now_us.saturating_sub(ts) < per_ieee_cooldown_us);
+            if last_us_map.len() >= UNSECURED_REJOIN_COOLDOWN_CAP {
+                if let Some(oldest_ieee) = last_us_map
                     .iter()
                     .min_by_key(|(_, &ts)| ts)
                     .map(|(&k, _)| k)
                 {
-                    self.unsecured_rejoin_last_us.remove(&oldest_ieee);
+                    last_us_map.remove(&oldest_ieee);
                 }
             }
         }
-        self.unsecured_rejoin_last_us.insert(device_ieee, now_us);
-        self.unsecured_rejoin_window_count = self.unsecured_rejoin_window_count.saturating_add(1);
+        last_us_map.insert(device_ieee, now_us);
+        *window_count = window_count.saturating_add(1);
         true
+    }
+
+    /// Enforce the per-IEEE cooldown (5 s open, 15 s closed) and global rate limit
+    /// (4/s open, 2/s closed) on unsecured NWK Rejoin Requests and unauthenticated/closed-join
+    /// `Update-Device(TrustCenterRejoin)` frames BEFORE allocating `aps_frame_counter` or
+    /// transmitting responses (`S11-1`/`S11-3`). Returns `true` if allowed, `false` if throttled.
+    pub(in crate::host) fn check_and_record_unsecured_rejoin_rate_limit(
+        &mut self,
+        device_ieee: u64,
+        now_us: u64,
+    ) -> bool {
+        let permit_open = self.is_permit_join_open(now_us);
+        Self::check_and_record_rejoin_rate_limit_in(
+            &mut self.unsecured_rejoin_last_us,
+            &mut self.unsecured_rejoin_window_start_us,
+            &mut self.unsecured_rejoin_window_count,
+            permit_open,
+            device_ieee,
+            now_us,
+        )
+    }
+
+    /// Dedicated rate-limiter bucket for TCLK-authenticated router-mediated
+    /// `Update-Device(TrustCenterRejoin)` frames (`HH2-2`) so zero-key direct RF rejoins
+    /// cannot starve TCLK-authenticated routers while still preventing unbounded floods.
+    pub(in crate::host) fn check_and_record_router_tc_rejoin_rate_limit(
+        &mut self,
+        device_ieee: u64,
+        now_us: u64,
+    ) -> bool {
+        let permit_open = self.is_permit_join_open(now_us);
+        Self::check_and_record_rejoin_rate_limit_in(
+            &mut self.router_tc_rejoin_last_us,
+            &mut self.router_tc_rejoin_window_start_us,
+            &mut self.router_tc_rejoin_window_count,
+            permit_open,
+            device_ieee,
+            now_us,
+        )
     }
 
     /// Handle an unsecured (Trust Center) NWK `Rejoin Request` (`0x06`) per `05-3474-23` §3.6.1.4.2.
@@ -1381,14 +1425,11 @@ impl ZigbeeHost {
                             use_denied_slot,
                         );
                         enqueued = self.indirect_tx_len(device_ieee) > before;
-                        let allow_poll_alias = permit_open
-                            || is_denied
-                            || mac_dst == assigned_short
-                            || (is_known
-                                && self
-                                    .rejoin_poll_aliases
-                                    .values()
-                                    .all(|&ieee| ieee != device_ieee));
+                        let allow_poll_alias = self
+                            .rejoin_poll_aliases
+                            .values()
+                            .all(|&ieee| ieee != device_ieee)
+                            && (permit_open || is_denied || mac_dst == assigned_short || is_known);
                         if allow_poll_alias
                             && self.indirect_tx_len(device_ieee) > 0
                             && (is_denied

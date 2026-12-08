@@ -1066,9 +1066,12 @@ impl ZigbeeHost {
                 {
                     return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
                 }
-                if !originator_has_unique_key
-                    && !self.check_and_record_unsecured_rejoin_rate_limit(upd.device_ieee, now_us)
-                {
+                let rate_ok = if originator_has_unique_key {
+                    self.check_and_record_router_tc_rejoin_rate_limit(upd.device_ieee, now_us)
+                } else {
+                    self.check_and_record_unsecured_rejoin_rate_limit(upd.device_ieee, now_us)
+                };
+                if !rate_ok {
                     return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
                 }
                 let child_has_verified_tclk = self

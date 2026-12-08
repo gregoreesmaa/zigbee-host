@@ -552,9 +552,14 @@ impl ZigbeeHost {
             Addr::Short(s) => s,
             _ => src_addr,
         };
+        let direct_pjt =
+            self.direct_pending_join_reply_target(src_addr, mac_src, auth_src_ieee, now_us);
+        let is_sleepy_direct_pjt =
+            direct_pjt.is_some_and(|p| p.is_direct_end_device && !p.rx_on_when_idle);
         if mac_dst != COORDINATOR_SHORT_ADDR
             && mac_dst < 0xFFF8
-            && (self.is_sleepy_reply_target(src_addr, now_us)
+            && (is_sleepy_direct_pjt
+                || self.is_sleepy_reply_target(src_addr, now_us)
                 || self.immediate_tx.len() < crate::host::MAX_IMMEDIATE_TX.saturating_sub(8))
         {
             if let Ok(frame) = self.build_encrypted_nwk_command_spinel_with_options(
@@ -565,7 +570,17 @@ impl ZigbeeHost {
                 1,
                 &rsp_bytes,
             ) {
-                self.enqueue_reply_spinel(src_addr, frame, now_us);
+                if is_sleepy_direct_pjt {
+                    let is_denied = !self.end_device_children.contains(&auth_src_ieee);
+                    let _ = self.enqueue_direct_pjt_indirect_spinel(
+                        auth_src_ieee,
+                        frame,
+                        now_us,
+                        is_denied,
+                    );
+                } else {
+                    self.enqueue_reply_spinel(src_addr, frame, now_us);
+                }
             }
         }
         Ok(())

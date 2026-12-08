@@ -94,6 +94,43 @@ impl GpKeyId {
     }
 }
 
+#[inline]
+pub(crate) fn is_individual_gp_key_type(
+    sec_key_type: u8,
+    key: &[u8; 16],
+    network_key: Option<&[u8; 16]>,
+) -> bool {
+    let kt = sec_key_type & 0x07;
+    matches!(kt, 4 | 7)
+        || (kt == 0
+            && *key != [0u8; 16]
+            && network_key.is_none_or(|nk| !bool::from(key.ct_eq(nk))))
+}
+
+fn has_individual_gp_key_entry(
+    gp_keys: &[GpKeyEntry],
+    app_id: GpAppId,
+    dev_id: u64,
+    ep: u8,
+    network_key: Option<&[u8; 16]>,
+) -> bool {
+    gp_keys.iter().any(|k| {
+        let matches_id = match (&k.id, app_id) {
+            (GpKeyId::SrcId(src_id), GpAppId::SrcId) => u64::from(*src_id) == dev_id,
+            (GpKeyId::Ieee { ieee, endpoint }, GpAppId::Ieee) => {
+                *ieee == dev_id
+                    && (*endpoint == ep
+                        || *endpoint == 0x00
+                        || *endpoint == 0xFF
+                        || ep == 0x00
+                        || ep == 0xFF)
+            }
+            _ => false,
+        };
+        matches_id && is_individual_gp_key_type(k.sec_key_type, &k.key, network_key)
+    })
+}
+
 impl<N: NvStore> ZigbeeNcp<N> {
     /// Capture a Green Power device key from `GP_SEC_RSP` (`SWRA198` §3.14.1.2,
     /// `subsys = Gp (0x15)`, `cmd1 = 0x02`).
@@ -129,6 +166,11 @@ impl<N: NvStore> ZigbeeNcp<N> {
             let mut key = Zeroizing::new([0u8; 16]);
             key.copy_from_slice(&payload[18..34]);
             let has_key = *key != [0u8; 16];
+            let network_key_copy = self.host.as_ref().map(|h| h.config().network_key);
+            let key_is_individual_if_legacy = has_key
+                && network_key_copy
+                    .as_ref()
+                    .is_none_or(|nk| !bool::from(key.ct_eq(nk)));
             let mut mutated = false;
             if has_key {
                 if let Some(existing) = self.gp_keys.iter_mut().find(|e| e.id == key_id) {
@@ -137,9 +179,19 @@ impl<N: NvStore> ZigbeeNcp<N> {
                         existing.sec_key_type = sec_key_type;
                         true
                     } else if existing.sec_key_type != sec_key_type {
+                        let was_individual = is_individual_gp_key_type(
+                            existing.sec_key_type,
+                            &existing.key,
+                            network_key_copy.as_ref(),
+                        );
+                        let now_individual = is_individual_gp_key_type(
+                            sec_key_type,
+                            &existing.key,
+                            network_key_copy.as_ref(),
+                        );
                         existing.sec_key_type = sec_key_type;
                         mutated = true;
-                        false
+                        was_individual && !now_individual
                     } else {
                         false
                     };
@@ -230,16 +282,17 @@ impl<N: NvStore> ZigbeeNcp<N> {
                     u32::from_le_bytes([payload[34], payload[35], payload[36], payload[37]]);
                 if gpd_sec_fc != u32::MAX {
                     let (app_id, dev_id, ep) = key_id.to_app_device_and_ep();
-                    let is_individual = has_key
-                        || matches!(sec_key_type, 4 | 7)
-                        || lookup_gp_key(
-                            &self.gp_keys,
-                            app_id,
-                            (app_id == GpAppId::SrcId).then_some(dev_id as u32),
-                            (app_id == GpAppId::Ieee).then_some(dev_id),
-                            (app_id == GpAppId::Ieee).then_some(ep),
-                        )
-                        .is_some();
+                    let network_key = self.host.as_ref().map(|h| &h.config().network_key);
+                    let is_individual = matches!(sec_key_type & 0x07, 4 | 7)
+                        || (sec_key_type == 0
+                            && (key_is_individual_if_legacy
+                                || has_individual_gp_key_entry(
+                                    &self.gp_keys,
+                                    app_id,
+                                    dev_id,
+                                    ep,
+                                    network_key,
+                                )));
                     let prev = self
                         .gp_replay
                         .as_deref()
@@ -448,7 +501,8 @@ impl<N: NvStore> ZigbeeNcp<N> {
                     })
                 };
                 if let Some((plain_len, kt)) = explicit_decrypted {
-                    verified_for_replay = Some(true);
+                    verified_for_replay =
+                        Some(matches!(kt & 0x07, 4 | 7) || (kt == 0 && gp.security_key));
                     matched_sec_key_type = Some(kt);
                     (plain_buf[0], &plain_buf[1..plain_len], false, None)
                 } else if let Some(plain_len) = fallback_nwk_key.and_then(|key| {
@@ -656,6 +710,7 @@ pub(crate) fn sniff_zcl_gp_pairing(
     gp_replay: &mut Option<Box<GpReplayTable>>,
     gp_commissioning_until_us: &mut Option<u64>,
     gp_commissioning_exit_on_pairing: &mut bool,
+    network_key: Option<&[u8; 16]>,
     data: &[u8],
 ) -> bool {
     // ZCL header: FCF(1), TSN(1), CmdId(1) + GP Pairing Options(3) = min 6 bytes.
@@ -784,7 +839,7 @@ pub(crate) fn sniff_zcl_gp_pairing(
     };
 
     let mut mutated = false;
-    let mut has_key = false;
+    let mut key_is_individual_if_legacy = false;
     if key_present {
         if p.len() < off + 16 {
             return false;
@@ -792,16 +847,24 @@ pub(crate) fn sniff_zcl_gp_pairing(
         let mut key = Zeroizing::new([0u8; 16]);
         key.copy_from_slice(&p[off..off + 16]);
         if *key != [0u8; 16] {
-            has_key = true;
+            key_is_individual_if_legacy =
+                network_key.is_none_or(|nk| !bool::from(key.ct_eq(nk)));
             if let Some(existing) = gp_keys.iter_mut().find(|e| e.id == key_id) {
                 let rotated = if !bool::from(existing.key.ct_eq(&*key)) {
                     existing.key = key;
                     existing.sec_key_type = sec_key_type;
                     true
                 } else if existing.sec_key_type != sec_key_type {
+                    let was_individual = is_individual_gp_key_type(
+                        existing.sec_key_type,
+                        &existing.key,
+                        network_key,
+                    );
+                    let now_individual =
+                        is_individual_gp_key_type(sec_key_type, &existing.key, network_key);
                     existing.sec_key_type = sec_key_type;
                     mutated = true;
-                    false
+                    was_individual && !now_individual
                 } else {
                     false
                 };
@@ -893,16 +956,16 @@ pub(crate) fn sniff_zcl_gp_pairing(
         if let Some(fc) = gpd_sec_fc {
             if fc != u32::MAX {
                 let (gp_app_id, dev_id, ep) = key_id.to_app_device_and_ep();
-                let is_individual = has_key
-                    || matches!(sec_key_type, 4 | 7)
-                    || lookup_gp_key(
-                        gp_keys,
-                        gp_app_id,
-                        (gp_app_id == GpAppId::SrcId).then_some(dev_id as u32),
-                        (gp_app_id == GpAppId::Ieee).then_some(dev_id),
-                        (gp_app_id == GpAppId::Ieee).then_some(ep),
-                    )
-                    .is_some();
+                let is_individual = matches!(sec_key_type & 0x07, 4 | 7)
+                    || (sec_key_type == 0
+                        && (key_is_individual_if_legacy
+                            || has_individual_gp_key_entry(
+                                gp_keys,
+                                gp_app_id,
+                                dev_id,
+                                ep,
+                                network_key,
+                            )));
                 let prev = gp_replay
                     .as_deref()
                     .and_then(|r| r.get_last_fc_ep(gp_app_id, dev_id, ep));

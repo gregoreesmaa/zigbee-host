@@ -849,6 +849,7 @@ fn r3_18_19_20_timeout_rsp_header_source_route_owner_and_broadcast_jitter() {
     assert!(host.tick(30_000).is_empty());
 
     // Item 20: relayed NWK broadcast is jitter-delayed and emits within 64 ms.
+    host.import_backup_device(0x2001, 0x0015_8D00_3319_0001, None);
     let bcast_rx = build_nwk_spinel(
         0x2001,
         0x2001,

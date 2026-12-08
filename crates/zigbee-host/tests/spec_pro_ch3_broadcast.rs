@@ -274,6 +274,8 @@ fn incoming_multihop_broadcast_relayed_once_and_btt_deduped_for_9s() {
     .enumerate()
     {
         let mut host = new_host_with_children(0);
+        host.import_backup_device(router1_short, router1_ieee, None);
+        host.import_backup_device(router2_short, router2_ieee, None);
         let t0 = 1_000_000u64;
         let aps = sample_aps_zcl_report(10 + idx as u8, 20 + idx as u8);
         let nwk_seq = 0x40 + idx as u8;
@@ -392,6 +394,7 @@ fn incoming_broadcast_radius_le_1_consumed_locally_not_rebroadcast() {
     .enumerate()
     {
         let mut host = new_host_with_children(0);
+        host.import_backup_device(router_short, router_ieee, None);
         let t0 = 2_000_000u64;
         let aps = sample_aps_zcl_report(50 + idx as u8, 60 + idx as u8);
         let rx = build_incoming_nwk_data_spinel(
@@ -487,6 +490,7 @@ fn incoming_broadcast_all_buffered_for_sleepy_children_excluding_originator() {
 
     join_direct_end_device(&mut host, sed1_short, sed1_ieee, false, 1, 100_000);
     join_direct_end_device(&mut host, sed2_short, sed2_ieee, false, 1, 200_000);
+    host.import_backup_device(router_short, router_ieee, None);
 
     // Case A: Router originates 0xFFFF broadcast with radius = 5 -> BOTH SED1 and SED2 buffer it.
     let aps_a = sample_aps_zcl_report(11, 11);

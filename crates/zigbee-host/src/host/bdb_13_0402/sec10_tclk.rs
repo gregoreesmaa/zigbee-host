@@ -588,6 +588,7 @@ impl ZigbeeHost {
         src_short: u16,
         aps_counter: u8,
         aps_bytes: Vec<u8>,
+        relay_override: Option<&[u16]>,
         now_us: u64,
     ) {
         self.pending_tclk_cmd_retries
@@ -595,12 +596,21 @@ impl ZigbeeHost {
         if self.pending_tclk_cmd_retries.len() >= MAX_PENDING_TCLK_CMD_RETRIES {
             self.pending_tclk_cmd_retries.remove(0);
         }
+        let mut relays_buf = [0u16; crate::nwk::MAX_SOURCE_ROUTE_HOPS];
+        let mut relays_len = 0u8;
+        if let Some(relays) = relay_override {
+            let n = relays.len().min(relays_buf.len());
+            relays_buf[..n].copy_from_slice(&relays[..n]);
+            relays_len = n as u8;
+        }
         self.pending_tclk_cmd_retries.push(PendingTclkCmdRetry {
             src_short,
             aps_counter,
             aps_bytes,
             next_retry_us: now_us.saturating_add(TCLK_CMD_RETRY_INTERVAL_US),
             retries_left: TCLK_CMD_MAX_RETRIES,
+            relay_override: relays_buf,
+            relay_override_len: relays_len,
         });
     }
 
@@ -1001,7 +1011,13 @@ impl ZigbeeHost {
                     use_initial_join_key,
                     relay_override,
                 )?;
-            self.enqueue_pending_tclk_cmd_retry(src_addr, tk_aps_cnt, tk_aps_bytes, now_us);
+            self.enqueue_pending_tclk_cmd_retry(
+                src_addr,
+                tk_aps_cnt,
+                tk_aps_bytes,
+                relay_override,
+                now_us,
+            );
             self.record_tclk_diag(
                 DIAG_TX_TRANSPORT_TCLK,
                 u8::from(has_custom) | (u8::from(was_staged) << 1),
@@ -1009,17 +1025,22 @@ impl ZigbeeHost {
                 (self.aps_frame_counter & 0xFFFF) as u16,
                 now_us,
             );
-            if aps.security {
-                self.maybe_enqueue_aps_ack_critical(src_addr, aps, now_us);
+            if let Some(relays) = relay_override {
+                self.maybe_enqueue_aps_ack_with_relays(src_addr, aps, relays, aps.security);
+                self.push_immediate_tx(tk_frame);
             } else {
-                self.maybe_enqueue_aps_ack(src_addr, aps, now_us);
+                if aps.security {
+                    self.maybe_enqueue_aps_ack_critical(src_addr, aps, now_us);
+                } else {
+                    self.maybe_enqueue_aps_ack(src_addr, aps, now_us);
+                }
+                self.enqueue_reply_spinel_with_aps_counter(
+                    src_addr,
+                    tk_frame,
+                    now_us,
+                    Some(tk_aps_cnt),
+                );
             }
-            self.enqueue_reply_spinel_with_aps_counter(
-                src_addr,
-                tk_frame,
-                now_us,
-                Some(tk_aps_cnt),
-            );
             return Ok((
                 HostEvent::TclkRequested {
                     src_addr,
@@ -1194,7 +1215,7 @@ impl ZigbeeHost {
                     .iter()
                     .any(|r| r.src_short == src_addr)
             {
-                self.enqueue_pending_tclk_cmd_retry(src_addr, aps_counter, aps_bytes, now_us);
+                self.enqueue_pending_tclk_cmd_retry(src_addr, aps_counter, aps_bytes, None, now_us);
             }
             self.enqueue_reply_spinel_with_aps_counter(
                 src_addr,
