@@ -173,7 +173,7 @@ fn make_gp_pairing_af(
         zcl.extend_from_slice(&src_id.to_le_bytes());
         zcl.extend_from_slice(&0x1234u16.to_le_bytes());
         zcl.push(0x02);
-        zcl.extend_from_slice(&1u32.to_le_bytes());
+        zcl.extend_from_slice(&0u32.to_le_bytes());
         zcl.extend_from_slice(key.unwrap());
     }
     AfDataRequest {

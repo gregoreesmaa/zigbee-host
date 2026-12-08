@@ -477,6 +477,7 @@ fn denied_rejoin_response_to_sed_queued_in_indirect_tx() {
     let mut full_host = new_host(0);
     let sec_sed_ieee = 0x0015_8D00_CC02_0002u64;
     let sec_old_short = 0x3202u16;
+    full_host.import_backup_device(sec_old_short, sec_sed_ieee, None);
     let rejoin_cmd = build_rejoin_request_cmd(&RejoinRequestCmd {
         capability: 0b1000_0000, // RFD, rx_on_when_idle = false
     });

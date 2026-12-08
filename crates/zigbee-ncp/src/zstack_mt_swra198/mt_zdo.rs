@@ -301,13 +301,31 @@ impl<N: NvStore> ZigbeeNcp<N> {
                         },
                     );
                 } else {
-                    let total = 2 + zdo_body.len();
+                    let min_len: usize = match cmd1 {
+                        zdo_cmd::NODE_DESC_RSP => 18,
+                        zdo_cmd::POWER_DESC_RSP => 7,
+                        zdo_cmd::SIMPLE_DESC_RSP
+                        | zdo_cmd::ACTIVE_EP_RSP
+                        | zdo_cmd::MATCH_DESC_RSP
+                        | zdo_cmd::MGMT_NWK_DISC_RSP
+                        | zdo_cmd::MGMT_LQI_RSP
+                        | zdo_cmd::MGMT_RTG_RSP
+                        | zdo_cmd::MGMT_BIND_RSP => 6,
+                        zdo_cmd::MGMT_NWK_UPDATE_NOTIFY => 12,
+                        zdo_cmd::SERVER_DISC_RSP => 5,
+                        _ => 3,
+                    };
+                    let body_end = 2 + zdo_body.len();
+                    let total = body_end.max(min_len);
                     self.push_znp_frame_with(MtCmdType::Areq, MtSubsys::Zdo, cmd1, total, |buf| {
                         if total > buf.len() {
                             return None;
                         }
                         buf[0..2].copy_from_slice(&src_addr.to_le_bytes());
-                        buf[2..total].copy_from_slice(zdo_body);
+                        buf[2..body_end].copy_from_slice(zdo_body);
+                        if body_end < total {
+                            buf[body_end..total].fill(0);
+                        }
                         Some(total)
                     });
                 }
@@ -355,6 +373,12 @@ pub(crate) enum SendZdoOutcome {
     /// Enqueued an OTA ZDO frame over RF (with optional newly-bumped `nwkUpdateId` and
     /// optional deferred 9 s channel switch target from `ZDO_MGMT_NWK_UPDATE_REQ` `0xFE`).
     SentRf {
+        bumped_nwk_update_id: Option<u8>,
+        scheduled_channel_switch: Option<u8>,
+    },
+    /// Handled locally without transmitting an RF frame (e.g., `ZDO_MGMT_NWK_UPDATE_REQ`
+    /// `0xFE`/`0xFF` addressed unicast to the local coordinator).
+    Handled {
         bumped_nwk_update_id: Option<u8>,
         scheduled_channel_switch: Option<u8>,
     },
@@ -558,6 +582,46 @@ pub(crate) fn handle_send_zdo(
                 );
             }
         }
+        // ZDO_MGMT_NWK_UPDATE_REQ (0x0038): [DstAddr(2), DstAddrMode(1), ChannelMask(4),
+        // ScanDuration(1), ScanCount(1), NwkManagerAddr(2)]
+        0x0038 if payload.len() >= 11 => {
+            let raw_dst = u16::from_le_bytes([payload[0], payload[1]]);
+            let dst_addr_mode = payload[2];
+            if raw_dst == COORD_SHORT_ADDR && dst_addr_mode != 0xFF {
+                let scan_duration = payload[7];
+                match scan_duration {
+                    0x00..=0x05 => {
+                        return SendZdoOutcome::LocalRsp(
+                            zdo_cmd::MGMT_NWK_UPDATE_NOTIFY,
+                            alloc::vec![0x00, 0x00, 0x84, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                        );
+                    }
+                    0xFE => {
+                        let channel_mask =
+                            u32::from_le_bytes([payload[3], payload[4], payload[5], payload[6]]);
+                        let scheduled_channel_switch = first_channel_from_mask(channel_mask);
+                        let bumped_nwk_update_id = host.map(ZigbeeHost::bump_nwk_update_id);
+                        return SendZdoOutcome::Handled {
+                            bumped_nwk_update_id,
+                            scheduled_channel_switch,
+                        };
+                    }
+                    0xFF => {
+                        let bumped_nwk_update_id = host.map(ZigbeeHost::bump_nwk_update_id);
+                        return SendZdoOutcome::Handled {
+                            bumped_nwk_update_id,
+                            scheduled_channel_switch: None,
+                        };
+                    }
+                    _ => {
+                        return SendZdoOutcome::LocalRsp(
+                            zdo_cmd::MGMT_NWK_UPDATE_NOTIFY,
+                            alloc::vec![0x00, 0x00, 0x84, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                        );
+                    }
+                }
+            }
+        }
         _ => {}
     }
 
@@ -720,8 +784,8 @@ fn build_local_addr_rsp(
     if req_type > 0x01 {
         let mut out = Vec::with_capacity(13);
         out.push(0x80); // ZDO_STATUS_INV_REQUESTTYPE
-        out.extend_from_slice(&u64::MAX.to_le_bytes());
-        out.extend_from_slice(&0xFFFFu16.to_le_bytes());
+        out.extend_from_slice(&target_ieee.to_le_bytes());
+        out.extend_from_slice(&target_short.to_le_bytes());
         out.push(0x00); // StartIndex
         out.push(0x00); // NumAssocDev
         return out;

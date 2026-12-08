@@ -468,15 +468,30 @@ impl ZigbeeHost {
             // S11-2: Re-anchor deferred NWK FC only after proving key possession via an
             // APS-secured command with strictly increasing incoming_aps_fc (`aps_fc_rollback.is_some()`).
             if aps_fc_rollback.is_some() {
-                if let Some((fc_ieee, nwk_fc)) = deferred_nwk_fc {
-                    if fc_ieee == aps_originator_ieee {
-                        if let Some(rec) = self.ensure_device_entry_mut(fc_ieee) {
-                            rec.incoming_nwk_fc = nwk_fc;
-                            rec.flags |= DEV_FLAG_HAS_NWK_FC;
-                            self.rx_fc_dirty = true;
-                        }
-                        self.pending_tc_rejoin_fc_reset.remove(&fc_ieee);
+                if let Some((fc_ieee, nwk_fc)) =
+                    deferred_nwk_fc.filter(|&(ieee, _)| ieee == aps_originator_ieee)
+                {
+                    if let Some(rec) = self.ensure_device_entry_mut(fc_ieee) {
+                        rec.incoming_nwk_fc = nwk_fc;
+                        rec.flags |= DEV_FLAG_HAS_NWK_FC;
+                        self.rx_fc_dirty = true;
                     }
+                    self.pending_tc_rejoin_fc_reset.remove(&fc_ieee);
+                } else if self
+                    .pending_tc_rejoin_fc_reset
+                    .remove(&aps_originator_ieee)
+                    .is_some_and(|(ts, allow)| {
+                        allow
+                            && now_us.saturating_sub(ts)
+                                <= crate::host::PENDING_TC_REJOIN_FC_RESET_TTL_US
+                    })
+                {
+                    if let Some(rec) = self.ensure_device_entry_mut(aps_originator_ieee) {
+                        rec.incoming_nwk_fc = 0;
+                        rec.flags &= !DEV_FLAG_HAS_NWK_FC;
+                        self.rx_fc_dirty = true;
+                    }
+                    self.prev_nwk_incoming_fc.remove(&aps_originator_ieee);
                 }
             }
             self.aps_dup_table
@@ -703,6 +718,29 @@ impl ZigbeeHost {
                 if self.end_device_children.contains(&upd.device_ieee) {
                     return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
                 }
+                if self.neighbors.get(upd.device_short).is_some_and(|n| {
+                    n.device_type == crate::nwk::DeviceType::Router
+                        && n.ext_addr.is_none_or(|e| e == upd.device_ieee)
+                }) {
+                    return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
+                }
+                let child_has_verified_tclk = self
+                    .devices
+                    .get(&upd.device_ieee)
+                    .and_then(|r| r.link_key)
+                    .is_some();
+                if child_has_verified_tclk
+                    && self
+                        .short_to_ieee
+                        .get(&upd.device_short)
+                        .is_none_or(|&e| e == upd.device_ieee)
+                    && self
+                        .source_routes
+                        .get_relays(upd.device_short)
+                        .is_some_and(|r| r.first() != Some(&parent_short))
+                {
+                    return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
+                }
                 self.purge_device_state(upd.device_short, upd.device_ieee);
                 self.last_device_left_flags = (false, false);
                 self.record_tclk_diag(
@@ -751,10 +789,11 @@ impl ZigbeeHost {
                     .get(&upd.device_ieee)
                     .and_then(|r| r.link_key)
                     .is_some();
-                if child_has_verified_tclk && !originator_has_unique_key {
-                    // S11-2: Do not allow a well-known-key router to wipe a Zigbee 3.0
-                    // device's verified TCLK or reset its frame counters; arm pending FC
-                    // reset so a legitimate factory-reset device can re-pair via S12-1.
+                if child_has_verified_tclk {
+                    // X11-1/X11-2: Never allow a third-party router's `Update-Device`
+                    // (even one with a unique link key) to wipe an existing verified TCLK
+                    // or reset its frame counters before `Verify-Key` succeeds; arm pending
+                    // FC reset so a legitimate factory-reset device can re-pair via S12-1.
                     self.record_pending_tc_rejoin_fc_reset(upd.device_ieee, now_us);
                 } else {
                     self.handle_direct_child_roamed(
@@ -929,10 +968,11 @@ impl ZigbeeHost {
                     .get(&upd.device_ieee)
                     .and_then(|r| r.link_key)
                     .is_some();
-                if child_has_verified_tclk && !originator_has_unique_key {
-                    // S11-2: Do not allow a well-known-key router to reset a Zigbee 3.0
-                    // device's incoming NWK FC or wipe child/neighbor state; require the
-                    // device to prove unique TCLK possession via an APS-secured command.
+                if child_has_verified_tclk {
+                    // X11-1/X11-2: Never allow any router's `Update-Device(TrustCenterRejoin)`
+                    // to immediately reset a verified-TCLK device's incoming NWK FC, rebind
+                    // `short_to_ieee`, or evict a direct child; always defer via
+                    // `pending_tc_rejoin_fc_reset` until the device proves possession of its TCLK.
                     self.record_pending_tc_rejoin_fc_reset(upd.device_ieee, now_us);
                 } else {
                     if upd.device_short != COORDINATOR_SHORT_ADDR && upd.device_short < 0xFFF8 {

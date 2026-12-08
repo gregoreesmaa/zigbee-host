@@ -234,7 +234,6 @@ impl ZigbeeHost {
                                     .neighbors
                                     .get(annce.nwk_addr)
                                     .is_none_or(|n| n.device_type != DeviceType::Router)
-                                && self.source_routes.get_relays(annce.nwk_addr).is_none()
                                 && self.add_end_device_child(annce.ieee_addr)))
                     {
                         child_state_changed = true;

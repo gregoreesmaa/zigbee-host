@@ -803,6 +803,17 @@ impl<N: NvStore> ZigbeeNcp<N> {
                                         }
                                         sent_spinel = true;
                                     }
+                                    SendZdoOutcome::Handled {
+                                        bumped_nwk_update_id: bumped,
+                                        scheduled_channel_switch: sched_ch,
+                                    } => {
+                                        if bumped.is_some() {
+                                            bumped_nwk_update_id = bumped;
+                                        }
+                                        if sched_ch.is_some() {
+                                            scheduled_channel_switch = sched_ch;
+                                        }
+                                    }
                                     SendZdoOutcome::None => {}
                                 }
                             }
@@ -1728,7 +1739,9 @@ impl<N: NvStore> ZigbeeNcp<N> {
         };
 
         let mut cfg = ZigbeeHostConfig::new(pan_id, coord_ieee, *key, channel);
-        cfg.extended_pan_id = ext_pan_u64;
+        if ext_pan_u64 != 0 {
+            cfg.extended_pan_id = ext_pan_u64;
+        }
         cfg.network_key_seq_num = network_key_seq_num;
         cfg.nwk_update_id = nwk_update_id;
         cfg.tclk_rng_seed = self.tclk_seed;
@@ -1807,7 +1820,9 @@ impl<N: NvStore> ZigbeeNcp<N> {
                     };
                     if let Some(key_id) = key_id {
                         if entry.key != [0u8; 16] {
-                            let default_key_type = if bool::from(entry.key.ct_eq(&key[..])) {
+                            let restored_key_type = if (entry.sec_key_type & 0x07) != 0 {
+                                entry.sec_key_type & 0x07
+                            } else if bool::from(entry.key.ct_eq(&key[..])) {
                                 1
                             } else {
                                 4
@@ -1815,12 +1830,12 @@ impl<N: NvStore> ZigbeeNcp<N> {
                             if let Some(existing) = self.gp_keys.iter_mut().find(|e| e.id == key_id)
                             {
                                 *existing.key = entry.key;
-                                existing.sec_key_type = default_key_type;
+                                existing.sec_key_type = restored_key_type;
                             } else {
                                 self.gp_keys.push(GpKeyEntry {
                                     id: key_id,
                                     key: Zeroizing::new(entry.key),
-                                    sec_key_type: default_key_type,
+                                    sec_key_type: restored_key_type,
                                 });
                             }
                             if let Some(last_fc) = entry.last_fc {
@@ -2170,9 +2185,12 @@ impl<N: NvStore> ZigbeeNcp<N> {
         // Notify ZnpServer -> emits ZDO_STATE_CHANGE_IND(0x09) +
         // APP_CNF_BDB_COMMISSIONING_NOTIFICATION(SUCCESS) and initializes
         // EX_NWK_SEC_MATERIAL_TABLE on first boot.
+        let effective_ext_pan_id = self.host.as_ref().map_or(extended_pan_id, |h| {
+            h.config().extended_pan_id.to_le_bytes()
+        });
         let formed_inds = self
             .server
-            .set_network_formed(pan_id, extended_pan_id, channel);
+            .set_network_formed(pan_id, effective_ext_pan_id, channel);
         for ind in formed_inds {
             self.push_znp_frame(&ind);
         }
@@ -2285,13 +2303,15 @@ impl<N: NvStore> ZigbeeNcp<N> {
             HostEvent::ApsAck {
                 src_addr,
                 aps_counter,
-                ..
+                matched_in_flight,
             } => {
-                self.resolve_pending_af_confirms(
-                    *src_addr,
-                    *aps_counter,
-                    ZnpStatus::Success.as_u8(),
-                );
+                if *matched_in_flight {
+                    self.resolve_pending_af_confirms(
+                        *src_addr,
+                        *aps_counter,
+                        ZnpStatus::Success.as_u8(),
+                    );
+                }
             }
             HostEvent::DeviceAnnounced(annce) => {
                 self.emit_zdo_device_announced(annce, now_us);
@@ -2467,6 +2487,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                         endpoint,
                         key: *entry.key,
                         last_fc,
+                        sec_key_type: entry.sec_key_type & 0x07,
                     }
                 })
                 .collect();

@@ -384,8 +384,8 @@ pub(crate) fn handle_send_af_data(
                 ok
             } else {
                 // Sniff ZCL Groups commands (cluster 0x0004: AddGroup 0x00, RemoveGroup 0x03,
-                // RemoveAllGroups 0x04) to keep group_members and StormShaper in sync.
-                if req.cluster_id == CLUSTER_GROUPS {
+                // RemoveAllGroups 0x04) on endpoint 1 to keep group_members and StormShaper in sync.
+                if req.cluster_id == CLUSTER_GROUPS && req.dst_endpoint == 1 {
                     if let Some(group_id) = parse_zcl_add_group_id(req.data) {
                         register_group_in(group_members, Some(host), group_id, [dst_short]);
                     } else if let Some(group_id) = parse_zcl_remove_group_id(req.data) {

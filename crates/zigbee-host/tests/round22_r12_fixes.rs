@@ -989,6 +989,7 @@ fn s11_3_closed_join_tc_rejoin_cooldown_and_denied_slot_cap() {
     // 5. NWK-secured Rejoin Request sets `secured: true`.
     let sec_short = 0x6301u16;
     let sec_ieee = 0x0015_8D00_6301_0001u64;
+    host.import_backup_device(sec_short, sec_ieee, None);
     let sec_cmd = build_rejoin_request_cmd(&RejoinRequestCmd { capability: 0x8E });
     let sec_rx = build_secured_nwk_rx(
         Addr::Short(sec_short),

@@ -641,13 +641,13 @@ pub(in crate::host) struct PendingJoinTimeout {
     pub(in crate::host) parent_short: u16,
     pub(in crate::host) device_short: u16,
     pub(in crate::host) deadline_us: u64,
+    pub(in crate::host) last_read_only_nwk_fc: Option<u32>,
 }
 
 /// Relayed NWK broadcast queued for pseudo-random `0..=64_000` us jitter (`05-3474-23` §3.6.6).
 pub(in crate::host) struct DelayedBroadcastRelay {
-    pub(in crate::host) src_addr: u16,
-    pub(in crate::host) nwk_seq: u8,
-    pub(in crate::host) frame: Vec<u8>,
+    pub(in crate::host) nwk_hdr: crate::nwk::NwkHeader,
+    pub(in crate::host) nwk_payload: Vec<u8>,
     pub(in crate::host) due_us: u64,
     pub(in crate::host) passive_ack: bool,
     pub(in crate::host) expected_relayers: Vec<u16>,
@@ -716,9 +716,8 @@ impl Drop for ApsFragSlot {
 }
 
 pub(in crate::host) struct PendingBroadcastPassiveAck {
-    pub(in crate::host) src_addr: u16,
-    pub(in crate::host) nwk_seq: u8,
-    pub(in crate::host) frame: Vec<u8>,
+    pub(in crate::host) nwk_hdr: crate::nwk::NwkHeader,
+    pub(in crate::host) nwk_payload: Vec<u8>,
     pub(in crate::host) expected_relayers: Vec<u16>,
     pub(in crate::host) retries_left: u8,
     pub(in crate::host) next_retry_us: u64,
@@ -807,12 +806,14 @@ pub struct ZigbeeHost {
     unsecured_rejoin_window_count: u8,
     denied_assoc_window_start_us: u64,
     denied_assoc_window_count: u8,
+    open_assoc_window_start_us: u64,
+    open_assoc_window_count: u8,
     addr_table_dirty: bool,
     rx_fc_dirty: bool,
     indirect_tx_queue: FxHashMap<u64, VecDeque<IndirectTxEntry>>,
     rejoin_poll_aliases: FxHashMap<u16, u64>,
     pending_rejoin_sleepy: FxHashMap<u64, u64>,
-    pending_tc_rejoin_fc_reset: FxHashMap<u64, u64>,
+    pending_tc_rejoin_fc_reset: FxHashMap<u64, (u64, bool)>,
     next_indirect_tx_expiry_us: u64,
     next_child_aging_due_us: u64,
     aps_dup_table: Box<ApsDupTable>,
@@ -953,6 +954,8 @@ impl ZigbeeHost {
             unsecured_rejoin_window_count: 0,
             denied_assoc_window_start_us: 0,
             denied_assoc_window_count: 0,
+            open_assoc_window_start_us: 0,
+            open_assoc_window_count: 0,
             addr_table_dirty: false,
             rx_fc_dirty: false,
             indirect_tx_queue: FxHashMap::default(),
@@ -1663,9 +1666,12 @@ impl ZigbeeHost {
         for item in scheduled.drain(..) {
             match item {
                 HostScheduledTx::GroupcastOnOff { group_id, on } => {
-                    if let Ok(len) =
-                        self.build_groupcast_on_off_spinel_into(group_id, on, &mut spinel_buf)
-                    {
+                    if let Ok(len) = self.build_groupcast_on_off_spinel_into(
+                        group_id,
+                        on,
+                        now_us,
+                        &mut spinel_buf,
+                    ) {
                         emit(&spinel_buf[..len]);
                     }
                 }
@@ -1678,6 +1684,7 @@ impl ZigbeeHost {
                         group_id,
                         src_ep,
                         &cmd,
+                        now_us,
                         &mut spinel_buf,
                     ) {
                         emit(&spinel_buf[..len]);
@@ -1789,23 +1796,20 @@ impl ZigbeeHost {
         while r_idx < self.delayed_broadcast_relays.len() {
             if now_us >= self.delayed_broadcast_relays[r_idx].due_us {
                 let relay = self.delayed_broadcast_relays.remove(r_idx);
-                emit(&relay.frame);
-                if relay.passive_ack
-                    && self.config.passive_ack_retries > 0
-                    && !relay.expected_relayers.is_empty()
-                {
-                    if self.pending_passive_acks.len() >= crate::storm_shaper::BTT_MAX_ACTIVE {
-                        self.pending_passive_acks.remove(0);
+                if let Ok(len) = self.encrypt_and_wrap_broadcast_spinel_into(
+                    &relay.nwk_hdr,
+                    &relay.nwk_payload,
+                    &mut spinel_buf,
+                ) {
+                    emit(&spinel_buf[..len]);
+                    if relay.passive_ack {
+                        self.register_pending_passive_ack(
+                            relay.nwk_hdr,
+                            relay.nwk_payload,
+                            relay.expected_relayers,
+                            now_us,
+                        );
                     }
-                    self.pending_passive_acks.push(PendingBroadcastPassiveAck {
-                        src_addr: relay.src_addr,
-                        nwk_seq: relay.nwk_seq,
-                        frame: relay.frame,
-                        expected_relayers: relay.expected_relayers,
-                        retries_left: self.config.passive_ack_retries,
-                        next_retry_us: now_us
-                            .saturating_add(crate::nwk::NWK_PASSIVE_ACK_TIMEOUT_US),
-                    });
                 }
                 continue;
             }
@@ -1815,7 +1819,21 @@ impl ZigbeeHost {
         let mut idx = 0usize;
         while idx < self.pending_passive_acks.len() {
             if now_us >= self.pending_passive_acks[idx].next_retry_us {
-                emit(&self.pending_passive_acks[idx].frame);
+                let nwk_hdr = self.pending_passive_acks[idx].nwk_hdr.clone();
+                let mut payload_buf = [0u8; MAX_PSDU_LEN];
+                let payload_len = self.pending_passive_acks[idx]
+                    .nwk_payload
+                    .len()
+                    .min(MAX_PSDU_LEN);
+                payload_buf[..payload_len]
+                    .copy_from_slice(&self.pending_passive_acks[idx].nwk_payload[..payload_len]);
+                if let Ok(len) = self.encrypt_and_wrap_broadcast_spinel_into(
+                    &nwk_hdr,
+                    &payload_buf[..payload_len],
+                    &mut spinel_buf,
+                ) {
+                    emit(&spinel_buf[..len]);
+                }
                 self.pending_passive_acks[idx].retries_left = self.pending_passive_acks[idx]
                     .retries_left
                     .saturating_sub(1);

@@ -411,12 +411,24 @@ fn spec_p2_nwk_broadcast_passive_ack_retries_and_cancel() {
     // Before 500ms -> no retry yet
     assert!(extract_stream_raw_tx_frames(&host.tick(t0 + 499_999)).is_empty());
 
-    // Retry 1 at +500ms
+    // Retry 1 at +500ms: reuses original NWK header/sequence/payload with a fresh NWK FC (`X3-2`).
     let tx1 = extract_stream_raw_tx_frames(&host.tick(t0 + 500_000));
     assert_eq!(tx1.len(), 1, "passive-ACK retry 1 at +500ms");
+    let mac0 = parse_frame(&tx0[0]).unwrap();
+    let mac1 = parse_frame(&tx1[0]).unwrap();
+    let nwk0 = decrypt_nwk_frame(mac0.payload, &TEST_NWK_KEY, Some(COORD_IEEE)).unwrap();
+    let nwk1 = decrypt_nwk_frame(mac1.payload, &TEST_NWK_KEY, Some(COORD_IEEE)).unwrap();
     assert_eq!(
-        tx1[0], tx0[0],
-        "retry must reuse original NWK frame/sequence"
+        nwk1.header, nwk0.header,
+        "retry must preserve original NWK header & sequence for BTT dedup"
+    );
+    assert_eq!(
+        nwk1.payload, nwk0.payload,
+        "retry must preserve original NWK payload"
+    );
+    assert!(
+        nwk1.aux_sec.unwrap().frame_counter > nwk0.aux_sec.unwrap().frame_counter,
+        "X3-2: passive-ACK retry must allocate a fresh strictly-increasing NWK FC"
     );
 
     // Retry 2 at +1000ms

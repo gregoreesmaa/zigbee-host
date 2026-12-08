@@ -9217,6 +9217,7 @@ mod tests {
 
         // 3. RFD Rejoin Request with max_end_device_children = 0 -> PAN_AT_CAPACITY (0x01).
         let rfd_ieee = 0x0015_8D00_BBBB_0002u64;
+        host.import_backup_device(0x3333, rfd_ieee, None);
         let rfd_rejoin = build_rejoin_request_cmd(&RejoinRequestCmd {
             capability: 0b1000_0000, // RFD
         });

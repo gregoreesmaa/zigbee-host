@@ -104,23 +104,33 @@ impl ZigbeeHost {
                     || (self.join_uses_install_code_key
                         && !self.install_code_keys.contains_key(&device_ieee))
                 {
-                    if !self.is_permit_join_open(now_us) {
-                        const DENIED_ASSOC_WINDOW_US: u64 = 1_000_000;
-                        const DENIED_ASSOC_MAX_PER_WINDOW: u8 = 4;
-                        if now_us.saturating_sub(self.denied_assoc_window_start_us)
-                            >= DENIED_ASSOC_WINDOW_US
-                        {
-                            self.denied_assoc_window_start_us = now_us;
-                            self.denied_assoc_window_count = 0;
-                        }
-                        if self.denied_assoc_window_count >= DENIED_ASSOC_MAX_PER_WINDOW {
-                            return Ok((HostEvent::IgnoredMacFrame(FrameType::MacCommand), None));
-                        }
-                        self.denied_assoc_window_count =
-                            self.denied_assoc_window_count.saturating_add(1);
+                    const DENIED_ASSOC_WINDOW_US: u64 = 1_000_000;
+                    const DENIED_ASSOC_MAX_PER_WINDOW: u8 = 4;
+                    if now_us.saturating_sub(self.denied_assoc_window_start_us)
+                        >= DENIED_ASSOC_WINDOW_US
+                    {
+                        self.denied_assoc_window_start_us = now_us;
+                        self.denied_assoc_window_count = 0;
                     }
+                    if self.denied_assoc_window_count >= DENIED_ASSOC_MAX_PER_WINDOW {
+                        return Ok((HostEvent::IgnoredMacFrame(FrameType::MacCommand), None));
+                    }
+                    self.denied_assoc_window_count =
+                        self.denied_assoc_window_count.saturating_add(1);
                     (MAC_BROADCAST_ADDR, MAC_ASSOC_STATUS_PAN_ACCESS_DENIED)
                 } else {
+                    const OPEN_ASSOC_WINDOW_US: u64 = 1_000_000;
+                    const OPEN_ASSOC_GLOBAL_MAX_PER_SEC: u8 = 16;
+                    if now_us.saturating_sub(self.open_assoc_window_start_us)
+                        >= OPEN_ASSOC_WINDOW_US
+                    {
+                        self.open_assoc_window_start_us = now_us;
+                        self.open_assoc_window_count = 0;
+                    }
+                    if self.open_assoc_window_count >= OPEN_ASSOC_GLOBAL_MAX_PER_SEC {
+                        return Ok((HostEvent::IgnoredMacFrame(FrameType::MacCommand), None));
+                    }
+                    self.open_assoc_window_count = self.open_assoc_window_count.saturating_add(1);
                     let capability = mac.payload[1];
                     let is_ffd = (capability & (1 << 1)) != 0;
                     let existing_short = self

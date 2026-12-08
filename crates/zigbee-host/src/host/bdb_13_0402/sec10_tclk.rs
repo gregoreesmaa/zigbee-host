@@ -190,6 +190,7 @@ impl ZigbeeHost {
                 parent_short,
                 device_short,
                 deadline_us,
+                last_read_only_nwk_fc: None,
             },
         );
     }
@@ -562,7 +563,8 @@ impl ZigbeeHost {
         cmd: &VerifyKeyCommand,
     ) -> Result<(bool, Vec<u8>), HostError> {
         let now_us = self.last_tick_us;
-        let (verified, _, _, frame) = self.handle_tclk_verify_key_inner(src_short, cmd, now_us)?;
+        let (verified, _, _, frame) =
+            self.handle_tclk_verify_key_inner(src_short, cmd, true, now_us)?;
         Ok((verified, frame))
     }
 
@@ -571,6 +573,7 @@ impl ZigbeeHost {
         &mut self,
         src_short: u16,
         cmd: &VerifyKeyCommand,
+        aps_secured: bool,
         now_us: u64,
     ) -> Result<(bool, u8, Vec<u8>, Vec<u8>), HostError> {
         // 05-3474-23 §4.4.7.2.3 steps 2–3 (p. 448) & Table 4-9 (p. 431):
@@ -703,11 +706,13 @@ impl ZigbeeHost {
             dst_ieee: cmd.src_ieee,
         };
         let aps_cnt = self.shaper.alloc_aps_counter();
-        let has_entry = verified
-            || self.devices.contains_key(&cmd.src_ieee)
-            || self.install_code_keys.contains_key(&cmd.src_ieee)
-            || self.pending_tclk_keys.contains_key(&cmd.src_ieee);
-        let aps_bytes = if has_entry {
+        let has_pending_key = self.pending_tclk_keys.contains_key(&cmd.src_ieee);
+        let encrypt_confirm = verified
+            || has_pending_key
+            || (aps_secured
+                && (self.devices.contains_key(&cmd.src_ieee)
+                    || self.install_code_keys.contains_key(&cmd.src_ieee)));
+        let aps_bytes = if encrypt_confirm {
             if verified {
                 self.last_confirm_keys.retain(|&(s, _, _)| s != src_short);
                 if self.last_confirm_keys.len() >= MAX_PENDING_TCLK_CMD_RETRIES {
@@ -894,6 +899,20 @@ impl ZigbeeHost {
         // and `aps.security == true`; the payload itself authenticates key
         // possession via HMAC-AES-MMO(TCLK, 0x03).
         let verify = VerifyKeyCommand::parse(cmd_payload)?;
+        let had_pending = self.pending_tclk_keys.contains_key(&verify.src_ieee);
+        let in_grace_window = self.last_confirm_keys.iter().any(|&(s, _, ts)| {
+            s == src_addr && now_us.saturating_sub(ts) <= crate::host::VERIFY_KEY_RETRY_GRACE_US
+        });
+        if !aps.security && !had_pending && !in_grace_window {
+            self.record_tclk_diag(
+                DIAG_VERIFY_KEY_FAIL,
+                3,
+                src_addr,
+                u16::from(aps.aps_counter),
+                now_us,
+            );
+            return Err(HostError::ApsZcl(ApsZclError::SecurityNotEnabled));
+        }
         self.clear_pending_tunnel_retry(aps_originator_ieee);
         if verify.src_ieee != aps_originator_ieee {
             self.record_tclk_diag(
@@ -927,9 +946,8 @@ impl ZigbeeHost {
                 None,
             ));
         }
-        let had_pending = self.pending_tclk_keys.contains_key(&verify.src_ieee);
         let (verified, aps_counter, aps_bytes, confirm_frame) =
-            self.handle_tclk_verify_key_inner(src_addr, &verify, now_us)?;
+            self.handle_tclk_verify_key_inner(src_addr, &verify, aps.security, now_us)?;
         if verified {
             self.record_tclk_diag(
                 DIAG_VERIFY_KEY_OK,
@@ -939,15 +957,30 @@ impl ZigbeeHost {
                 now_us,
             );
             if had_pending || verified_pending_aps_fc.is_some() {
-                if let Some((fc_ieee, nwk_fc)) = deferred_nwk_fc {
-                    if fc_ieee == verify.src_ieee {
-                        if let Some(rec) = self.ensure_device_entry_mut(fc_ieee) {
-                            rec.incoming_nwk_fc = nwk_fc;
-                            rec.flags |= DEV_FLAG_HAS_NWK_FC;
-                            self.rx_fc_dirty = true;
-                        }
-                        self.pending_tc_rejoin_fc_reset.remove(&fc_ieee);
+                if let Some((fc_ieee, nwk_fc)) =
+                    deferred_nwk_fc.filter(|&(ieee, _)| ieee == verify.src_ieee)
+                {
+                    if let Some(rec) = self.ensure_device_entry_mut(fc_ieee) {
+                        rec.incoming_nwk_fc = nwk_fc;
+                        rec.flags |= DEV_FLAG_HAS_NWK_FC;
+                        self.rx_fc_dirty = true;
                     }
+                    self.pending_tc_rejoin_fc_reset.remove(&fc_ieee);
+                } else if self
+                    .pending_tc_rejoin_fc_reset
+                    .remove(&verify.src_ieee)
+                    .is_some_and(|(ts, allow)| {
+                        allow
+                            && now_us.saturating_sub(ts)
+                                <= crate::host::PENDING_TC_REJOIN_FC_RESET_TTL_US
+                    })
+                {
+                    if let Some(rec) = self.ensure_device_entry_mut(verify.src_ieee) {
+                        rec.incoming_nwk_fc = 0;
+                        rec.flags &= !DEV_FLAG_HAS_NWK_FC;
+                        self.rx_fc_dirty = true;
+                    }
+                    self.prev_nwk_incoming_fc.remove(&verify.src_ieee);
                 }
             }
             if let Some(pending_fc) = verified_pending_aps_fc {
@@ -968,7 +1001,15 @@ impl ZigbeeHost {
         }
         self.maybe_enqueue_aps_ack(src_addr, aps, now_us);
         if verified {
-            self.enqueue_pending_tclk_cmd_retry(src_addr, aps_counter, aps_bytes, now_us);
+            if had_pending
+                || aps.security
+                || self
+                    .pending_tclk_cmd_retries
+                    .iter()
+                    .any(|r| r.src_short == src_addr)
+            {
+                self.enqueue_pending_tclk_cmd_retry(src_addr, aps_counter, aps_bytes, now_us);
+            }
             self.enqueue_reply_spinel_with_aps_counter(
                 src_addr,
                 confirm_frame,

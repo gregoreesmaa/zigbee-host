@@ -201,6 +201,7 @@ fn join_direct_end_device(
     nwk_fc: u32,
     now_us: u64,
 ) {
+    host.import_backup_device(short_addr, ieee, None);
     let capability = if rx_on_when_idle { 0x08 } else { 0x00 }; // RFD (bit 1 = 0), rx_on_when_idle = bit 3
     let req = build_rejoin_request_cmd(&RejoinRequestCmd { capability });
     let mut fcf = NwkFrameControl::command_secured();

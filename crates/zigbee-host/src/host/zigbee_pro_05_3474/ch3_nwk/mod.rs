@@ -22,13 +22,14 @@ use crate::host::bdb_13_0402::sec10_tclk::DIAG_DEV_LEAVE;
 use crate::host::{
     HostError, HostEvent, RxApsMeta, ZigbeeHost, COORDINATOR_SHORT_ADDR, DEV_FLAG_HAS_NWK_FC,
     DEV_FLAG_SENT_EXT_NONCE, MAC_ASSOC_STATUS_PAN_ACCESS_DENIED, MAC_ASSOC_STATUS_PAN_AT_CAPACITY,
-    MAC_ASSOC_STATUS_SUCCESS, MAC_BROADCAST_ADDR, MAX_DENIED_ASSOC_INDIRECT_DEVICES,
-    MAX_DENIED_INDIRECT_TX_PER_DEVICE, MAX_DEVICES, MAX_INDIRECT_TX_DEVICES,
-    MAX_INDIRECT_TX_PER_DEVICE, MAX_PENDING_REJOIN_SLEEPY, MAX_PENDING_TC_REJOIN_FC_RESET,
-    PENDING_REJOIN_SLEEPY_TTL_US, PENDING_TC_REJOIN_FC_RESET_TTL_US,
-    UNSECURED_REJOIN_CLOSED_GLOBAL_MAX_PER_SEC, UNSECURED_REJOIN_CLOSED_PER_IEEE_COOLDOWN_US,
-    UNSECURED_REJOIN_COOLDOWN_CAP, UNSECURED_REJOIN_GLOBAL_MAX_PER_SEC,
-    UNSECURED_REJOIN_GLOBAL_WINDOW_US, UNSECURED_REJOIN_PER_IEEE_COOLDOWN_US,
+    MAC_ASSOC_STATUS_SUCCESS, MAC_BROADCAST_ADDR, MAC_TRANSACTION_PERSISTENCE_TIME_US,
+    MAX_DENIED_ASSOC_INDIRECT_DEVICES, MAX_DENIED_INDIRECT_TX_PER_DEVICE, MAX_DEVICES,
+    MAX_INDIRECT_TX_DEVICES, MAX_INDIRECT_TX_PER_DEVICE, MAX_PENDING_REJOIN_SLEEPY,
+    MAX_PENDING_TC_REJOIN_FC_RESET, PENDING_REJOIN_SLEEPY_TTL_US,
+    PENDING_TC_REJOIN_FC_RESET_TTL_US, UNSECURED_REJOIN_CLOSED_GLOBAL_MAX_PER_SEC,
+    UNSECURED_REJOIN_CLOSED_PER_IEEE_COOLDOWN_US, UNSECURED_REJOIN_COOLDOWN_CAP,
+    UNSECURED_REJOIN_GLOBAL_MAX_PER_SEC, UNSECURED_REJOIN_GLOBAL_WINDOW_US,
+    UNSECURED_REJOIN_PER_IEEE_COOLDOWN_US,
 };
 use crate::nwk::{
     build_leave_cmd, build_network_status_cmd, build_network_update_cmd, build_rejoin_response_cmd,
@@ -91,7 +92,7 @@ impl ZigbeeHost {
                     && self
                         .pending_passive_acks
                         .iter()
-                        .any(|p| p.src_addr == nwk_src && p.nwk_seq == nwk_seq)
+                        .any(|p| p.nwk_hdr.src_addr == nwk_src && p.nwk_hdr.seq_num == nwk_seq)
                 {
                     if let Ok((_, Some(aux), _)) = decrypt_nwk_frame_into(
                         mac.payload,
@@ -202,6 +203,7 @@ impl ZigbeeHost {
             return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
         }
         let permit_join_open = self.is_permit_join_open(now_us);
+        let auth_src_was_in_devices = self.devices.contains_key(&auth_src_ieee);
         let auth_src_was_known = self
             .devices
             .get(&auth_src_ieee)
@@ -233,10 +235,13 @@ impl ZigbeeHost {
             self.prev_nwk_incoming_fc
                 .insert(auth_src_ieee, aux.frame_counter);
         } else {
-            let pending_reset_valid = self
+            let pending_reset_entry = self
                 .pending_tc_rejoin_fc_reset
                 .get(&auth_src_ieee)
-                .is_some_and(|&ts| now_us.saturating_sub(ts) <= PENDING_TC_REJOIN_FC_RESET_TTL_US);
+                .copied()
+                .filter(|&(ts, _)| now_us.saturating_sub(ts) <= PENDING_TC_REJOIN_FC_RESET_TTL_US);
+            let pending_reset_valid = pending_reset_entry.is_some();
+            let pending_reset_allows_fc = pending_reset_entry.is_some_and(|(_, allow)| allow);
             let Some(rec) =
                 self.ensure_device_entry_mut_with_policy(auth_src_ieee, permit_join_open)
             else {
@@ -250,7 +255,7 @@ impl ZigbeeHost {
                 // originated by `auth_src_ieee` and addressed to the coordinator so key possession
                 // can be proven via APS security (with strictly increasing APS FC) or a verified
                 // `Verify-Key` handshake.
-                let is_candidate_aps_cmd = pending_reset_valid
+                let is_candidate_aps_cmd = pending_reset_allows_fc
                     && is_direct_from_auth_src
                     && nwk_header.frame_ctrl.frame_type == NwkFrameType::Data
                     && nwk_header.dst_addr == COORDINATOR_SHORT_ADDR
@@ -258,7 +263,7 @@ impl ZigbeeHost {
                         aps.frame_type == ApsFrameType::Command
                             && (aps.security || self.pending_tclk_keys.contains_key(&auth_src_ieee))
                     });
-                is_read_only_node_desc_req = pending_reset_valid
+                is_read_only_node_desc_req = pending_reset_allows_fc
                     && is_direct_from_auth_src
                     && (permit_join_open
                         || self
@@ -275,7 +280,7 @@ impl ZigbeeHost {
                             && aps.profile_id == Some(PROFILE_ZDO)
                             && aps.cluster_id == Some(ZDO_NODE_DESC_REQ)
                     });
-                is_read_only_ed_timeout_req = pending_reset_valid
+                is_read_only_ed_timeout_req = pending_reset_allows_fc
                     && is_direct_from_auth_src
                     && self
                         .pending_join_timeouts
@@ -289,6 +294,14 @@ impl ZigbeeHost {
                 if is_candidate_aps_cmd {
                     deferred_nwk_fc = Some((auth_src_ieee, aux.frame_counter));
                 } else if is_read_only_node_desc_req || is_read_only_ed_timeout_req {
+                    if let Some(p) = self.pending_join_timeouts.get_mut(&auth_src_ieee) {
+                        if p.last_read_only_nwk_fc
+                            .is_some_and(|last| aux.frame_counter <= last)
+                        {
+                            return Err(HostError::Nwk(NwkError::ReplayDetected));
+                        }
+                        p.last_read_only_nwk_fc = Some(aux.frame_counter);
+                    }
                     // Allow read-only ZDO Node_Desc_req or NWK End_Device_Timeout_Req during an
                     // active factory-reset re-pairing window without re-anchoring `incoming_nwk_fc`
                     // (leaves `pending_tc_rejoin_fc_reset` armed for the subsequent TCLK exchange).
@@ -672,6 +685,7 @@ impl ZigbeeHost {
                         mac.prefix.src_addr,
                         &aux,
                         auth_src_ieee,
+                        auth_src_was_in_devices || auth_src_was_bound,
                         nwk_payload,
                         incoming_cost,
                         lqi,
@@ -1121,6 +1135,25 @@ impl ZigbeeHost {
                     }
                 }
                 if target_is_sleepy {
+                    // X2-2: Prune expired indirect TX entries for this device before checking
+                    // `MAX_DENIED_INDIRECT_TX_PER_DEVICE`, and when accepting a closed-PJ TC
+                    // rejoin, evict stale `is_denied` entries so the new Rejoin Response +
+                    // Transport-Key(NWK) pair is never silently dropped.
+                    if let Some(q) = self.indirect_tx_queue.get_mut(&device_ieee) {
+                        q.retain(|e| {
+                            now_us.saturating_sub(e.enqueued_at_us)
+                                < MAC_TRANSACTION_PERSISTENCE_TIME_US
+                        });
+                        if status == MAC_ASSOC_STATUS_SUCCESS && !permit_open {
+                            q.retain(|e| !e.is_denied);
+                        }
+                        if q.is_empty() {
+                            self.indirect_tx_queue.remove(&device_ieee);
+                            if self.indirect_tx_queue.is_empty() {
+                                self.next_indirect_tx_expiry_us = u64::MAX;
+                            }
+                        }
+                    }
                     // 05-3474-23 R23.1 §3.6.1.6.1.2 (p. 347; R21/R22 §3.6.1.4.2):
                     // Both accepted and denied Rejoin Responses for SEDs MUST be queued in
                     // indirect_tx_queue so the polling SED receives them on Data Request.
@@ -1206,7 +1239,17 @@ impl ZigbeeHost {
                     self.wrap_transport_key_spinel(assigned_short, device_ieee, &aps_bytes)
                 {
                     if has_unique_key || (is_known && permit_open) {
-                        self.record_pending_tc_rejoin_fc_reset(device_ieee, now_us);
+                        self.record_pending_tc_rejoin_fc_reset_with_policy(
+                            device_ieee,
+                            now_us,
+                            true,
+                        );
+                    } else if is_known {
+                        self.record_pending_tc_rejoin_fc_reset_with_policy(
+                            device_ieee,
+                            now_us,
+                            false,
+                        );
                     }
                     if target_is_sleepy {
                         if permit_open {
@@ -1261,6 +1304,7 @@ impl ZigbeeHost {
         mac_src: Addr,
         aux: &NwkAuxSecHeader,
         auth_src_ieee: u64,
+        device_was_known: bool,
         nwk_payload: &[u8],
         incoming_cost: u8,
         lqi: u8,
@@ -1280,8 +1324,17 @@ impl ZigbeeHost {
             return Ok((HostEvent::NwkCommand { src_addr, cmd_id }, None));
         }
         let is_ffd = req.is_ffd();
+        let is_known_device = device_was_known || self.install_code_keys.contains_key(&device_ieee);
+        let is_known_router = self
+            .neighbors
+            .get(src_addr)
+            .is_some_and(|n| n.device_type == DeviceType::Router);
         let already_end_device_child = self.end_device_children.contains(&device_ieee);
-        let (assigned_short, status) = if !is_ffd
+        let (assigned_short, status) = if (!is_ffd && is_known_router)
+            || (!self.is_permit_join_open(now_us) && !is_known_device)
+        {
+            (MAC_BROADCAST_ADDR, MAC_ASSOC_STATUS_PAN_ACCESS_DENIED)
+        } else if !is_ffd
             && !already_end_device_child
             && self.end_device_children.len() >= usize::from(self.config.max_end_device_children)
         {
@@ -1380,11 +1433,39 @@ impl ZigbeeHost {
                     // 05-3474-23 R23.1 §3.6.1.6.1.2 (p. 347; R21/R22 §3.6.1.4.2):
                     // Both accepted and denied secured Rejoin Responses for SEDs MUST be queued
                     // in indirect_tx_queue (not pushed to immediate_tx).
-                    self.enqueue_indirect_spinel_for_ieee(device_ieee, frame, now_us);
-                    if self.indirect_tx_len(device_ieee) > 0
-                        && (status != MAC_ASSOC_STATUS_SUCCESS || mac_dst != assigned_short)
-                    {
-                        self.register_rejoin_poll_alias(mac_dst, device_ieee);
+                    // X11-6: Never queue non-denied indirect TX for denied secured rejoins.
+                    let is_denied = status != MAC_ASSOC_STATUS_SUCCESS;
+                    if !is_denied {
+                        self.enqueue_indirect_spinel_for_ieee(device_ieee, frame, now_us);
+                        if self.indirect_tx_len(device_ieee) > 0 && mac_dst != assigned_short {
+                            self.register_rejoin_poll_alias(mac_dst, device_ieee);
+                        }
+                    } else if is_known_device {
+                        let should_enqueue =
+                            self.indirect_tx_queue.get(&device_ieee).is_some_and(|q| {
+                                q.iter().all(|e| e.is_denied)
+                                    && q.iter().filter(|e| e.is_denied).count()
+                                        < MAX_DENIED_INDIRECT_TX_PER_DEVICE
+                                    && q.len() < MAX_INDIRECT_TX_PER_DEVICE
+                            }) || (!self.indirect_tx_queue.contains_key(&device_ieee)
+                                && self.indirect_tx_queue.len() < MAX_INDIRECT_TX_DEVICES
+                                && self
+                                    .indirect_tx_queue
+                                    .values()
+                                    .filter(|q| q.iter().any(|e| e.is_denied))
+                                    .count()
+                                    < MAX_DENIED_ASSOC_INDIRECT_DEVICES);
+                        if should_enqueue {
+                            self.enqueue_indirect_spinel_for_ieee_with_denied(
+                                device_ieee,
+                                frame,
+                                now_us,
+                                true,
+                            );
+                            if self.indirect_tx_len(device_ieee) > 0 {
+                                self.register_rejoin_poll_alias(mac_dst, device_ieee);
+                            }
+                        }
                     }
                 } else {
                     let reply_dst = if status == MAC_ASSOC_STATUS_SUCCESS {
@@ -1505,23 +1586,33 @@ impl ZigbeeHost {
         device_ieee: u64,
         now_us: u64,
     ) {
+        self.record_pending_tc_rejoin_fc_reset_with_policy(device_ieee, now_us, true);
+    }
+
+    pub(in crate::host) fn record_pending_tc_rejoin_fc_reset_with_policy(
+        &mut self,
+        device_ieee: u64,
+        now_us: u64,
+        allow_fc_reset: bool,
+    ) {
         if !self.pending_tc_rejoin_fc_reset.contains_key(&device_ieee)
             && self.pending_tc_rejoin_fc_reset.len() >= MAX_PENDING_TC_REJOIN_FC_RESET
         {
-            self.pending_tc_rejoin_fc_reset.retain(|_, &mut ts| {
+            self.pending_tc_rejoin_fc_reset.retain(|_, &mut (ts, _)| {
                 now_us.saturating_sub(ts) <= PENDING_TC_REJOIN_FC_RESET_TTL_US
             });
             if self.pending_tc_rejoin_fc_reset.len() >= MAX_PENDING_TC_REJOIN_FC_RESET {
                 if let Some((&oldest_ieee, _)) = self
                     .pending_tc_rejoin_fc_reset
                     .iter()
-                    .min_by_key(|&(&ieee, &ts)| (ts, ieee))
+                    .min_by_key(|&(&ieee, &(ts, _))| (ts, ieee))
                 {
                     self.pending_tc_rejoin_fc_reset.remove(&oldest_ieee);
                 }
             }
         }
-        self.pending_tc_rejoin_fc_reset.insert(device_ieee, now_us);
+        self.pending_tc_rejoin_fc_reset
+            .insert(device_ieee, (now_us, allow_fc_reset));
     }
 
     pub(in crate::host) fn build_encrypted_nwk_data_spinel_into(

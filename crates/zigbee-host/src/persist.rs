@@ -308,6 +308,7 @@ pub struct GpKeySnapshotEntry {
     pub endpoint: u8,
     pub key: [u8; 16],
     pub last_fc: Option<u32>,
+    pub sec_key_type: u8,
 }
 
 impl PartialEq for GpKeySnapshotEntry {
@@ -316,6 +317,7 @@ impl PartialEq for GpKeySnapshotEntry {
             && self.device_id == other.device_id
             && self.endpoint == other.endpoint
             && self.last_fc == other.last_fc
+            && self.sec_key_type == other.sec_key_type
             && bool::from(self.key.ct_eq(&other.key))
     }
 }
@@ -328,6 +330,7 @@ impl fmt::Debug for GpKeySnapshotEntry {
             .field("endpoint", &self.endpoint)
             .field("key", &"[REDACTED]")
             .field("last_fc", &self.last_fc)
+            .field("sec_key_type", &self.sec_key_type)
             .finish()
     }
 }
@@ -425,10 +428,16 @@ pub fn snapshot_encoded_len(snap: &CoordinatorSnapshot) -> usize {
         let val_len = if dev.link_key.is_some() { 37 } else { 21 };
         total += TLV_HEADER_LEN + val_len;
     }
-    // app_id(1) + device_id(8) + key(16) [+ last_fc(4)] [+ endpoint(1) if non-zero] = 25/26/29/30 B.
+    // app_id(1) + device_id(8) + key(16) [+ last_fc(4)]
+    // [+ endpoint(1) if non-zero or sec_key_type != 0] [+ sec_key_type(1) if non-zero]
+    // = 25/26/27/29/30/31 B.
     for gp in &snap.gp_keys {
         let base = if gp.last_fc.is_some() { 29 } else { 25 };
-        let val_len = base + usize::from(gp.endpoint != 0);
+        let val_len = if gp.sec_key_type != 0 {
+            base + 2
+        } else {
+            base + usize::from(gp.endpoint != 0)
+        };
         total += TLV_HEADER_LEN + val_len;
     }
     // app_id(1) + device_id(8) + last_fc(4) [+ endpoint(1) if non-zero] = 13 or 14 B.
@@ -538,7 +547,11 @@ pub fn encode_snapshot_into(snap: &CoordinatorSnapshot, out: &mut [u8]) -> Resul
     }
     for gp in &snap.gp_keys {
         let base: u16 = if gp.last_fc.is_some() { 29 } else { 25 };
-        let val_len: u16 = base + u16::from(gp.endpoint != 0);
+        let val_len: u16 = if gp.sec_key_type != 0 {
+            base + 2
+        } else {
+            base + u16::from(gp.endpoint != 0)
+        };
         out[pos] = TAG_GP_KEY;
         out[pos + 1..pos + 3].copy_from_slice(&val_len.to_le_bytes());
         pos += TLV_HEADER_LEN;
@@ -547,12 +560,20 @@ pub fn encode_snapshot_into(snap: &CoordinatorSnapshot, out: &mut [u8]) -> Resul
         out[pos + 9..pos + 25].copy_from_slice(&gp.key);
         if let Some(fc) = gp.last_fc {
             out[pos + 25..pos + 29].copy_from_slice(&fc.to_le_bytes());
-            if gp.endpoint != 0 {
+            if gp.sec_key_type != 0 {
+                out[pos + 29] = gp.endpoint;
+                out[pos + 30] = gp.sec_key_type;
+                pos += 31;
+            } else if gp.endpoint != 0 {
                 out[pos + 29] = gp.endpoint;
                 pos += 30;
             } else {
                 pos += 29;
             }
+        } else if gp.sec_key_type != 0 {
+            out[pos + 25] = gp.endpoint;
+            out[pos + 26] = gp.sec_key_type;
+            pos += 27;
         } else if gp.endpoint != 0 {
             out[pos + 25] = gp.endpoint;
             pos += 26;
@@ -764,23 +785,31 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<CoordinatorSnapshot, NvError> {
                     });
                 }
             }
-            TAG_GP_KEY if matches!(len, 25 | 26 | 29 | 30) => {
+            TAG_GP_KEY if matches!(len, 25 | 26 | 27 | 29 | 30 | 31) => {
                 if gp_keys.len() < MAX_SNAPSHOT_GP_KEYS {
                     let app_id = val[0];
                     let mut dev_id = [0u8; 8];
                     dev_id.copy_from_slice(&val[1..9]);
                     let mut key = [0u8; 16];
                     key.copy_from_slice(&val[9..25]);
-                    let (last_fc, endpoint) = match len {
-                        25 => (None, 0),
-                        26 => (None, val[25]),
+                    let (last_fc, endpoint, sec_key_type) = match len {
+                        25 => (None, 0, 0),
+                        26 => (None, val[25], 0),
+                        27 => (None, val[25], val[26]),
                         29 => (
                             Some(u32::from_le_bytes([val[25], val[26], val[27], val[28]])),
+                            0,
                             0,
                         ),
                         30 => (
                             Some(u32::from_le_bytes([val[25], val[26], val[27], val[28]])),
                             val[29],
+                            0,
+                        ),
+                        31 => (
+                            Some(u32::from_le_bytes([val[25], val[26], val[27], val[28]])),
+                            val[29],
+                            val[30],
                         ),
                         _ => unreachable!(),
                     };
@@ -790,6 +819,7 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<CoordinatorSnapshot, NvError> {
                         endpoint,
                         key,
                         last_fc,
+                        sec_key_type,
                     });
                 }
             }
@@ -933,6 +963,7 @@ mod tests {
                 endpoint: 0,
                 key: [0x11; 16],
                 last_fc: None,
+                sec_key_type: 0,
             },
             GpKeySnapshotEntry {
                 app_id: 2,
@@ -940,6 +971,7 @@ mod tests {
                 endpoint: 2,
                 key: [0x22; 16],
                 last_fc: Some(0xDEAD_BEEF),
+                sec_key_type: 7,
             },
         ];
         // Debug redacts key bytes.
@@ -979,6 +1011,7 @@ mod tests {
                 endpoint: 0,
                 key: [i as u8; 16],
                 last_fc: Some(100 + i as u32),
+                sec_key_type: 0,
             })
             .collect();
         let many_blob = encode_snapshot(&many_snap);

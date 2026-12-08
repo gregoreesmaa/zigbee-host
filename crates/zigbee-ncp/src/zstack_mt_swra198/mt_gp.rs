@@ -118,8 +118,9 @@ impl<N: NvStore> ZigbeeNcp<N> {
             let sec_key_type = payload[17] & 0x07;
             let mut key = Zeroizing::new([0u8; 16]);
             key.copy_from_slice(&payload[18..34]);
-            if *key != [0u8; 16] {
-                let mut mutated = false;
+            let has_key = *key != [0u8; 16];
+            let mut mutated = false;
+            if has_key {
                 if let Some(existing) = self.gp_keys.iter_mut().find(|e| e.id == key_id) {
                     if !bool::from(existing.key.ct_eq(&*key)) {
                         existing.key = key;
@@ -148,14 +149,35 @@ impl<N: NvStore> ZigbeeNcp<N> {
                     });
                     mutated = true;
                 }
-                if mutated {
-                    let (app_id, dev_id, _) = key_id.to_app_device_and_ep();
-                    self.gp_unverified_dedup
-                        .retain(|&(a, d, _, _, _)| !(a == app_id && d == dev_id));
-                    self.snapshot_dirty = true;
-                    if self.host.is_some() {
-                        self.save_snapshot_now(now_us);
+            }
+            if payload.len() >= 38 {
+                let gpd_sec_fc =
+                    u32::from_le_bytes([payload[34], payload[35], payload[36], payload[37]]);
+                if gpd_sec_fc != u32::MAX {
+                    let (app_id, dev_id, ep) = key_id.to_app_device_and_ep();
+                    let prev = self
+                        .gp_replay
+                        .as_deref()
+                        .and_then(|r| r.get_last_fc_ep(app_id, dev_id, ep));
+                    self.gp_replay
+                        .get_or_insert_with(|| Box::new(GpReplayTable::new()))
+                        .seed_last_fc_ep_with_key_type(app_id, dev_id, ep, gpd_sec_fc, has_key);
+                    let after = self
+                        .gp_replay
+                        .as_deref()
+                        .and_then(|r| r.get_last_fc_ep(app_id, dev_id, ep));
+                    if after != prev {
+                        mutated = true;
                     }
+                }
+            }
+            if mutated {
+                let (app_id, dev_id, _) = key_id.to_app_device_and_ep();
+                self.gp_unverified_dedup
+                    .retain(|&(a, d, _, _, _)| !(a == app_id && d == dev_id));
+                self.snapshot_dirty = true;
+                if self.host.is_some() {
+                    self.save_snapshot_now(now_us);
                 }
             }
         }
@@ -590,8 +612,9 @@ pub(crate) fn sniff_zcl_gp_pairing(
 
     // ZGP 14-0563 Table 31: bit 15 = GPDsecurityKeyPresent, bit 14 = GPDsecurityFrameCounterPresent,
     // bits 11..13 = SecurityKeyType.
+    let fc_present = (opts & (1 << 14)) != 0;
     let key_present = (opts & (1 << 15)) != 0;
-    if !add_sink || !key_present {
+    if !add_sink || (!key_present && !fc_present) {
         return false;
     }
     let sec_key_type = ((opts >> 11) & 0x07) as u8;
@@ -606,47 +629,75 @@ pub(crate) fn sniff_zcl_gp_pairing(
     // DeviceID(1) is present whenever AddSink == 1.
     off += 1;
     // GPDsecurityFrameCounter(4) is present when bit 14 is set.
-    if (opts & (1 << 14)) != 0 {
+    let gpd_sec_fc = if fc_present {
+        if p.len() < off + 4 {
+            return false;
+        }
+        let fc = u32::from_le_bytes([p[off], p[off + 1], p[off + 2], p[off + 3]]);
         off += 4;
-    }
-    if p.len() < off + 16 {
-        return false;
-    }
-    let mut key = Zeroizing::new([0u8; 16]);
-    key.copy_from_slice(&p[off..off + 16]);
-    if *key == [0u8; 16] {
-        return false;
-    }
-    if let Some(existing) = gp_keys.iter_mut().find(|e| e.id == key_id) {
-        if !bool::from(existing.key.ct_eq(&*key)) {
-            existing.key = key;
-            existing.sec_key_type = sec_key_type;
-            if let Some(replay) = gp_replay.as_deref_mut() {
-                let (gp_app_id, dev_id, ep) = key_id.to_app_device_and_ep();
-                if gp_app_id == GpAppId::Ieee && matches!(ep, 0x00 | 0xFF) {
-                    replay.remove_all_ep(gp_app_id, dev_id);
-                } else {
-                    replay.remove_ep(gp_app_id, dev_id, ep);
-                }
-            }
-            return true;
-        }
-        if existing.sec_key_type != sec_key_type {
-            existing.sec_key_type = sec_key_type;
-            return true;
-        }
-        false
+        Some(fc)
     } else {
-        if gp_keys.len() >= MAX_GP_KEYS {
-            gp_keys.remove(0);
+        None
+    };
+
+    let mut mutated = false;
+    if key_present {
+        if p.len() < off + 16 {
+            return false;
         }
-        gp_keys.push(GpKeyEntry {
-            id: key_id,
-            key,
-            sec_key_type,
-        });
-        true
+        let mut key = Zeroizing::new([0u8; 16]);
+        key.copy_from_slice(&p[off..off + 16]);
+        if *key != [0u8; 16] {
+            if let Some(existing) = gp_keys.iter_mut().find(|e| e.id == key_id) {
+                if !bool::from(existing.key.ct_eq(&*key)) {
+                    existing.key = key;
+                    existing.sec_key_type = sec_key_type;
+                    if let Some(replay) = gp_replay.as_deref_mut() {
+                        let (gp_app_id, dev_id, ep) = key_id.to_app_device_and_ep();
+                        if gp_app_id == GpAppId::Ieee && matches!(ep, 0x00 | 0xFF) {
+                            replay.remove_all_ep(gp_app_id, dev_id);
+                        } else {
+                            replay.remove_ep(gp_app_id, dev_id, ep);
+                        }
+                    }
+                    mutated = true;
+                } else if existing.sec_key_type != sec_key_type {
+                    existing.sec_key_type = sec_key_type;
+                    mutated = true;
+                }
+            } else {
+                if gp_keys.len() >= MAX_GP_KEYS {
+                    gp_keys.remove(0);
+                }
+                gp_keys.push(GpKeyEntry {
+                    id: key_id,
+                    key,
+                    sec_key_type,
+                });
+                mutated = true;
+            }
+        }
     }
+
+    if let Some(fc) = gpd_sec_fc {
+        if fc != u32::MAX {
+            let (gp_app_id, dev_id, ep) = key_id.to_app_device_and_ep();
+            let prev = gp_replay
+                .as_deref()
+                .and_then(|r| r.get_last_fc_ep(gp_app_id, dev_id, ep));
+            gp_replay
+                .get_or_insert_with(|| Box::new(GpReplayTable::new()))
+                .seed_last_fc_ep_with_key_type(gp_app_id, dev_id, ep, fc, key_present);
+            let after = gp_replay
+                .as_deref()
+                .and_then(|r| r.get_last_fc_ep(gp_app_id, dev_id, ep));
+            if after != prev {
+                mutated = true;
+            }
+        }
+    }
+
+    mutated
 }
 
 /// Sniff ZCL Green Power `GP Proxy Commissioning Mode` (`cmd 0x02`, `14-0563-19` §A.3.3.5.3

@@ -1002,6 +1002,7 @@ impl ZigbeeHost {
         &mut self,
         group_id: u16,
         on: bool,
+        now_us: u64,
         out: &mut [u8],
     ) -> Result<usize, HostError> {
         let tsn = self.shaper.alloc_zcl_tsn();
@@ -1015,11 +1016,14 @@ impl ZigbeeHost {
             ZclHeader::cluster_cmd(tsn, cmd as u8).try_encode_into(&mut aps_buf[aps_len..])?;
 
         // Zigbee PRO APS Groupcast uses NWK broadcast to 0xFFFD (all RxOnWhenIdle devices)
-        // and MAC broadcast 0xFFFF (no MAC ACK).
-        self.build_encrypted_nwk_data_spinel_into(
+        // and MAC broadcast 0xFFFF (no MAC ACK), with §3.6.6 passive-ACK retry protection.
+        self.build_broadcast_parts_spinel_into(
             NWK_BROADCAST_RX_ON_IDLE,
+            30,
             false,
             &aps_buf[..aps_len + zcl_len],
+            now_us,
+            true,
             out,
         )
     }
@@ -1030,6 +1034,7 @@ impl ZigbeeHost {
         group_id: u16,
         src_ep: u8,
         cmd: &CoalescedZclCmd,
+        now_us: u64,
         out: &mut [u8],
     ) -> Result<usize, HostError> {
         let tsn = self.shaper.alloc_zcl_tsn();
@@ -1048,10 +1053,13 @@ impl ZigbeeHost {
         }
         aps_buf[aps_len + zcl_len..total].copy_from_slice(body);
 
-        self.build_encrypted_nwk_data_spinel_into(
+        self.build_broadcast_parts_spinel_into(
             NWK_BROADCAST_RX_ON_IDLE,
+            30,
             false,
             &aps_buf[..total],
+            now_us,
+            true,
             out,
         )
     }

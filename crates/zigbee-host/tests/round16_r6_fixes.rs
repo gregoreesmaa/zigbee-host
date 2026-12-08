@@ -1147,8 +1147,8 @@ fn r6_f8_1_f5_3_s12_3_cached_export_and_tclk_wipe_dirty() {
     assert_eq!(host.export_link_key_at(1), Some(&child_tclk));
     let _ = host.take_addr_table_dirty();
 
-    // F8-1: Unique-key router reports StandardUnsecuredJoin for child -> wipes child's TCLK
-    // AND sets `addr_table_dirty = true` + invalidates cached export order.
+    // X11-1 part 2: Unique-key router reporting StandardUnsecuredJoin for a child with an
+    // existing verified TCLK MUST NOT wipe `rec.link_key` before `Verify-Key` succeeds!
     let upd = UpdateDeviceCommand {
         device_ieee: child_ieee,
         device_short: child_short,
@@ -1168,13 +1168,13 @@ fn r6_f8_1_f5_3_s12_3_cached_export_and_tclk_wipe_dirty() {
         &upd_aps,
     );
     let _ = host.handle_spinel_rx(&upd_rx, 100_000).expect("upd");
-    assert!(
-        host.take_addr_table_dirty(),
-        "F8-1: wiping rec.link_key on StandardUnsecuredJoin must set addr_table_dirty"
+    assert_eq!(
+        host.verified_link_key_count(),
+        2,
+        "X11-1 part 2: StandardUnsecuredJoin must preserve existing verified TCLK until Verify-Key"
     );
-    assert_eq!(host.verified_link_key_count(), 1);
     assert_eq!(host.export_link_key_at(0), Some(&router_tclk));
-    assert_eq!(host.export_link_key_at(1), None);
+    assert_eq!(host.export_link_key_at(1), Some(&child_tclk));
 
     let _err_check: fn(HostError) = |_| {};
 }
