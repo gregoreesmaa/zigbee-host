@@ -1567,7 +1567,9 @@ impl<N: NvStore> ZnpServer<N> {
                             endpoint: None,
                         });
                     }
-                    Some(InterPanCtlCmd::Reg) if req.data_len >= 1 => {
+                    Some(InterPanCtlCmd::Reg)
+                        if req.data_len >= 1 && self.endpoints.contains_key(&req.data[0]) =>
+                    {
                         let ep = req.data[0];
                         self.interpan_endpoint = Some(ep);
                         emit_status_srsp(

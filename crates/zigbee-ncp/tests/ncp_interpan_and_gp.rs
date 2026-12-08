@@ -116,7 +116,23 @@ fn form_test_network() -> ZigbeeNcp<InMemoryNvStore> {
 fn interpan_touchlink_ctl_tx_rx_and_channel_restore() {
     let mut ncp = form_test_network();
 
-    // 1. Register Inter-PAN proxy endpoint 12.
+    // 1. Register AF endpoint 12, then register Inter-PAN proxy endpoint 12.
+    let af_reg = send_znp(
+        &mut ncp,
+        &AfRegisterReq {
+            endpoint: 12,
+            app_prof_id: PROFILE_ZLL,
+            app_device_id: 0x0840,
+            app_dev_ver: 0,
+            latency_req: 0,
+            in_clusters: vec![CLUSTER_TOUCHLINK],
+            out_clusters: vec![CLUSTER_TOUCHLINK],
+        }
+        .to_frame(),
+        9_000,
+    );
+    assert_eq!(af_reg[0].payload, vec![ZnpStatus::Success.as_u8()]);
+
     let reg_rsps = send_znp(
         &mut ncp,
         &AfInterPanCtlReq {
@@ -524,7 +540,23 @@ fn green_power_stub_nwk_rx_emits_ep242_zcl_gp_notification() {
 fn intra_pan_ep12_not_hijacked_after_interpan_reg() {
     let mut ncp = form_test_network();
 
-    // Register Inter-PAN endpoint 12 (typical Z2M Touchlink setup).
+    // Register AF endpoint 12, then Inter-PAN endpoint 12 (typical Z2M Touchlink setup).
+    let af_reg = send_znp(
+        &mut ncp,
+        &AfRegisterReq {
+            endpoint: 12,
+            app_prof_id: PROFILE_ZLL,
+            app_device_id: 0x0840,
+            app_dev_ver: 0,
+            latency_req: 0,
+            in_clusters: vec![CLUSTER_TOUCHLINK],
+            out_clusters: vec![CLUSTER_TOUCHLINK],
+        }
+        .to_frame(),
+        9_000,
+    );
+    assert_eq!(af_reg[0].payload, vec![ZnpStatus::Success.as_u8()]);
+
     let reg_rsps = send_znp(
         &mut ncp,
         &AfInterPanCtlReq {
@@ -971,7 +1003,23 @@ fn interpan_touchlink_ot_stream_raw_meta_carries_interpan_channel() {
     let mut ncp = form_test_network();
     ncp.set_ot_stream_raw_meta(true);
 
-    // 1. Register Inter-PAN proxy endpoint 12 and set Touchlink channel 25.
+    // 1. Register AF endpoint 12, then Inter-PAN proxy endpoint 12 and set Touchlink channel 25.
+    let af_reg = send_znp(
+        &mut ncp,
+        &AfRegisterReq {
+            endpoint: 12,
+            app_prof_id: PROFILE_ZLL,
+            app_device_id: 0x0840,
+            app_dev_ver: 0,
+            latency_req: 0,
+            in_clusters: vec![CLUSTER_TOUCHLINK],
+            out_clusters: vec![CLUSTER_TOUCHLINK],
+        }
+        .to_frame(),
+        9_000,
+    );
+    assert_eq!(af_reg[0].payload, vec![ZnpStatus::Success.as_u8()]);
+
     let reg_rsps = send_znp(
         &mut ncp,
         &AfInterPanCtlReq {

@@ -225,7 +225,18 @@ impl<N: NvStore> ZigbeeNcp<N> {
         ) = match gp.security_level {
             GpSecurityLevel::NoSecurity => {
                 // 14-0563-19 §A.3.5.2.1: silently drop unsecured GPDFs if a security key is
-                // provisioned for this GPD (prevents SecurityLevel=0b00 downgrade bypass).
+                // provisioned for this GPD or if a verified secured GPDF from this GPD has
+                // already been recorded in `gp_replay` (covers shared-NWK-key GPDs and evicted
+                // `gp_keys` entries; prevents SecurityLevel=0b00 downgrade bypass).
+                let dev_id = match gp.app_id {
+                    GpAppId::SrcId => u64::from(gp.src_id.unwrap_or(0)),
+                    GpAppId::Ieee => gp.src_ieee.unwrap_or(0),
+                };
+                let ep = gp.endpoint.unwrap_or(0);
+                let has_replay_entry = self
+                    .gp_replay
+                    .as_ref()
+                    .is_some_and(|t| t.get_last_fc_ep(gp.app_id, dev_id, ep).is_some());
                 if lookup_gp_key(
                     &self.gp_keys,
                     gp.app_id,
@@ -234,6 +245,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                     gp.endpoint,
                 )
                 .is_some()
+                    || has_replay_entry
                 {
                     return;
                 }

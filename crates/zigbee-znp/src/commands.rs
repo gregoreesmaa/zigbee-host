@@ -2942,7 +2942,7 @@ impl SapiWriteConfigurationReq {
 // GP (Green Power) commands
 // ---------------------------------------------------------------------------
 
-/// Borrowed encode/decode view of `GP_DATA_IND` (`AREQ 0x55 0x04`).
+/// Borrowed encode/decode view of `GP_DATA_IND` (`AREQ 0x55 0x04`, `SWRA198` Rev 1.19 §3.14.2.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GpDataIndRef<'a> {
     pub status: u8,
@@ -2952,20 +2952,31 @@ pub struct GpDataIndRef<'a> {
     pub src_addr_mode: u8,
     pub src_pan_id: u16,
     pub src_addr: [u8; 8],
-    pub dst_addr_mode: u8,
-    pub dst_pan_id: u16,
-    pub dst_addr: [u8; 8],
-    pub gp_mpdu: &'a [u8],
+    pub frame_type: u8,
+    pub app_id: u8,
+    pub gpdf_sec_lvl: u8,
+    pub gpdf_key_type: u8,
+    pub auto_commissioning: u8,
+    pub rx_after_tx: u8,
+    pub src_id: u32,
+    pub endpoint: u8,
+    pub gpd_sec_frame_counter: u32,
+    pub gpd_cmd_id: u8,
+    pub gpd_asdu: &'a [u8],
+    pub mic: u32,
 }
 
 impl<'a> GpDataIndRef<'a> {
-    /// Fixed header length before `gp_mpdu` bytes (27 bytes).
-    pub const HEADER_LEN: usize = 27;
+    /// Fixed header length before `gpd_asdu` bytes (32 bytes, `SWRA198` Rev 1.19 §3.14.2.3).
+    pub const HEADER_LEN: usize = 32;
 
-    /// Wire payload length in bytes.
+    /// Trailing `MIC` field length in bytes (4 bytes).
+    pub const TRAILER_LEN: usize = 4;
+
+    /// Wire payload length in bytes (`36 + gpd_asdu.len()`).
     #[inline]
     pub const fn payload_len(&self) -> usize {
-        Self::HEADER_LEN + self.gp_mpdu.len()
+        Self::HEADER_LEN + self.gpd_asdu.len() + Self::TRAILER_LEN
     }
 
     pub fn decode(payload: &'a [u8]) -> Result<Self, CodecError> {
@@ -2977,11 +2988,19 @@ impl<'a> GpDataIndRef<'a> {
         let src_addr_mode = r.read_u8()?;
         let src_pan_id = r.read_u16()?;
         let src_addr = r.read_array::<8>()?;
-        let dst_addr_mode = r.read_u8()?;
-        let dst_pan_id = r.read_u16()?;
-        let dst_addr = r.read_array::<8>()?;
-        let gp_mpdu_len = usize::from(r.read_u8()?);
-        let gp_mpdu = r.read_bytes(gp_mpdu_len)?;
+        let frame_type = r.read_u8()?;
+        let app_id = r.read_u8()?;
+        let gpdf_sec_lvl = r.read_u8()?;
+        let gpdf_key_type = r.read_u8()?;
+        let auto_commissioning = r.read_u8()?;
+        let rx_after_tx = r.read_u8()?;
+        let src_id = r.read_u32()?;
+        let endpoint = r.read_u8()?;
+        let gpd_sec_frame_counter = r.read_u32()?;
+        let gpd_cmd_id = r.read_u8()?;
+        let gpd_asdu_len = usize::from(r.read_u8()?);
+        let gpd_asdu = r.read_bytes(gpd_asdu_len)?;
+        let mic = r.read_u32()?;
         Ok(Self {
             status,
             rssi,
@@ -2990,10 +3009,18 @@ impl<'a> GpDataIndRef<'a> {
             src_addr_mode,
             src_pan_id,
             src_addr,
-            dst_addr_mode,
-            dst_pan_id,
-            dst_addr,
-            gp_mpdu,
+            frame_type,
+            app_id,
+            gpdf_sec_lvl,
+            gpdf_key_type,
+            auto_commissioning,
+            rx_after_tx,
+            src_id,
+            endpoint,
+            gpd_sec_frame_counter,
+            gpd_cmd_id,
+            gpd_asdu,
+            mic,
         })
     }
 
@@ -3009,6 +3036,7 @@ impl<'a> GpDataIndRef<'a> {
                 available: out.len(),
             });
         }
+        let asdu_end = Self::HEADER_LEN + self.gpd_asdu.len();
         out[0] = self.status;
         out[1] = self.rssi as u8;
         out[2] = self.link_quality;
@@ -3016,11 +3044,19 @@ impl<'a> GpDataIndRef<'a> {
         out[4] = self.src_addr_mode;
         out[5..7].copy_from_slice(&self.src_pan_id.to_le_bytes());
         out[7..15].copy_from_slice(&self.src_addr);
-        out[15] = self.dst_addr_mode;
-        out[16..18].copy_from_slice(&self.dst_pan_id.to_le_bytes());
-        out[18..26].copy_from_slice(&self.dst_addr);
-        out[26] = self.gp_mpdu.len() as u8;
-        out[27..total].copy_from_slice(self.gp_mpdu);
+        out[15] = self.frame_type;
+        out[16] = self.app_id;
+        out[17] = self.gpdf_sec_lvl;
+        out[18] = self.gpdf_key_type;
+        out[19] = self.auto_commissioning;
+        out[20] = self.rx_after_tx;
+        out[21..25].copy_from_slice(&self.src_id.to_le_bytes());
+        out[25] = self.endpoint;
+        out[26..30].copy_from_slice(&self.gpd_sec_frame_counter.to_le_bytes());
+        out[30] = self.gpd_cmd_id;
+        out[31] = self.gpd_asdu.len() as u8;
+        out[32..asdu_end].copy_from_slice(self.gpd_asdu);
+        out[asdu_end..total].copy_from_slice(&self.mic.to_le_bytes());
         Ok(total)
     }
 
@@ -3033,8 +3069,8 @@ impl<'a> GpDataIndRef<'a> {
                 return MtFrame::areq(MtSubsys::Gp, gp_cmd::DATA_IND, out);
             }
         }
-        let mpdu_len = self.gp_mpdu.len().min(255);
-        let mut out = Vec::with_capacity(27 + mpdu_len);
+        let asdu_len = self.gpd_asdu.len().min(255);
+        let mut out = Vec::with_capacity(Self::HEADER_LEN + asdu_len + Self::TRAILER_LEN);
         out.push(self.status);
         out.push(self.rssi as u8);
         out.push(self.link_quality);
@@ -3042,11 +3078,19 @@ impl<'a> GpDataIndRef<'a> {
         out.push(self.src_addr_mode);
         out.extend_from_slice(&self.src_pan_id.to_le_bytes());
         out.extend_from_slice(&self.src_addr);
-        out.push(self.dst_addr_mode);
-        out.extend_from_slice(&self.dst_pan_id.to_le_bytes());
-        out.extend_from_slice(&self.dst_addr);
-        out.push(mpdu_len as u8);
-        out.extend_from_slice(&self.gp_mpdu[..mpdu_len]);
+        out.push(self.frame_type);
+        out.push(self.app_id);
+        out.push(self.gpdf_sec_lvl);
+        out.push(self.gpdf_key_type);
+        out.push(self.auto_commissioning);
+        out.push(self.rx_after_tx);
+        out.extend_from_slice(&self.src_id.to_le_bytes());
+        out.push(self.endpoint);
+        out.extend_from_slice(&self.gpd_sec_frame_counter.to_le_bytes());
+        out.push(self.gpd_cmd_id);
+        out.push(asdu_len as u8);
+        out.extend_from_slice(&self.gpd_asdu[..asdu_len]);
+        out.extend_from_slice(&self.mic.to_le_bytes());
         MtFrame::areq(MtSubsys::Gp, gp_cmd::DATA_IND, out)
     }
 }
