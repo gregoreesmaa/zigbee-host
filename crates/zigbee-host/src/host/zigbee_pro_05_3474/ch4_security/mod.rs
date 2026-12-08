@@ -1108,6 +1108,15 @@ impl ZigbeeHost {
                         tc_rejoin_new_short,
                         parent_short == COORDINATOR_SHORT_ADDR,
                     );
+                    if let Some((new_short, route_parent)) = tc_rejoin_new_short {
+                        if !self.short_to_ieee.contains_key(&new_short) {
+                            self.seed_fallback_source_route_from_parent(
+                                route_parent,
+                                new_short,
+                                now_us,
+                            );
+                        }
+                    }
                 } else {
                     if upd.device_short != COORDINATOR_SHORT_ADDR && upd.device_short < 0xFFF8 {
                         if let Some(&existing_ieee) = self.short_to_ieee.get(&upd.device_short) {

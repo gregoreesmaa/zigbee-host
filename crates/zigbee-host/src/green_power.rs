@@ -856,6 +856,7 @@ impl GpReplayTable {
         let mut ieee_wildcard_max: Option<(usize, u32)> = None;
         let mut ieee_any_max_fc: Option<u32> = None;
         let mut ieee_any_individual = false;
+        let mut ieee_wildcard_individual = false;
         let is_ieee_wildcard_ep = app_id == GpAppId::Ieee && matches!(ep, 0x00 | 0xFF);
 
         for (i, entry) in self.entries.iter().enumerate() {
@@ -867,6 +868,9 @@ impl GpReplayTable {
                     if app_id == GpAppId::Ieee {
                         if entry.is_individual {
                             ieee_any_individual = true;
+                            if matches!(entry.endpoint, 0x00 | 0xFF) {
+                                ieee_wildcard_individual = true;
+                            }
                         }
                         if !is_individual || entry.is_individual {
                             ieee_any_max_fc = Some(
@@ -913,11 +917,16 @@ impl GpReplayTable {
                     return Ok(());
                 }
             } else {
+                if !is_individual && ieee_wildcard_individual {
+                    return Err(GpError::ReplayDetected);
+                }
                 if let Some(idx) = exact_idx {
                     if !is_individual && self.entries[idx].is_individual {
                         return Err(GpError::ReplayDetected);
                     }
-                    if fc <= self.entries[idx].last_fc {
+                    if (!is_individual || self.entries[idx].is_individual)
+                        && fc <= self.entries[idx].last_fc
+                    {
                         return Err(GpError::ReplayDetected);
                     }
                 }
@@ -943,7 +952,7 @@ impl GpReplayTable {
             if !is_individual && entry.is_individual {
                 return Err(GpError::ReplayDetected);
             }
-            if fc <= entry.last_fc {
+            if (!is_individual || entry.is_individual) && fc <= entry.last_fc {
                 return Err(GpError::ReplayDetected);
             }
             self.seq = self.seq.wrapping_add(1);

@@ -264,6 +264,12 @@ impl ZigbeeHost {
                     ))
                     || (self.short_to_ieee.get(&annce.nwk_addr) == Some(&annce.ieee_addr)
                         && self.ieee_to_short(annce.ieee_addr) == Some(annce.nwk_addr));
+                if !bound {
+                    if child_state_changed {
+                        self.addr_table_dirty = true;
+                    }
+                    return Ok(Some((HostEvent::IgnoredMacFrame(FrameType::Data), None)));
+                }
                 if bound {
                     let dev_type = if annce.is_ffd() {
                         self.pending_rejoin_sleepy.remove(&annce.ieee_addr);

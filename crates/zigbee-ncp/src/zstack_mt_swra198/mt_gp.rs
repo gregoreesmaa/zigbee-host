@@ -141,6 +141,10 @@ impl<N: NvStore> ZigbeeNcp<N> {
                                 replay.remove_all_ep(app_id, dev_id);
                             } else {
                                 replay.remove_ep(app_id, dev_id, ep);
+                                if app_id == GpAppId::Ieee {
+                                    replay.remove_ep(app_id, dev_id, 0x00);
+                                    replay.remove_ep(app_id, dev_id, 0xFF);
+                                }
                             }
                         }
                         mutated = true;
@@ -154,8 +158,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                             self.gp_keys.retain(|e| {
                                 !matches!(
                                     e.id,
-                                    GpKeyId::Ieee { ieee: k_ieee, endpoint: k_ep }
-                                        if k_ieee == ieee && !matches!(k_ep, 0x00 | 0xFF)
+                                    GpKeyId::Ieee { ieee: k_ieee, .. } if k_ieee == ieee
                                 )
                             });
                         }
@@ -174,6 +177,10 @@ impl<N: NvStore> ZigbeeNcp<N> {
                             replay.remove_all_ep(app_id, dev_id);
                         } else {
                             replay.remove_ep(app_id, dev_id, ep);
+                            if app_id == GpAppId::Ieee {
+                                replay.remove_ep(app_id, dev_id, 0x00);
+                                replay.remove_ep(app_id, dev_id, 0xFF);
+                            }
                         }
                     }
                     mutated = true;
@@ -709,6 +716,10 @@ pub(crate) fn sniff_zcl_gp_pairing(
                             replay.remove_all_ep(gp_app_id, dev_id);
                         } else {
                             replay.remove_ep(gp_app_id, dev_id, ep);
+                            if gp_app_id == GpAppId::Ieee {
+                                replay.remove_ep(gp_app_id, dev_id, 0x00);
+                                replay.remove_ep(gp_app_id, dev_id, 0xFF);
+                            }
                         }
                     }
                     mutated = true;
@@ -722,8 +733,7 @@ pub(crate) fn sniff_zcl_gp_pairing(
                         gp_keys.retain(|e| {
                             !matches!(
                                 e.id,
-                                GpKeyId::Ieee { ieee: k_ieee, endpoint: k_ep }
-                                    if k_ieee == ieee && !matches!(k_ep, 0x00 | 0xFF)
+                                GpKeyId::Ieee { ieee: k_ieee, .. } if k_ieee == ieee
                             )
                         });
                     }
@@ -742,6 +752,10 @@ pub(crate) fn sniff_zcl_gp_pairing(
                         replay.remove_all_ep(gp_app_id, dev_id);
                     } else {
                         replay.remove_ep(gp_app_id, dev_id, ep);
+                        if gp_app_id == GpAppId::Ieee {
+                            replay.remove_ep(gp_app_id, dev_id, 0x00);
+                            replay.remove_ep(gp_app_id, dev_id, 0xFF);
+                        }
                     }
                 }
                 mutated = true;

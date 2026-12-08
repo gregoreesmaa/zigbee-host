@@ -329,13 +329,21 @@ impl<N: NvStore> ZnpServer<N> {
                 Some(8) => ext_buf,
                 Some(_) => ieee_addr,
                 None => {
-                    nv.set_osal(NV_EXTADDR, &ieee_addr);
+                    if matches!(
+                        nv.try_len(NV_SYS_ID_OSAL, NV_EXTADDR, NV_OSAL_SUB_ID),
+                        Ok(None)
+                    ) {
+                        nv.set_osal(NV_EXTADDR, &ieee_addr);
+                    }
                     ieee_addr
                 }
             };
         // Pre-seed NV_NWKKEY (0x0082, 21 zero bytes) so Z2M AdapterNvMemory.init()
         // detects unaligned Z-Stack 3.x NV struct layout.
-        if !nv.exists(NV_SYS_ID_OSAL, NV_NWKKEY, NV_OSAL_SUB_ID) {
+        if matches!(
+            nv.try_len(NV_SYS_ID_OSAL, NV_NWKKEY, NV_OSAL_SUB_ID),
+            Ok(None)
+        ) {
             nv.set_osal(NV_NWKKEY, &[0u8; 21]);
         }
 
@@ -546,7 +554,7 @@ impl<N: NvStore> ZnpServer<N> {
                 .addr_mgr
                 .insert(u64::from_le_bytes(ieee_addr), short_addr)
             {
-                if old_short != short_addr {
+                if old_short != short_addr && !self.addr_mgr.values().any(|&v| v == old_short) {
                     self.assoc_devices.retain(|&a| a != old_short);
                     self.assoc_relations.remove(&old_short);
                 }
@@ -677,10 +685,11 @@ impl<N: NvStore> ZnpServer<N> {
         active_key_info[0] = key_seq_num;
         active_key_info[1..17].copy_from_slice(&active_key[..]);
         self.set_osal_if_changed(NV_NWK_ACTIVE_KEY_INFO, &active_key_info[..]);
-        if !self
-            .nv
-            .exists(NV_SYS_ID_OSAL, NV_NWK_ALTERN_KEY_INFO, NV_OSAL_SUB_ID)
-        {
+        if matches!(
+            self.nv
+                .try_len(NV_SYS_ID_OSAL, NV_NWK_ALTERN_KEY_INFO, NV_OSAL_SUB_ID),
+            Ok(None)
+        ) {
             self.set_osal_if_changed(NV_NWK_ALTERN_KEY_INFO, &active_key_info[..]);
         }
 
@@ -2756,6 +2765,12 @@ impl<N: NvStore> ZnpServer<N> {
                         .nv
                         .get_into(NV_SYS_ID_OSAL, id, NV_OSAL_SUB_ID, &mut buf[3..])
                         .or_else(|| {
+                            if !matches!(
+                                self.nv.try_len(NV_SYS_ID_OSAL, id, NV_OSAL_SUB_ID),
+                                Ok(None)
+                            ) {
+                                return None;
+                            }
                             self.nv_default_len_active(NV_SYS_ID_OSAL, id, NV_OSAL_SUB_ID)?;
                             fill_nv_default(NV_SYS_ID_OSAL, id, NV_OSAL_SUB_ID, &mut buf[3..])
                         });
@@ -2906,9 +2921,9 @@ impl<N: NvStore> ZnpServer<N> {
 
     #[inline]
     fn nv_effective_len(&self, sys_id: u8, item_id: u16, sub_id: u16) -> Option<usize> {
-        self.nv
-            .len(sys_id, item_id, sub_id)
-            .or_else(|| self.nv_default_len_active(sys_id, item_id, sub_id))
+        self.nv_try_effective_len(sys_id, item_id, sub_id)
+            .ok()
+            .flatten()
     }
 
     #[inline]
@@ -2954,6 +2969,9 @@ impl<N: NvStore> ZnpServer<N> {
         buf: &mut [u8; 2 + 257],
     ) -> usize {
         let data_opt = self.nv.get(sys_id, item_id, sub_id).or_else(|| {
+            if !matches!(self.nv.try_len(sys_id, item_id, sub_id), Ok(None)) {
+                return None;
+            }
             let def_len = self.nv_default_len_active(sys_id, item_id, sub_id)?;
             let mut d = vec![0u8; def_len];
             fill_nv_default(sys_id, item_id, sub_id, &mut d)?;
@@ -3003,6 +3021,9 @@ impl<N: NvStore> ZnpServer<N> {
             .nv
             .get_into(sys_id, item_id, sub_id, &mut buf[2..])
             .or_else(|| {
+                if !matches!(self.nv.try_len(sys_id, item_id, sub_id), Ok(None)) {
+                    return None;
+                }
                 self.nv_default_len_active(sys_id, item_id, sub_id)?;
                 fill_nv_default(sys_id, item_id, sub_id, &mut buf[2..])
             });

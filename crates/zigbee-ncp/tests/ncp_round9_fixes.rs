@@ -264,6 +264,9 @@ fn round9_device_short_addr_replacement_prunes_stale_assoc_entry() {
         wrap_spinel_rx_psdu(&psdu[..psdu_len])
     };
 
+    // Open permit-join so Device_annce for a newly-joining device is permitted to bind (DD11-2).
+    ncp.host_mut().unwrap().permit_join(60, 5_000);
+
     // First Device_annce with short_addr 0x1234.
     let _ = ncp.feed_spinel_frame(&build_device_annce_spinel(0x1234, 1, 1), 10_000);
     let _ = ncp.drain_znp_tx();

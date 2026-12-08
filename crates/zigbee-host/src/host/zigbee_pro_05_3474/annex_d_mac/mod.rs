@@ -150,44 +150,69 @@ impl ZigbeeHost {
                             !has_verified_tclk,
                             now_us,
                         );
-                    if has_indirect_slot
-                        && will_preserve_verified_existing
-                        && !self.indirect_tx_queue.contains_key(&device_ieee)
-                    {
-                        let denied_devices_count = self
-                            .indirect_tx_queue
-                            .values()
-                            .filter(|q| q.iter().any(|e| e.is_denied))
-                            .count();
-                        if denied_devices_count >= MAX_DENIED_ASSOC_INDIRECT_DEVICES {
-                            let candidate = evict_denied_ieee
-                                .filter(|&evict_ieee| {
-                                    self.devices
-                                        .get(&evict_ieee)
-                                        .and_then(|r| r.link_key)
-                                        .is_none()
-                                })
-                                .or_else(|| {
-                                    self.indirect_tx_queue
-                                        .iter()
-                                        .filter(|(&ieee, q)| {
-                                            !q.is_empty()
-                                                && q.iter().all(|e| e.is_denied)
-                                                && self
-                                                    .devices
-                                                    .get(&ieee)
-                                                    .and_then(|r| r.link_key)
-                                                    .is_none()
-                                        })
-                                        .min_by_key(|(&ieee, q)| {
-                                            (q.front().map_or(0, |e| e.enqueued_at_us), ieee)
-                                        })
-                                        .map(|(&ieee, _)| ieee)
+                    if has_indirect_slot && will_preserve_verified_existing {
+                        if self.indirect_tx_queue.contains_key(&device_ieee) {
+                            if let Some(q) = self.indirect_tx_queue.get_mut(&device_ieee) {
+                                q.retain(|e| {
+                                    now_us.saturating_sub(e.enqueued_at_us)
+                                        < MAC_TRANSACTION_PERSISTENCE_TIME_US
                                 });
-                            if let Some(evict_ieee) = candidate {
-                                evict_denied_ieee = Some(evict_ieee);
-                            } else {
-                                has_indirect_slot = false;
+                                if q.is_empty() {
+                                    self.indirect_tx_queue.remove(&device_ieee);
+                                    if self.indirect_tx_queue.is_empty() {
+                                        self.next_indirect_tx_expiry_us = u64::MAX;
+                                    }
+                                    self.push_src_match_remove_immediate(device_ieee);
+                                }
+                            }
+                            if let Some(q) = self.indirect_tx_queue.get(&device_ieee) {
+                                let denied_count = q.iter().filter(|e| e.is_denied).count();
+                                if denied_count >= MAX_DENIED_INDIRECT_TX_PER_DEVICE
+                                    || q.len() >= MAX_INDIRECT_TX_PER_DEVICE
+                                {
+                                    has_indirect_slot = false;
+                                }
+                            }
+                        }
+                        if has_indirect_slot && !self.indirect_tx_queue.contains_key(&device_ieee) {
+                            let denied_devices_count = self
+                                .indirect_tx_queue
+                                .values()
+                                .filter(|q| q.iter().any(|e| e.is_denied))
+                                .count();
+                            if evict_denied_ieee.is_some()
+                                || denied_devices_count >= MAX_DENIED_ASSOC_INDIRECT_DEVICES
+                            {
+                                let candidate = evict_denied_ieee
+                                    .filter(|&evict_ieee| {
+                                        self.devices
+                                            .get(&evict_ieee)
+                                            .and_then(|r| r.link_key)
+                                            .is_none()
+                                    })
+                                    .or_else(|| {
+                                        self.indirect_tx_queue
+                                            .iter()
+                                            .filter(|(&ieee, q)| {
+                                                !q.is_empty()
+                                                    && q.iter().all(|e| e.is_denied)
+                                                    && self
+                                                        .devices
+                                                        .get(&ieee)
+                                                        .and_then(|r| r.link_key)
+                                                        .is_none()
+                                            })
+                                            .min_by_key(|(&ieee, q)| {
+                                                (q.front().map_or(0, |e| e.enqueued_at_us), ieee)
+                                            })
+                                            .map(|(&ieee, _)| ieee)
+                                    });
+                                if let Some(evict_ieee) = candidate {
+                                    evict_denied_ieee = Some(evict_ieee);
+                                } else {
+                                    evict_denied_ieee = None;
+                                    has_indirect_slot = false;
+                                }
                             }
                         }
                     }

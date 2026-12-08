@@ -1321,6 +1321,12 @@ impl StormShaper {
                 if u.cluster_id == cluster_id {
                     return !Self::is_coalesceable_actuator_zcl(u.cluster_id, &u.payload);
                 }
+                if ((cluster_id == CLUSTER_LEVEL_CONTROL && u.cluster_id == CLUSTER_ON_OFF)
+                    || (cluster_id == CLUSTER_ON_OFF && u.cluster_id == CLUSTER_LEVEL_CONTROL))
+                    && !Self::is_coalesceable_actuator_zcl(u.cluster_id, &u.payload)
+                {
+                    return true;
+                }
                 u.payload.len() >= 3
                     && (u.payload[0] & 0x0F) == 0x01
                     && match u.cluster_id {
@@ -1446,7 +1452,11 @@ impl StormShaper {
                 all_blocked = true;
                 break;
             } else if !is_coalesceable && cbit != 0 {
-                blocked_clusters |= cbit;
+                if (cbit & ((1 << 0) | (1 << 1))) != 0 {
+                    blocked_clusters |= (1 << 0) | (1 << 1);
+                } else {
+                    blocked_clusters |= cbit;
+                }
             }
         }
         if !all_blocked {

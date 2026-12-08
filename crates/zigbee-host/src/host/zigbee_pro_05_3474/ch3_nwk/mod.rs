@@ -1023,8 +1023,11 @@ impl ZigbeeHost {
         if device_ieee == self.config.ext_addr || device_ieee == 0 || device_ieee == u64::MAX {
             return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
         }
-        let is_direct_hop =
-            mac_src == Addr::Short(src_addr) || mac_src == Addr::Extended(device_ieee);
+        let is_direct_hop = match mac_src {
+            Addr::Short(s) => s == src_addr && s != COORDINATOR_SHORT_ADDR && s < 0xFFF8,
+            Addr::Extended(e) => e == device_ieee,
+            Addr::None => false,
+        };
         if nwk_header.dst_addr != COORDINATOR_SHORT_ADDR || !is_direct_hop {
             return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
         }
@@ -1156,7 +1159,7 @@ impl ZigbeeHost {
             assigned_short
         };
         let mac_dst = match mac_src {
-            Addr::Short(s) => s,
+            Addr::Short(s) if s != COORDINATOR_SHORT_ADDR && s < 0xFFF8 => s,
             _ => nwk_dst,
         };
         let sleepy_rejoin = status == MAC_ASSOC_STATUS_SUCCESS && is_sleepy_req;
@@ -1177,6 +1180,31 @@ impl ZigbeeHost {
         } else if status == MAC_ASSOC_STATUS_SUCCESS && permit_open {
             self.pending_rejoin_sleepy.remove(&device_ieee);
         }
+        let mut removed_indirect = false;
+        if status == MAC_ASSOC_STATUS_SUCCESS && !is_known {
+            self.record_pending_join_timeout(
+                device_ieee,
+                COORDINATOR_SHORT_ADDR,
+                assigned_short,
+                now_us,
+            );
+            removed_indirect = self.indirect_tx_queue.remove(&device_ieee).is_some();
+            if removed_indirect && self.indirect_tx_queue.is_empty() {
+                self.next_indirect_tx_expiry_us = u64::MAX;
+            }
+            if removed_indirect
+                && !sleepy_rejoin
+                && !self.is_sleepy_direct_neighbor(assigned_short)
+            {
+                for frame in self.build_src_match_remove_frames(device_ieee) {
+                    self.push_immediate_tx(frame);
+                }
+            }
+            for frame in self.remove_rejoin_poll_aliases_for_ieee(device_ieee) {
+                self.push_immediate_tx(frame);
+            }
+        }
+        let mut enqueued_indirect = false;
         if mac_dst != COORDINATOR_SHORT_ADDR && mac_dst < 0xFFF8 {
             if let Ok(frame) = self.build_unsecured_nwk_rejoin_response_spinel(
                 nwk_dst,
@@ -1184,30 +1212,6 @@ impl ZigbeeHost {
                 device_ieee,
                 &rsp_bytes,
             ) {
-                let mut removed_indirect = false;
-                if status == MAC_ASSOC_STATUS_SUCCESS && !is_known {
-                    self.record_pending_join_timeout(
-                        device_ieee,
-                        COORDINATOR_SHORT_ADDR,
-                        assigned_short,
-                        now_us,
-                    );
-                    removed_indirect = self.indirect_tx_queue.remove(&device_ieee).is_some();
-                    if removed_indirect && self.indirect_tx_queue.is_empty() {
-                        self.next_indirect_tx_expiry_us = u64::MAX;
-                    }
-                    if removed_indirect
-                        && !sleepy_rejoin
-                        && !self.is_sleepy_direct_neighbor(assigned_short)
-                    {
-                        for frame in self.build_src_match_remove_frames(device_ieee) {
-                            self.push_immediate_tx(frame);
-                        }
-                    }
-                    for frame in self.remove_rejoin_poll_aliases_for_ieee(device_ieee) {
-                        self.push_immediate_tx(frame);
-                    }
-                }
                 if target_is_sleepy {
                     // X2-2: Prune expired indirect TX entries for this device before checking
                     // `MAX_DENIED_INDIRECT_TX_PER_DEVICE`, and when accepting a closed-PJ TC
@@ -1238,6 +1242,43 @@ impl ZigbeeHost {
                     // evictable cap and cannot exhaust `MAX_INDIRECT_TX_DEVICES`.
                     let is_denied = status != MAC_ASSOC_STATUS_SUCCESS;
                     let use_denied_slot = is_denied || !permit_open || is_known;
+                    if !is_denied && is_known && !self.indirect_tx_queue.contains_key(&device_ieee)
+                    {
+                        let denied_devices_count = self
+                            .indirect_tx_queue
+                            .values()
+                            .filter(|q| q.iter().any(|e| e.is_denied))
+                            .count();
+                        if denied_devices_count >= MAX_DENIED_ASSOC_INDIRECT_DEVICES
+                            || self.indirect_tx_queue.len() >= MAX_INDIRECT_TX_DEVICES
+                        {
+                            if let Some(evict_ieee) = self
+                                .indirect_tx_queue
+                                .iter()
+                                .filter(|(&ieee, q)| {
+                                    !q.is_empty()
+                                        && q.iter().all(|e| e.is_denied)
+                                        && self
+                                            .devices
+                                            .get(&ieee)
+                                            .and_then(|r| r.link_key)
+                                            .is_none()
+                                        && !self.is_known_joined_device(ieee)
+                                })
+                                .min_by_key(|(&ieee, q)| {
+                                    (q.front().map_or(0, |e| e.enqueued_at_us), ieee)
+                                })
+                                .map(|(&ieee, _)| ieee)
+                            {
+                                if self.indirect_tx_queue.remove(&evict_ieee).is_some() {
+                                    if self.indirect_tx_queue.is_empty() {
+                                        self.next_indirect_tx_expiry_us = u64::MAX;
+                                    }
+                                    self.push_src_match_remove_immediate(evict_ieee);
+                                }
+                            }
+                        }
+                    }
                     let should_enqueue = if !use_denied_slot {
                         true
                     } else if status == MAC_ASSOC_STATUS_PAN_ACCESS_DENIED
@@ -1289,6 +1330,7 @@ impl ZigbeeHost {
                     if (pruned_empty || removed_indirect) && !enqueued {
                         self.push_src_match_remove_immediate(device_ieee);
                     }
+                    enqueued_indirect = enqueued || pruned_empty;
                 } else {
                     let reply_dst = if status == MAC_ASSOC_STATUS_SUCCESS {
                         assigned_short
@@ -1298,6 +1340,9 @@ impl ZigbeeHost {
                     self.enqueue_reply_spinel(reply_dst, frame, now_us);
                 }
             }
+        }
+        if removed_indirect && target_is_sleepy && !enqueued_indirect {
+            self.push_src_match_remove_immediate(device_ieee);
         }
         if status == MAC_ASSOC_STATUS_SUCCESS {
             let aps_fc = self.alloc_aps_frame_counter()?;
@@ -1400,8 +1445,11 @@ impl ZigbeeHost {
             .or(aux.source_ieee)
             .or_else(|| self.short_to_ieee.get(&src_addr).copied())
             .unwrap_or(auth_src_ieee);
-        let is_direct_hop =
-            mac_src == Addr::Short(src_addr) || mac_src == Addr::Extended(device_ieee);
+        let is_direct_hop = match mac_src {
+            Addr::Short(s) => s == src_addr && s != COORDINATOR_SHORT_ADDR && s < 0xFFF8,
+            Addr::Extended(e) => e == device_ieee,
+            Addr::None => false,
+        };
         if !is_direct_hop || device_ieee != auth_src_ieee {
             return Ok((HostEvent::NwkCommand { src_addr, cmd_id }, None));
         }
@@ -1493,9 +1541,24 @@ impl ZigbeeHost {
             assigned_short
         };
         let mac_dst = match mac_src {
-            Addr::Short(s) => s,
+            Addr::Short(s) if s != COORDINATOR_SHORT_ADDR && s < 0xFFF8 => s,
             _ => nwk_dst,
         };
+        if status == MAC_ASSOC_STATUS_SUCCESS {
+            self.mark_sent_ext_nonce_ieee(device_ieee);
+            let removed_indirect = self.indirect_tx_queue.remove(&device_ieee).is_some();
+            if removed_indirect && self.indirect_tx_queue.is_empty() {
+                self.next_indirect_tx_expiry_us = u64::MAX;
+            }
+            if removed_indirect && !self.is_sleepy_direct_neighbor(assigned_short) {
+                for frame in self.build_src_match_remove_frames(device_ieee) {
+                    self.push_immediate_tx(frame);
+                }
+            }
+            for frame in self.remove_rejoin_poll_aliases_for_ieee(device_ieee) {
+                self.push_immediate_tx(frame);
+            }
+        }
         if mac_dst != COORDINATOR_SHORT_ADDR && mac_dst < 0xFFF8 {
             if let Ok(frame) = self.build_encrypted_nwk_rejoin_response_spinel(
                 nwk_dst,
@@ -1503,21 +1566,6 @@ impl ZigbeeHost {
                 device_ieee,
                 &rsp_bytes,
             ) {
-                if status == MAC_ASSOC_STATUS_SUCCESS {
-                    self.mark_sent_ext_nonce_ieee(device_ieee);
-                    let removed_indirect = self.indirect_tx_queue.remove(&device_ieee).is_some();
-                    if removed_indirect && self.indirect_tx_queue.is_empty() {
-                        self.next_indirect_tx_expiry_us = u64::MAX;
-                    }
-                    if removed_indirect && !self.is_sleepy_direct_neighbor(assigned_short) {
-                        for frame in self.build_src_match_remove_frames(device_ieee) {
-                            self.push_immediate_tx(frame);
-                        }
-                    }
-                    for frame in self.remove_rejoin_poll_aliases_for_ieee(device_ieee) {
-                        self.push_immediate_tx(frame);
-                    }
-                }
                 let is_sleepy_req = (req.capability & (1 << 3)) == 0;
                 if is_sleepy_req {
                     // 05-3474-23 R23.1 §3.6.1.6.1.2 (p. 347; R21/R22 §3.6.1.4.2):
@@ -1599,8 +1647,11 @@ impl ZigbeeHost {
             .or_else(|| self.short_to_ieee.get(&src_addr).copied())
             .or(aux.source_ieee)
             .unwrap_or(auth_src_ieee);
-        let is_direct_hop =
-            mac_src == Addr::Short(src_addr) || mac_src == Addr::Extended(device_ieee);
+        let is_direct_hop = match mac_src {
+            Addr::Short(s) => s == src_addr && s != COORDINATOR_SHORT_ADDR && s < 0xFFF8,
+            Addr::Extended(e) => e == device_ieee,
+            Addr::None => false,
+        };
         if !is_direct_hop
             || device_ieee != auth_src_ieee
             || self

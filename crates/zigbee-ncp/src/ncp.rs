@@ -1673,6 +1673,9 @@ impl<N: NvStore> ZigbeeNcp<N> {
         network_key: Option<Zeroizing<[u8; 16]>>,
         now_us: u64,
     ) {
+        self.server.clear_assoc_devices();
+        self.pending_channel_switch = None;
+        self.pending_af_confirms.clear();
         let server_ch = self.server.channel();
         let channel = if (11..=26).contains(&server_ch) && (channel_mask & (1u32 << server_ch)) != 0
         {
@@ -2261,28 +2264,50 @@ impl<N: NvStore> ZigbeeNcp<N> {
         // nor NV_NWK_ACTIVE_KEY_INFO[1..17] has a non-zero key, so ZNP backup exports
         // (NV_NWK_ACTIVE_KEY_INFO / NV_NWKKEY) and subsequent boots always observe
         // the real active key rather than `[0u8; 16]`.
-        let has_precfg_key = {
-            let mut buf = Zeroizing::new([0u8; 16]);
-            self.server
-                .nv()
-                .get_into(NV_SYS_ID_OSAL, NV_PRECFGKEY, NV_OSAL_SUB_ID, &mut buf[..])
-                == Some(16)
-                && *buf != [0u8; 16]
+        let precfg_len = self
+            .server
+            .nv()
+            .try_len(NV_SYS_ID_OSAL, NV_PRECFGKEY, NV_OSAL_SUB_ID);
+        let active_len = self.server.nv().try_len(
+            NV_SYS_ID_OSAL,
+            NV_NWK_ACTIVE_KEY_INFO,
+            NV_OSAL_SUB_ID,
+        );
+        let (has_precfg_key, precfg_io_err) = match precfg_len {
+            Err(()) => (false, true),
+            Ok(None) => (false, false),
+            Ok(Some(_)) => {
+                let mut buf = Zeroizing::new([0u8; 16]);
+                match self.server.nv().get_into(
+                    NV_SYS_ID_OSAL,
+                    NV_PRECFGKEY,
+                    NV_OSAL_SUB_ID,
+                    &mut buf[..],
+                ) {
+                    Some(16) => (*buf != [0u8; 16], false),
+                    Some(_) => (false, false),
+                    None => (false, true),
+                }
+            }
         };
-        let has_active_key = {
-            let mut buf = Zeroizing::new([0u8; 17]);
-            self.server
-                .nv()
-                .get_into(
+        let (has_active_key, active_io_err) = match active_len {
+            Err(()) => (false, true),
+            Ok(None) => (false, false),
+            Ok(Some(_)) => {
+                let mut buf = Zeroizing::new([0u8; 17]);
+                match self.server.nv().get_into(
                     NV_SYS_ID_OSAL,
                     NV_NWK_ACTIVE_KEY_INFO,
                     NV_OSAL_SUB_ID,
                     &mut buf[..],
-                )
-                .is_some_and(|n| n >= 17)
-                && buf[1..17] != [0u8; 16]
+                ) {
+                    Some(n) if n >= 17 => (buf[1..17] != [0u8; 16], false),
+                    Some(_) => (false, false),
+                    None => (false, true),
+                }
+            }
         };
-        if !has_precfg_key && !has_active_key {
+        if !precfg_io_err && !active_io_err && !has_precfg_key && !has_active_key {
             let mut active_key_info = Zeroizing::new([0u8; 17]);
             active_key_info[0] = self
                 .host
@@ -2405,11 +2430,17 @@ impl<N: NvStore> ZigbeeNcp<N> {
             }
             HostEvent::UpdateDevice { parent_short, cmd } => {
                 if cmd.status != UpdateDeviceStatus::DeviceLeft {
-                    self.push_zdo_tc_dev_ind(
-                        cmd.device_short,
-                        cmd.device_ieee.to_le_bytes(),
-                        *parent_short,
-                    );
+                    if self
+                        .host
+                        .as_ref()
+                        .is_some_and(|h| h.short_to_ieee(cmd.device_short) == Some(cmd.device_ieee))
+                    {
+                        self.push_zdo_tc_dev_ind(
+                            cmd.device_short,
+                            cmd.device_ieee.to_le_bytes(),
+                            *parent_short,
+                        );
+                    }
                     if self
                         .host
                         .as_deref_mut()
@@ -2435,7 +2466,13 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 }
             }
             HostEvent::DeviceAnnounced(annce) => {
-                self.emit_zdo_device_announced(annce, now_us);
+                if self
+                    .host
+                    .as_ref()
+                    .is_some_and(|h| h.short_to_ieee(annce.nwk_addr) == Some(annce.ieee_addr))
+                {
+                    self.emit_zdo_device_announced(annce, now_us);
+                }
             }
             HostEvent::ZdoRequestReplied {
                 src_addr,
@@ -2457,6 +2494,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                     .as_deref_mut()
                     .is_some_and(ZigbeeHost::take_addr_table_dirty)
                 {
+                    self.prune_stale_assoc_and_groups();
                     self.save_snapshot_ota(now_us);
                 }
             }
@@ -2891,7 +2929,13 @@ impl<N: NvStore> ZigbeeNcp<N> {
             .collect();
         for old_short in matching_shorts {
             self.remove_from_all_groups(old_short);
-            self.server.remove_assoc_short_addr(old_short);
+            if self
+                .host
+                .as_ref()
+                .is_none_or(|h| h.short_to_ieee(old_short).is_none_or(|e| e == ieee))
+            {
+                self.server.remove_assoc_short_addr(old_short);
+            }
         }
         let host_allows = self
             .host
@@ -2933,20 +2977,24 @@ impl<N: NvStore> ZigbeeNcp<N> {
             }
             for members in self.group_members.values() {
                 for &m in members {
-                    if keep_short != Some(m)
-                        && host.short_to_ieee(m).is_none()
-                        && !invalidated.contains(&m)
-                    {
+                    let is_stale = host.short_to_ieee(m).is_none()
+                        || self
+                            .group_member_ieee
+                            .get(&m)
+                            .is_some_and(|&prev| host.short_to_ieee(m) != Some(prev));
+                    if keep_short != Some(m) && is_stale && !invalidated.contains(&m) {
                         invalidated.push(m);
                     }
                 }
             }
             for members in self.non_ep1_group_members.values() {
                 for &(m, _) in members {
-                    if keep_short != Some(m)
-                        && host.short_to_ieee(m).is_none()
-                        && !invalidated.contains(&m)
-                    {
+                    let is_stale = host.short_to_ieee(m).is_none()
+                        || self
+                            .group_member_ieee
+                            .get(&m)
+                            .is_some_and(|&prev| host.short_to_ieee(m) != Some(prev));
+                    if keep_short != Some(m) && is_stale && !invalidated.contains(&m) {
                         invalidated.push(m);
                     }
                 }
@@ -2977,6 +3025,10 @@ impl<N: NvStore> ZigbeeNcp<N> {
         if let Some(evicted) = before_first {
             if evicted != short_addr
                 && !self.server.assoc_devices().contains(&evicted)
+                && self
+                    .host
+                    .as_ref()
+                    .is_none_or(|h| h.short_to_ieee(evicted).is_none())
                 && !invalidated.contains(&evicted)
             {
                 invalidated.push(evicted);

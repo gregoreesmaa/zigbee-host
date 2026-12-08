@@ -209,6 +209,19 @@ impl ZigbeeHost {
                     None
                 }
             })
+            .or_else(|| {
+                if mac_src == Addr::Short(src_addr) {
+                    return None;
+                }
+                verify_key_cmd_ieee.filter(|&ieee| {
+                    self.has_active_pending_tclk(ieee, now_us)
+                        || self.last_confirm_keys.iter().any(|&(s, _, ts)| {
+                            s == src_addr
+                                && now_us.saturating_sub(ts)
+                                    <= crate::host::VERIFY_KEY_RETRY_GRACE_US
+                        })
+                })
+            })
             .or(aux.source_ieee)
             .unwrap_or(auth_src_ieee);
 

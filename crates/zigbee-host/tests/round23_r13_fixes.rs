@@ -667,10 +667,13 @@ fn s11_1_unsecured_rejoin_spoof_blocked_and_multihop_self_heals() {
 
     // Part C: Direct MAC Association Request while Permit-Join is open DOES arm `pending_rejoin_sleepy`
     // (preserving R11 S12-1), AND an authenticated multi-hop NWK frame immediately clears it!
+    // Advance past MAC_TRANSACTION_PERSISTENCE_TIME_US (7.68 s) so the Part A/B denied indirect
+    // TX frames for `dev_ieee` expire and are pruned on re-association (DD1-4).
+    let t_assoc = t0 + 8_000_000;
     let assoc = build_mac_assoc_req(dev_ieee, 0x80, 4);
-    let _ = host.handle_spinel_rx(&assoc, t0 + 250_000).unwrap();
+    let _ = host.handle_spinel_rx(&assoc, t_assoc).unwrap();
     assert!(
-        host.is_sleepy_reply_target(dev_short, t0 + 250_000),
+        host.is_sleepy_reply_target(dev_short, t_assoc),
         "direct MAC Assoc while PJ open must still arm pending_rejoin_sleepy"
     );
 
@@ -689,9 +692,9 @@ fn s11_1_unsecured_rejoin_spoof_blocked_and_multihop_self_heals() {
         11,
         &zdo_aps,
     );
-    let _ = host.handle_spinel_rx(&multihop_rx, t0 + 260_000).unwrap();
+    let _ = host.handle_spinel_rx(&multihop_rx, t_assoc + 10_000).unwrap();
     assert!(
-        !host.is_sleepy_reply_target(dev_short, t0 + 260_000),
+        !host.is_sleepy_reply_target(dev_short, t_assoc + 10_000),
         "S11-1: authenticated multi-hop RX must clear pending_rejoin_sleepy so device self-heals"
     );
 }
