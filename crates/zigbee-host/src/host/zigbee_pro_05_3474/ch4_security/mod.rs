@@ -198,9 +198,13 @@ impl ZigbeeHost {
                                     now_us.saturating_sub(ts)
                                         <= crate::host::PENDING_TC_REJOIN_FC_RESET_TTL_US
                                 })
-                            && self
+                            && (self
                                 .ieee_to_short(aps_originator_ieee)
-                                .is_none_or(|s| s == src_addr);
+                                .is_none_or(|s| s == src_addr)
+                                || self
+                                    .pending_join_timeouts
+                                    .get(&aps_originator_ieee)
+                                    .is_some_and(|p| p.device_short == src_addr));
                         let initial_fallback = if allow_initial_fallback {
                             let res = if let Some(ic_key) =
                                 self.install_code_keys.get(&aps_originator_ieee)
@@ -705,6 +709,20 @@ impl ZigbeeHost {
                     // reset so a legitimate factory-reset device can re-pair via S12-1.
                     self.record_pending_tc_rejoin_fc_reset(upd.device_ieee, now_us);
                 } else {
+                    if upd.device_short != COORDINATOR_SHORT_ADDR && upd.device_short < 0xFFF8 {
+                        if let Some(&existing_ieee) = self.short_to_ieee.get(&upd.device_short) {
+                            if existing_ieee != upd.device_ieee {
+                                let existing_has_verified_tclk = self
+                                    .devices
+                                    .get(&existing_ieee)
+                                    .and_then(|r| r.link_key)
+                                    .is_some();
+                                if existing_has_verified_tclk || !self.is_permit_join_open(now_us) {
+                                    return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
+                                }
+                            }
+                        }
+                    }
                     self.handle_direct_child_roamed(
                         parent_short,
                         upd.device_short,
@@ -800,9 +818,39 @@ impl ZigbeeHost {
                 // Zigbee PRO r22 §4.6.3.2.2: the device already possesses the active network key
                 // and completed a NWK-secured rejoin. Update topology/parent state only without
                 // queuing a Transport-Key (Network Key) frame.
+                if !self.devices.contains_key(&upd.device_ieee)
+                    && !self.install_code_keys.contains_key(&upd.device_ieee)
+                    && !self.is_permit_join_open(now_us)
+                {
+                    return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
+                }
+                let child_has_verified_tclk = self
+                    .devices
+                    .get(&upd.device_ieee)
+                    .and_then(|r| r.link_key)
+                    .is_some();
+                if child_has_verified_tclk && !originator_has_unique_key {
+                    return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
+                }
+                if upd.device_short != COORDINATOR_SHORT_ADDR && upd.device_short < 0xFFF8 {
+                    if let Some(&existing_ieee) = self.short_to_ieee.get(&upd.device_short) {
+                        if existing_ieee != upd.device_ieee {
+                            let existing_has_verified_tclk = self
+                                .devices
+                                .get(&existing_ieee)
+                                .and_then(|r| r.link_key)
+                                .is_some();
+                            if existing_has_verified_tclk || !self.is_permit_join_open(now_us) {
+                                return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
+                            }
+                        }
+                    }
+                }
                 self.handle_direct_child_roamed(parent_short, upd.device_short, upd.device_ieee);
                 if upd.device_short != COORDINATOR_SHORT_ADDR && upd.device_short < 0xFFF8 {
-                    self.bind_short_to_ieee(upd.device_short, upd.device_ieee);
+                    if !self.bind_short_to_ieee(upd.device_short, upd.device_ieee) {
+                        return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
+                    }
                     self.seed_fallback_source_route_from_parent(
                         parent_short,
                         upd.device_short,
@@ -840,6 +888,20 @@ impl ZigbeeHost {
                     // device to prove unique TCLK possession via an APS-secured command.
                     self.record_pending_tc_rejoin_fc_reset(upd.device_ieee, now_us);
                 } else {
+                    if upd.device_short != COORDINATOR_SHORT_ADDR && upd.device_short < 0xFFF8 {
+                        if let Some(&existing_ieee) = self.short_to_ieee.get(&upd.device_short) {
+                            if existing_ieee != upd.device_ieee {
+                                let existing_has_verified_tclk = self
+                                    .devices
+                                    .get(&existing_ieee)
+                                    .and_then(|r| r.link_key)
+                                    .is_some();
+                                if existing_has_verified_tclk || !self.is_permit_join_open(now_us) {
+                                    return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
+                                }
+                            }
+                        }
+                    }
                     self.handle_direct_child_roamed(
                         parent_short,
                         upd.device_short,

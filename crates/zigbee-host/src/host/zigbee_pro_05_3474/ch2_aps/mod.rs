@@ -16,7 +16,7 @@ use crate::aps_zcl::{
     parse_zcl_report_attributes, scan_zcl_read_attr_rsp_on_off, scan_zcl_report_on_off,
     ApsDeliveryMode, ApsFrameType, ApsHeader, ApsZclError, OnOffCmd, ZclFrameType, ZclHeader,
     CLUSTER_ON_OFF, PROFILE_HA, PROFILE_ZDO, ZCL_CMD_READ_ATTRIBUTES_RESPONSE,
-    ZCL_CMD_REPORT_ATTRIBUTES,
+    ZCL_CMD_REPORT_ATTRIBUTES, ZDO_DEVICE_ANNCE,
 };
 use crate::host::bdb_13_0402::sec10_tclk::{DIAG_APS_CMD_ERR, DIAG_CONFIRM_KEY_ACK};
 use crate::host::{
@@ -142,17 +142,34 @@ impl ZigbeeHost {
         } else {
             None
         };
-        if let (Some(&bound_ieee), Some(hdr_ieee)) =
-            (self.short_to_ieee.get(&src_addr), nwk_header.src_ieee)
-        {
-            if hdr_ieee != bound_ieee {
-                return Err(HostError::ApsZcl(ApsZclError::Crypto(CcmError::AuthFailed)));
+        let is_unencrypted_device_annce = aps.frame_type == ApsFrameType::Data
+            && !aps.security
+            && aps.profile_id == Some(PROFILE_ZDO)
+            && aps.dst_endpoint == Some(0)
+            && aps.cluster_id == Some(ZDO_DEVICE_ANNCE);
+        if !is_unencrypted_device_annce {
+            if let (Some(&bound_ieee), Some(hdr_ieee)) =
+                (self.short_to_ieee.get(&src_addr), nwk_header.src_ieee)
+            {
+                if hdr_ieee != bound_ieee {
+                    return Err(HostError::ApsZcl(ApsZclError::Crypto(CcmError::AuthFailed)));
+                }
             }
         }
         let aps_originator_ieee = nwk_header
             .src_ieee
             .or_else(|| self.short_to_ieee.get(&src_addr).copied())
             .or(aps_aux_source_ieee)
+            .or_else(|| {
+                if aps.frame_type == ApsFrameType::Command {
+                    self.pending_join_timeouts
+                        .iter()
+                        .find(|(_, p)| p.device_short == src_addr)
+                        .map(|(&ieee, _)| ieee)
+                } else {
+                    None
+                }
+            })
             .or(aux.source_ieee)
             .unwrap_or(auth_src_ieee);
 
@@ -725,6 +742,12 @@ impl ZigbeeHost {
             if slot.in_use && now_us.saturating_sub(slot.last_rx_us) >= APS_FRAG_TTL_US {
                 slot.clear();
             }
+        }
+
+        if (eh.fragmentation == 0x02 && blk_field == 0)
+            || (eh.fragmentation == 0x01 && (blk_field == 0 || blk_field > APS_FRAG_MAX_BLOCKS))
+        {
+            return Err(HostError::ApsZcl(ApsZclError::UnsupportedExtendedHeader));
         }
 
         // Reject duplicates of already-completed fragmented transactions (§2.2.8.4.5.4 p. 105).

@@ -151,7 +151,7 @@ impl ZigbeeHost {
         out: &mut [u8],
     ) -> Option<usize> {
         self.refresh_export_order();
-        let total_len = 2 + cap.saturating_mul(5);
+        let total_len = 2usize.saturating_add(cap.saturating_mul(5));
         if offset > total_len {
             return None;
         }

@@ -18475,7 +18475,7 @@ mod tests {
         for i in 0..MAX_DEVICES {
             let short = 0x4000 + i as u16;
             let ieee = 0x0015_8D00_1005_0000u64 + (i as u64) + 1;
-            host.import_backup_device(short, ieee, None);
+            host.import_backup_device(short, ieee, Some([0x11; 16]));
         }
         let overflow_upd = UpdateDeviceCommand {
             device_ieee: 0x0015_8D00_1005_9999u64,

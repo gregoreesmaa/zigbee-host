@@ -431,6 +431,10 @@ struct QueuedBroadcast {
     tx: BroadcastTx,
     class: BroadcastClass,
     groupcast: Option<GroupcastSemantics>,
+    /// Non-coalesceable state-mutating groupcast `(group_id, expected_on)`:
+    /// `Some(true)` for `OnWithRecallGlobalScene`/`OnWithTimedOff` (`0x41`/`0x42`),
+    /// `None` for `Toggle` (`0x02`) or `MoveWithOnOff`/`StepWithOnOff` (`0x05`/`0x06`).
+    group_state_mutation: Option<(u16, Option<bool>)>,
     enqueued_at_us: Option<u64>,
     throttled_counted: bool,
 }
@@ -1148,6 +1152,10 @@ impl StormShaper {
                     q.groupcast,
                     Some(GroupcastSemantics { group_id, kind })
                         if group_id == gid && kind_opposes(kind)
+                ) || matches!(
+                    q.group_state_mutation,
+                    Some((group_id, expected_on))
+                        if group_id == gid && expected_on.is_none_or(|t| t != target_on)
                 )
             }) {
                 return true;
@@ -1767,6 +1775,111 @@ impl StormShaper {
         .is_some()
     }
 
+    /// Prune only those pending coalescer entries for `dst_addr` that are semantically
+    /// superseded by a cluster-specific ZCL unicast `(cluster_id, payload)` on EP 1.
+    ///
+    /// Global ZCL commands (e.g., `ReadAttributes`, `ConfigureReporting`, `WriteAttributes`)
+    /// and unrelated clusters MUST NOT wipe pending `OnOff` / `LevelControl` / `ColorControl`
+    /// coalescer entries.
+    fn prune_coalesced_for_unicast(
+        &mut self,
+        dst_addr: u16,
+        dst_ep: u8,
+        cluster_id: u16,
+        payload: &[u8],
+    ) {
+        if dst_ep != 1
+            || payload.len() < 3
+            || (payload[0] & 0x0F) != 0x01
+            || (self.pending_on_off.is_empty() && self.pending_zcl.is_empty())
+        {
+            return;
+        }
+        let cmd_id = payload[2];
+        match cluster_id {
+            CLUSTER_ON_OFF => match cmd_id {
+                0x00 | 0x40 => {
+                    self.pending_on_off.remove(dst_addr);
+                    if !self.pending_zcl.is_empty() {
+                        self.pending_zcl.retain(|(addr, _, _)| *addr != dst_addr);
+                    }
+                }
+                0x01 | 0x41 | 0x42 => {
+                    self.pending_on_off.remove(dst_addr);
+                    if !self.pending_zcl.is_empty() {
+                        self.pending_zcl.retain(|(addr, _, cmd)| {
+                            !(*addr == dst_addr
+                                && cmd.cluster_id == CLUSTER_LEVEL_CONTROL
+                                && cmd.cmd_id == ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF
+                                && cmd.payload_slice().first().copied() == Some(0))
+                        });
+                    }
+                }
+                0x02 => {
+                    self.pending_on_off.remove(dst_addr);
+                }
+                _ => return,
+            },
+            CLUSTER_LEVEL_CONTROL => match cmd_id {
+                0x04 if payload.len() >= 4 => {
+                    if payload[3] > 0 {
+                        self.pending_on_off.remove_if_off(dst_addr);
+                    } else {
+                        self.pending_on_off.remove(dst_addr);
+                    }
+                    if !self.pending_zcl.is_empty() {
+                        self.pending_zcl.retain(|(addr, _, cmd)| {
+                            !(*addr == dst_addr
+                                && cmd.cluster_id == CLUSTER_LEVEL_CONTROL
+                                && Self::zcl_cmd_supersedes(
+                                    CLUSTER_LEVEL_CONTROL,
+                                    cmd_id,
+                                    cmd.cmd_id,
+                                ))
+                        });
+                    }
+                }
+                0x00 => {
+                    if !self.pending_zcl.is_empty() {
+                        self.pending_zcl.retain(|(addr, _, cmd)| {
+                            !(*addr == dst_addr
+                                && cmd.cluster_id == CLUSTER_LEVEL_CONTROL
+                                && Self::zcl_cmd_supersedes(
+                                    CLUSTER_LEVEL_CONTROL,
+                                    cmd_id,
+                                    cmd.cmd_id,
+                                ))
+                        });
+                    }
+                }
+                0x05 | 0x06 => {
+                    self.pending_on_off.remove(dst_addr);
+                    if !self.pending_zcl.is_empty() {
+                        self.pending_zcl.retain(|(addr, _, cmd)| {
+                            !(*addr == dst_addr && cmd.cluster_id == CLUSTER_LEVEL_CONTROL)
+                        });
+                    }
+                }
+                _ => return,
+            },
+            CLUSTER_COLOR_CONTROL => {
+                if ColorSubKind::from_cmd_id(cmd_id).is_some() && !self.pending_zcl.is_empty() {
+                    self.pending_zcl.retain(|(addr, _, cmd)| {
+                        !(*addr == dst_addr
+                            && cmd.cluster_id == CLUSTER_COLOR_CONTROL
+                            && Self::zcl_cmd_supersedes(CLUSTER_COLOR_CONTROL, cmd_id, cmd.cmd_id))
+                    });
+                } else {
+                    return;
+                }
+            }
+            _ => return,
+        }
+        if self.pending_on_off.is_empty() && self.pending_zcl.is_empty() {
+            self.coalesce_window_start_us = None;
+        }
+    }
+
     /// Enqueue an APS unicast frame with explicit `ack_request` and NWK `radius` options,
     /// returning the assigned `aps_counter` on success or `None` on queue-full backpressure.
     #[allow(clippy::too_many_arguments)]
@@ -1822,17 +1935,8 @@ impl StormShaper {
                 self.cancel_pending_verifications_for(dst_addr, |_| true);
             }
 
-            if !is_zdo
-                && dst_ep == 1
-                && (!self.pending_on_off.is_empty() || !self.pending_zcl.is_empty())
-            {
-                self.pending_on_off.remove(dst_addr);
-                if !self.pending_zcl.is_empty() {
-                    self.pending_zcl.retain(|(addr, _, _)| *addr != dst_addr);
-                }
-                if self.pending_on_off.is_empty() && self.pending_zcl.is_empty() {
-                    self.coalesce_window_start_us = None;
-                }
+            if !is_zdo {
+                self.prune_coalesced_for_unicast(dst_addr, dst_ep, cluster_id, &payload);
             }
             // Deduplicate against queued (untransmitted) actuator unicast to the same tuple & axis.
             if let Some(idx) = existing_idx {
@@ -1894,17 +1998,8 @@ impl StormShaper {
         if self.unicast_queue.len() >= self.config.max_unicast_queue {
             return None;
         }
-        if !is_zdo
-            && dst_ep == 1
-            && (!self.pending_on_off.is_empty() || !self.pending_zcl.is_empty())
-        {
-            self.pending_on_off.remove(dst_addr);
-            if !self.pending_zcl.is_empty() {
-                self.pending_zcl.retain(|(addr, _, _)| *addr != dst_addr);
-            }
-            if self.pending_on_off.is_empty() && self.pending_zcl.is_empty() {
-                self.coalesce_window_start_us = None;
-            }
+        if !is_zdo {
+            self.prune_coalesced_for_unicast(dst_addr, dst_ep, cluster_id, &payload);
         }
         if !is_zdo
             && Self::is_state_mutating_on_off_or_level(cluster_id, dst_ep, &payload)
@@ -1998,6 +2093,35 @@ impl StormShaper {
             _ => return None,
         };
         Some(GroupcastSemantics { group_id, kind })
+    }
+
+    #[inline]
+    fn classify_non_coalesceable_group_state_mutation(
+        tx: &BroadcastTx,
+    ) -> Option<(u16, Option<bool>)> {
+        if tx.is_nwk_command {
+            return None;
+        }
+        let (aps, aps_len) = ApsHeader::parse(&tx.payload).ok()?;
+        if aps.frame_type != ApsFrameType::Data
+            || aps.delivery_mode != ApsDeliveryMode::Group
+            || aps.security
+        {
+            return None;
+        }
+        let group_id = aps.group_id?;
+        let cluster_id = aps.cluster_id?;
+        let zcl = tx.payload.get(aps_len..)?;
+        if zcl.len() < 3 || (zcl[0] & 0x0F) != 0x01 {
+            return None;
+        }
+        let cmd_id = zcl[2];
+        match (cluster_id, cmd_id) {
+            (CLUSTER_ON_OFF, 0x02) => Some((group_id, None)),
+            (CLUSTER_ON_OFF, 0x41 | 0x42) => Some((group_id, Some(true))),
+            (CLUSTER_LEVEL_CONTROL, 0x05 | 0x06) => Some((group_id, None)),
+            _ => None,
+        }
     }
 
     #[inline]
@@ -2479,9 +2603,71 @@ impl StormShaper {
         }
 
         let groupcast = Self::classify_groupcast_semantics(&tx);
+        let group_state_mutation = if groupcast.is_none() {
+            Self::classify_non_coalesceable_group_state_mutation(&tx)
+        } else {
+            None
+        };
         let class = Self::classify_broadcast(&tx, groupcast);
 
         if let Some(sem) = groupcast {
+            // If `broadcast_queue` is full and this incoming groupcast will neither replace
+            // nor evict an entry in `broadcast_queue`, reject immediately BEFORE pruning
+            // `pending_groupcasts` so a throttled broadcast cannot silently drop queued work.
+            if self.broadcast_queue.len() >= self.config.max_broadcast_queue {
+                let will_replace_or_remove_in_bq = match sem.kind {
+                    GroupcastKind::Off => self.broadcast_queue.iter().any(|q| {
+                        matches!(
+                            q.groupcast,
+                            Some(GroupcastSemantics { group_id, .. }) if group_id == sem.group_id
+                        )
+                    }),
+                    GroupcastKind::On => self.broadcast_queue.iter().any(|q| {
+                        matches!(
+                            q.groupcast,
+                            Some(GroupcastSemantics {
+                                group_id,
+                                kind: GroupcastKind::Off | GroupcastKind::On,
+                            }) if group_id == sem.group_id
+                        )
+                    }),
+                    GroupcastKind::Level { with_on_off: true } => {
+                        self.broadcast_queue.iter().any(|q| {
+                            matches!(
+                                q.groupcast,
+                                Some(GroupcastSemantics {
+                                    group_id,
+                                    kind: GroupcastKind::Off | GroupcastKind::Level { .. },
+                                }) if group_id == sem.group_id
+                            )
+                        })
+                    }
+                    GroupcastKind::Level { with_on_off: false } => {
+                        self.broadcast_queue.iter().any(|q| {
+                            matches!(
+                                q.groupcast,
+                                Some(GroupcastSemantics {
+                                    group_id,
+                                    kind: GroupcastKind::Level { with_on_off: false },
+                                }) if group_id == sem.group_id
+                            )
+                        })
+                    }
+                    GroupcastKind::Color(sub) => self.broadcast_queue.iter().any(|q| {
+                        matches!(
+                            q.groupcast,
+                            Some(GroupcastSemantics {
+                                group_id,
+                                kind: GroupcastKind::Color(ext),
+                            }) if group_id == sem.group_id && sub.supersedes(ext)
+                        )
+                    }),
+                };
+                if !will_replace_or_remove_in_bq {
+                    self.stats.broadcasts_throttled += 1;
+                    return false;
+                }
+            }
             match sem.kind {
                 GroupcastKind::Off => {
                     // Cross-cancel any stale queued Level, Color, or On/Off in pending_groupcasts.
@@ -2701,6 +2887,7 @@ impl StormShaper {
             tx,
             class,
             groupcast,
+            group_state_mutation,
             enqueued_at_us,
             throttled_counted: false,
         };
@@ -3009,6 +3196,30 @@ impl StormShaper {
                                 self.cancel_group_verifications_if(sem.group_id, |v| {
                                     v.expected_on != expected_on
                                 });
+                            }
+                        } else if let Some((group_id, expected_on_opt)) = item.group_state_mutation
+                        {
+                            if let Some(expected_on) = expected_on_opt {
+                                if let Some(members) = self.groups.get(&group_id) {
+                                    for &member in members {
+                                        if matches!(
+                                            self.known_light_states.get(&member),
+                                            Some(&(st, _)) if st != expected_on
+                                        ) {
+                                            self.known_light_states.remove(&member);
+                                        }
+                                    }
+                                }
+                                self.cancel_group_verifications_if(group_id, |v| {
+                                    v.expected_on != expected_on
+                                });
+                            } else {
+                                if let Some(members) = self.groups.get(&group_id) {
+                                    for &member in members {
+                                        self.known_light_states.remove(&member);
+                                    }
+                                }
+                                self.cancel_group_verifications_if(group_id, |_| true);
                             }
                         }
                         self.stats.broadcasts_sent += 1;

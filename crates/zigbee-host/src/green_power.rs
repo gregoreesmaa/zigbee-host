@@ -937,6 +937,13 @@ impl GpReplayTable {
             .map(|e| e.last_fc)
     }
 
+    /// Return `true` if any occupied replay entry exists for `(app_id, device_id)` on any endpoint.
+    pub fn has_any_ep(&self, app_id: GpAppId, device_id: u64) -> bool {
+        self.entries
+            .iter()
+            .any(|e| e.occupied && e.app_id == app_id && e.device_id == device_id)
+    }
+
     /// Iterate over all occupied `(app_id, device_id, last_fc)` replay entries.
     pub fn iter_entries(&self) -> impl Iterator<Item = (GpAppId, u64, u32)> + '_ {
         self.entries

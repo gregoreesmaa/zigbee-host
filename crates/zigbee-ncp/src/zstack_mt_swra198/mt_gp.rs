@@ -233,11 +233,15 @@ impl<N: NvStore> ZigbeeNcp<N> {
                     GpAppId::Ieee => gp.src_ieee.unwrap_or(0),
                 };
                 let ep = gp.endpoint.unwrap_or(0);
-                let has_replay_entry = self
-                    .gp_replay
-                    .as_ref()
-                    .is_some_and(|t| t.get_last_fc_ep(gp.app_id, dev_id, ep).is_some());
-                if lookup_gp_key(
+                let is_wildcard_ieee_ep = gp.app_id == GpAppId::Ieee && matches!(ep, 0x00 | 0xFF);
+                let has_replay_entry = self.gp_replay.as_ref().is_some_and(|t| {
+                    if is_wildcard_ieee_ep {
+                        t.has_any_ep(GpAppId::Ieee, dev_id)
+                    } else {
+                        t.get_last_fc_ep(gp.app_id, dev_id, ep).is_some()
+                    }
+                });
+                let has_key_entry = lookup_gp_key(
                     &self.gp_keys,
                     gp.app_id,
                     gp.src_id,
@@ -245,8 +249,12 @@ impl<N: NvStore> ZigbeeNcp<N> {
                     gp.endpoint,
                 )
                 .is_some()
-                    || has_replay_entry
-                {
+                    || (is_wildcard_ieee_ep
+                        && self
+                            .gp_keys
+                            .iter()
+                            .any(|k| matches!(k.id, GpKeyId::Ieee { ieee, .. } if ieee == dev_id)));
+                if has_key_entry || has_replay_entry {
                     return;
                 }
                 (gp.command_id, gp.command_payload, false, None)

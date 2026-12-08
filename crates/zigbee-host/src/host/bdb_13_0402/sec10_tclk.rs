@@ -606,7 +606,21 @@ impl ZigbeeHost {
             }
         }
         if verified {
-            self.pending_join_timeouts.remove(&cmd.src_ieee);
+            let pending_join = self.pending_join_timeouts.remove(&cmd.src_ieee);
+            if let Some(pjt) = pending_join {
+                if pjt.device_short == src_short
+                    && src_short != COORDINATOR_SHORT_ADDR
+                    && src_short < 0xFFF8
+                {
+                    self.handle_direct_child_roamed(pjt.parent_short, src_short, cmd.src_ieee);
+                    self.bind_short_to_ieee(src_short, cmd.src_ieee);
+                    self.seed_fallback_source_route_from_parent(
+                        pjt.parent_short,
+                        src_short,
+                        now_us,
+                    );
+                }
+            }
         }
 
         let confirm = ConfirmKeyCommand {
@@ -709,12 +723,25 @@ impl ZigbeeHost {
                     return Err(HostError::MissingPendingTclk(aps_originator_ieee));
                 },
             );
-            if src_addr != COORDINATOR_SHORT_ADDR
-                && src_addr < 0xFFF8
-                && !self.short_to_ieee.contains_key(&src_addr)
-                && self.ieee_to_short(aps_originator_ieee).is_none()
-            {
-                self.bind_short_to_ieee(src_addr, aps_originator_ieee);
+            if src_addr != COORDINATOR_SHORT_ADDR && src_addr < 0xFFF8 {
+                if !self.short_to_ieee.contains_key(&src_addr)
+                    && self.ieee_to_short(aps_originator_ieee).is_none()
+                {
+                    self.bind_short_to_ieee(src_addr, aps_originator_ieee);
+                }
+                if let Some(pjt) = self
+                    .pending_join_timeouts
+                    .get(&aps_originator_ieee)
+                    .copied()
+                {
+                    if pjt.device_short == src_addr {
+                        self.seed_fallback_source_route_from_parent(
+                            pjt.parent_short,
+                            src_addr,
+                            now_us,
+                        );
+                    }
+                }
             }
             let (tk_aps_cnt, tk_aps_bytes, tk_frame) = self
                 .handle_tclk_request_key_with_new_key_at(
@@ -733,7 +760,12 @@ impl ZigbeeHost {
                 now_us,
             );
             self.maybe_enqueue_aps_ack(src_addr, aps, now_us);
-            self.enqueue_reply_spinel(src_addr, tk_frame, now_us);
+            self.enqueue_reply_spinel_with_aps_counter(
+                src_addr,
+                tk_frame,
+                now_us,
+                Some(tk_aps_cnt),
+            );
             return Ok((
                 HostEvent::TclkRequested {
                     src_addr,
@@ -850,8 +882,15 @@ impl ZigbeeHost {
         self.maybe_enqueue_aps_ack(src_addr, aps, now_us);
         if verified {
             self.enqueue_pending_tclk_cmd_retry(src_addr, aps_counter, aps_bytes, now_us);
+            self.enqueue_reply_spinel_with_aps_counter(
+                src_addr,
+                confirm_frame,
+                now_us,
+                Some(aps_counter),
+            );
+        } else {
+            self.enqueue_reply_spinel(src_addr, confirm_frame, now_us);
         }
-        self.enqueue_reply_spinel(src_addr, confirm_frame, now_us);
         if verified {
             Ok((
                 HostEvent::TclkVerified {

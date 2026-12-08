@@ -429,8 +429,9 @@ impl<N: NvStore> ZigbeeNcp<N> {
     pub fn feed_znp_bytes(&mut self, bytes: &[u8], now_us: u64) {
         self.last_tick_us = self.last_tick_us.max(now_us);
         let mut decoder = core::mem::take(&mut self.decoder);
-        let mut deferred_all: Vec<DeferredServerAction> = Vec::new();
         decoder.feed_with(bytes, |frame| {
+            let mut deferred: [Option<DeferredServerAction>; 2] = [None, None];
+            let mut deferred_len = 0usize;
             // Live TCLK/join diagnostic ring query: SYS SREQ cmd1=0xFE -> SRSP cmd1=0xFE.
             if frame.cmd_type == MtCmdType::Sreq
                 && frame.subsys == MtSubsys::Sys
@@ -643,15 +644,23 @@ impl<N: NvStore> ZigbeeNcp<N> {
                                 extended_pan_id,
                                 network_key,
                             } => {
-                                deferred_all.push(DeferredServerAction::FormNetwork {
-                                    channel_mask,
-                                    pan_id,
-                                    extended_pan_id,
-                                    network_key,
-                                });
+                                if deferred_len < deferred.len() {
+                                    deferred[deferred_len] =
+                                        Some(DeferredServerAction::FormNetwork {
+                                            channel_mask,
+                                            pan_id,
+                                            extended_pan_id,
+                                            network_key,
+                                        });
+                                    deferred_len += 1;
+                                }
                             }
                             ZnpActionRef::StartNetworkSteering => {
-                                deferred_all.push(DeferredServerAction::StartNetworkSteering);
+                                if deferred_len < deferred.len() {
+                                    deferred[deferred_len] =
+                                        Some(DeferredServerAction::StartNetworkSteering);
+                                    deferred_len += 1;
+                                }
                             }
                             ZnpActionRef::PermitJoin {
                                 addr_mode: _,
@@ -659,24 +668,36 @@ impl<N: NvStore> ZigbeeNcp<N> {
                                 duration,
                                 tc_significance,
                             } => {
-                                deferred_all.push(DeferredServerAction::PermitJoin {
-                                    dst_addr,
-                                    duration,
-                                    tc_significance,
-                                });
+                                if deferred_len < deferred.len() {
+                                    deferred[deferred_len] =
+                                        Some(DeferredServerAction::PermitJoin {
+                                            dst_addr,
+                                            duration,
+                                            tc_significance,
+                                        });
+                                    deferred_len += 1;
+                                }
                             }
                             ZnpActionRef::SetTxPower { dbm } => {
-                                deferred_all.push(DeferredServerAction::SetTxPower { dbm });
+                                if deferred_len < deferred.len() {
+                                    deferred[deferred_len] =
+                                        Some(DeferredServerAction::SetTxPower { dbm });
+                                    deferred_len += 1;
+                                }
                             }
                             ZnpActionRef::SoftReset {
                                 reset_type: _,
                                 clear_config,
                                 clear_state,
                             } => {
-                                deferred_all.push(DeferredServerAction::SoftReset {
-                                    clear_config,
-                                    clear_state,
-                                });
+                                if deferred_len < deferred.len() {
+                                    deferred[deferred_len] =
+                                        Some(DeferredServerAction::SoftReset {
+                                            clear_config,
+                                            clear_state,
+                                        });
+                                    deferred_len += 1;
+                                }
                             }
                             ZnpActionRef::AddInstallCode {
                                 format,
@@ -790,8 +811,11 @@ impl<N: NvStore> ZigbeeNcp<N> {
                                 channel,
                                 endpoint: _,
                             } => {
-                                deferred_all
-                                    .push(DeferredServerAction::InterPanCtl { cmd, channel });
+                                if deferred_len < deferred.len() {
+                                    deferred[deferred_len] =
+                                        Some(DeferredServerAction::InterPanCtl { cmd, channel });
+                                    deferred_len += 1;
+                                }
                             }
                             ZnpActionRef::SetJoinUsesInstallCodeKey(enabled) => {
                                 if let Some(h) = host.as_mut() {
@@ -893,11 +917,14 @@ impl<N: NvStore> ZigbeeNcp<N> {
             if sent_spinel {
                 self.maybe_persist_host_fc(now_us);
             }
+
+            for slot in deferred.iter_mut().take(deferred_len) {
+                if let Some(act) = slot.take() {
+                    self.execute_deferred_action(act, now_us);
+                }
+            }
         });
         self.decoder = decoder;
-        for act in deferred_all {
-            self.execute_deferred_action(act, now_us);
-        }
     }
 
     /// Cold non-inlined handler for live `SYS_NV_*` / `SYS_OSAL_NV_*` overlays when

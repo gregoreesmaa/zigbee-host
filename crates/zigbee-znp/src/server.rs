@@ -1517,7 +1517,7 @@ impl<N: NvStore> ZnpServer<N> {
                         on_response,
                     );
                     on_action(ZnpActionRef::SendAfData(AfSendRequestRef {
-                        dst_addr_mode: 0x02,
+                        dst_addr_mode: if req.dst_addr >= 0xFFF8 { 0x0F } else { 0x02 },
                         dst_addr,
                         dst_endpoint: req.dst_endpoint,
                         dst_pan_id: self.pan_id,
@@ -1581,7 +1581,7 @@ impl<N: NvStore> ZnpServer<N> {
                         on_response,
                     );
                     on_action(ZnpActionRef::SendAfData(AfSendRequestRef {
-                        dst_addr_mode: 0x02,
+                        dst_addr_mode: if req.dst_addr >= 0xFFF8 { 0x0F } else { 0x02 },
                         dst_addr,
                         dst_endpoint: req.dst_endpoint,
                         dst_pan_id: self.pan_id,

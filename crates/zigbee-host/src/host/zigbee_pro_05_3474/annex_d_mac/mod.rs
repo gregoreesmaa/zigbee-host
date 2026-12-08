@@ -633,8 +633,25 @@ impl ZigbeeHost {
     pub(in crate::host) fn enqueue_indirect_spinel_for_ieee_with_denied(
         &mut self,
         device_ieee: u64,
+        spinel_frame: Vec<u8>,
+        now_us: u64,
+        is_denied: bool,
+    ) {
+        self.enqueue_indirect_spinel_for_ieee_with_aps_counter_and_denied(
+            device_ieee,
+            spinel_frame,
+            now_us,
+            None,
+            is_denied,
+        );
+    }
+
+    pub(in crate::host) fn enqueue_indirect_spinel_for_ieee_with_aps_counter_and_denied(
+        &mut self,
+        device_ieee: u64,
         mut spinel_frame: Vec<u8>,
         now_us: u64,
+        aps_counter: Option<u8>,
         is_denied: bool,
     ) {
         if spinel_frame.len() > 3 {
@@ -644,7 +661,7 @@ impl ZigbeeHost {
                 device_ieee,
                 spinel_frame,
                 now_us,
-                None,
+                aps_counter,
                 is_denied,
             ) && was_empty
             {
@@ -666,9 +683,27 @@ impl ZigbeeHost {
         spinel_frame: Vec<u8>,
         now_us: u64,
     ) {
+        self.enqueue_reply_spinel_with_aps_counter(dst_short, spinel_frame, now_us, None);
+    }
+
+    /// Variant of [`Self::enqueue_reply_spinel`] that tags the indirect TX entry with
+    /// `aps_counter` so TCLK retry timers can defer while the sleepy child has not yet polled.
+    pub(in crate::host) fn enqueue_reply_spinel_with_aps_counter(
+        &mut self,
+        dst_short: u16,
+        spinel_frame: Vec<u8>,
+        now_us: u64,
+        aps_counter: Option<u8>,
+    ) {
         if self.is_sleepy_direct_neighbor(dst_short) && spinel_frame.len() > 3 {
             if let Some(dst_ieee) = self.short_to_ieee.get(&dst_short).copied() {
-                self.enqueue_indirect_spinel_for_ieee(dst_ieee, spinel_frame, now_us);
+                self.enqueue_indirect_spinel_for_ieee_with_aps_counter_and_denied(
+                    dst_ieee,
+                    spinel_frame,
+                    now_us,
+                    aps_counter,
+                    false,
+                );
                 return;
             }
         }

@@ -460,6 +460,7 @@ fn spec_4_4_9_2_update_device_from_well_known_key_router_accepted() {
     let tclk_child_short = 0x3002u16;
     let tclk_child_ieee = 0x0015_8D00_3002_0002u64;
     let child_tclk = [0x77u8; 16];
+    host.import_backup_device(tclk_child_short, tclk_child_ieee, None);
     host.register_pending_tclk(tclk_child_ieee, child_tclk);
     let (verified, _) = host
         .handle_tclk_verify_key(
@@ -491,12 +492,11 @@ fn spec_4_4_9_2_update_device_from_well_known_key_router_accepted() {
         2,
         &aps2,
     );
+    // R8 H8-1/S11-1: well-known-key router MUST NOT rebind/mutate a verified-TCLK child via
+    // `StandardSecuredRejoin` (prevents topology/short-address hijacking).
     assert_eq!(
         host.handle_spinel_rx(&rx2, 2_000).unwrap(),
-        HostEvent::UpdateDevice {
-            parent_short: router_short,
-            cmd: upd_sec_rejoin,
-        }
+        HostEvent::IgnoredMacFrame(ieee802154_core::frame::FrameType::Data)
     );
 
     // 3. TrustCenterRejoin for the unique-TCLK child via well-known-key router.

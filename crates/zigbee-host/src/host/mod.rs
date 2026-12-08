@@ -1047,9 +1047,28 @@ impl ZigbeeHost {
                 .iter()
                 .filter(|(_, rec)| rec.short_addr == SHORT_ADDR_UNKNOWN && rec.link_key.is_none())
                 .max_by_key(|(_, rec)| seq.wrapping_sub(rec.last_seen_seq))
-                .map(|(&k, _)| k);
+                .map(|(&k, _)| k)
+                .or_else(|| {
+                    self.devices
+                        .iter()
+                        .filter(|(&k, rec)| {
+                            rec.link_key.is_none()
+                                && !self.end_device_children.contains(&k)
+                                && (rec.short_addr == SHORT_ADDR_UNKNOWN
+                                    || self.neighbors.get(rec.short_addr).is_none())
+                        })
+                        .max_by_key(|(_, rec)| seq.wrapping_sub(rec.last_seen_seq))
+                        .map(|(&k, _)| k)
+                });
             let evict_ieee = evict_ieee?;
-            self.devices.remove(&evict_ieee);
+            if let Some(removed) = self.devices.remove(&evict_ieee) {
+                if let Some(s) = removed.short_opt() {
+                    if self.short_to_ieee.get(&s) == Some(&evict_ieee) {
+                        self.short_to_ieee.remove(&s);
+                        self.addr_table_dirty = true;
+                    }
+                }
+            }
             self.prev_nwk_incoming_fc.remove(&evict_ieee);
             self.pending_tclk_keys.remove(&evict_ieee);
         }
@@ -1440,6 +1459,20 @@ impl ZigbeeHost {
         while ck_idx < self.pending_tclk_cmd_retries.len() {
             if now_us >= self.pending_tclk_cmd_retries[ck_idx].next_retry_us {
                 let src_short = self.pending_tclk_cmd_retries[ck_idx].src_short;
+                let aps_counter = self.pending_tclk_cmd_retries[ck_idx].aps_counter;
+                if self
+                    .short_to_ieee
+                    .get(&src_short)
+                    .copied()
+                    .is_some_and(|dst_ieee| {
+                        self.has_unexpired_indirect_aps_counter(dst_ieee, aps_counter, now_us)
+                    })
+                {
+                    self.pending_tclk_cmd_retries[ck_idx].next_retry_us =
+                        now_us.saturating_add(TCLK_CMD_RETRY_INTERVAL_US);
+                    ck_idx += 1;
+                    continue;
+                }
                 let aps_bytes = self.pending_tclk_cmd_retries[ck_idx].aps_bytes.clone();
                 self.pending_tclk_cmd_retries[ck_idx].retries_left = self.pending_tclk_cmd_retries
                     [ck_idx]
@@ -1454,7 +1487,12 @@ impl ZigbeeHost {
                 }
                 if let Ok(frame) = self.build_encrypted_nwk_data_spinel(src_short, true, &aps_bytes)
                 {
-                    self.enqueue_reply_spinel(src_short, frame, now_us);
+                    self.enqueue_reply_spinel_with_aps_counter(
+                        src_short,
+                        frame,
+                        now_us,
+                        Some(aps_counter),
+                    );
                 }
             } else {
                 ck_idx += 1;
@@ -1806,8 +1844,8 @@ impl ZigbeeHost {
                 .retain(|r| r.src_short != short_addr);
             self.last_confirm_keys
                 .retain(|&(short, _, _)| short != short_addr);
-        } else {
-            self.clear_aps_frag_slots_for(short_addr, Some(device_ieee));
+        } else if mapped_short != Some(short_addr) {
+            self.clear_aps_frag_slots_for(SHORT_ADDR_UNKNOWN, Some(device_ieee));
         }
         self.prev_nwk_incoming_fc.remove(&device_ieee);
         self.pending_tclk_keys.remove(&device_ieee);
