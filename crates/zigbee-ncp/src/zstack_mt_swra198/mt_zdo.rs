@@ -200,6 +200,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
     ) {
         if !rejoin {
             self.remove_from_all_groups(short_addr);
+            self.server.remove_assoc_short_addr(short_addr);
         }
         let (request, remove_children) = self
             .host

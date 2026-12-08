@@ -2471,12 +2471,39 @@ fn af_inter_pan_ctl_set_reg_chk_clr_and_validation() {
         assert_eq!(server.interpan_channel(), Some(ch));
     }
 
-    // Reg endpoint 13 -> Success + InterPanCtl action
+    // Reg unregistered endpoint 13 -> InvalidParam (SWRA198 §3.2.1.5)
     let reg_req = AfInterPanCtlReq {
         cmd: InterPanCtlCmd::Reg.as_u8(),
         data: [13, 0, 0, 0],
         data_len: 1,
     };
+    let out = wire_dispatch(&mut server, reg_req.to_frame());
+    assert_eq!(
+        out.responses[0].payload,
+        vec![ZnpStatus::InvalidParam.as_u8()]
+    );
+    assert!(out.actions.is_empty());
+    assert_eq!(server.interpan_endpoint(), None);
+
+    // Register AF endpoint 13 first, then Reg endpoint 13 -> Success + InterPanCtl action
+    let reg_af = wire_dispatch(
+        &mut server,
+        AfRegisterReq {
+            endpoint: 13,
+            app_prof_id: 0xC05E,
+            app_device_id: 0x0840,
+            app_dev_ver: 0,
+            latency_req: 0,
+            in_clusters: vec![],
+            out_clusters: vec![],
+        }
+        .to_frame(),
+    );
+    assert_eq!(
+        reg_af.responses[0].payload,
+        vec![ZnpStatus::Success.as_u8()]
+    );
+
     let out = wire_dispatch(&mut server, reg_req.to_frame());
     assert_eq!(out.responses[0].payload, vec![ZnpStatus::Success.as_u8()]);
     assert_eq!(
@@ -2720,8 +2747,8 @@ fn gp_subsystem_sreq_and_gp_data_ind_wire_encoding() {
         vec![rpc_err::COMMAND_ID_NOT_SUPPORTED, 0x35, 0x99]
     );
 
-    // GpDataIndRef wire layout & round-trip verification
-    let mpdu = [0x8C, 0x30, 0x78, 0x56, 0x34, 0x12, 0x20];
+    // GpDataIndRef wire layout & round-trip verification (SWRA198 Rev 1.19 §3.14.2.3)
+    let asdu = [0x11, 0x22, 0x33, 0x44, 0x55];
     let ind = GpDataIndRef {
         status: 0x00,
         rssi: -58,
@@ -2730,16 +2757,25 @@ fn gp_subsystem_sreq_and_gp_data_ind_wire_encoding() {
         src_addr_mode: 0x02,
         src_pan_id: 0x1A62,
         src_addr: [0x34, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
-        dst_addr_mode: 0x02,
-        dst_pan_id: 0xFFFF,
-        dst_addr: [0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
-        gp_mpdu: &mpdu,
+        frame_type: 0x00,
+        app_id: 0x00,
+        gpdf_sec_lvl: 0x02,
+        gpdf_key_type: 0x04,
+        auto_commissioning: 0x00,
+        rx_after_tx: 0x01,
+        src_id: 0x1234_5678,
+        endpoint: 0x00,
+        gpd_sec_frame_counter: 0x0000_0105,
+        gpd_cmd_id: 0x20,
+        gpd_asdu: &asdu,
+        mic: 0xDEAD_BEEF,
     };
-    assert_eq!(ind.payload_len(), 27 + mpdu.len());
+    assert_eq!(GpDataIndRef::HEADER_LEN, 32);
+    assert_eq!(ind.payload_len(), 36 + asdu.len());
 
     let mut buf = [0u8; MAX_PAYLOAD_LEN];
     let n = ind.encode_payload_into(&mut buf).unwrap();
-    assert_eq!(n, 27 + mpdu.len());
+    assert_eq!(n, 36 + asdu.len());
     assert_eq!(buf[0], 0x00); // status
     assert_eq!(buf[1], (-58i8) as u8); // rssi
     assert_eq!(buf[2], 210); // link_quality
@@ -2747,11 +2783,19 @@ fn gp_subsystem_sreq_and_gp_data_ind_wire_encoding() {
     assert_eq!(buf[4], 0x02); // src_addr_mode
     assert_eq!(&buf[5..7], &0x1A62u16.to_le_bytes()); // src_pan_id
     assert_eq!(&buf[7..15], &ind.src_addr); // src_addr
-    assert_eq!(buf[15], 0x02); // dst_addr_mode
-    assert_eq!(&buf[16..18], &0xFFFFu16.to_le_bytes()); // dst_pan_id
-    assert_eq!(&buf[18..26], &ind.dst_addr); // dst_addr
-    assert_eq!(buf[26], mpdu.len() as u8); // gp_mpdu_len
-    assert_eq!(&buf[27..n], &mpdu); // gp_mpdu
+    assert_eq!(buf[15], 0x00); // frame_type
+    assert_eq!(buf[16], 0x00); // app_id
+    assert_eq!(buf[17], 0x02); // gpdf_sec_lvl
+    assert_eq!(buf[18], 0x04); // gpdf_key_type
+    assert_eq!(buf[19], 0x00); // auto_commissioning
+    assert_eq!(buf[20], 0x01); // rx_after_tx
+    assert_eq!(&buf[21..25], &0x1234_5678u32.to_le_bytes()); // src_id
+    assert_eq!(buf[25], 0x00); // endpoint
+    assert_eq!(&buf[26..30], &0x0000_0105u32.to_le_bytes()); // gpd_sec_frame_counter
+    assert_eq!(buf[30], 0x20); // gpd_cmd_id
+    assert_eq!(buf[31], asdu.len() as u8); // gpd_asdu_len
+    assert_eq!(&buf[32..32 + asdu.len()], &asdu); // gpd_asdu
+    assert_eq!(&buf[32 + asdu.len()..n], &0xDEAD_BEEFu32.to_le_bytes()); // mic
 
     let decoded = GpDataIndRef::decode(&buf[..n]).unwrap();
     assert_eq!(decoded, ind);
@@ -2775,14 +2819,14 @@ fn gp_subsystem_sreq_and_gp_data_ind_wire_encoding() {
             available: 10,
         })
     );
-    let oversized_mpdu = [0xAAu8; MAX_PAYLOAD_LEN];
+    let oversized_asdu = [0xAAu8; MAX_PAYLOAD_LEN];
     let oversized = GpDataIndRef {
-        gp_mpdu: &oversized_mpdu,
+        gpd_asdu: &oversized_asdu,
         ..ind
     };
     assert_eq!(
         oversized.encode_payload_into(&mut buf),
-        Err(FrameError::PayloadTooLong(27 + MAX_PAYLOAD_LEN))
+        Err(FrameError::PayloadTooLong(36 + MAX_PAYLOAD_LEN))
     );
 }
 
