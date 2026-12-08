@@ -887,6 +887,8 @@ pub struct ZigbeeHost {
     addr_conflict_last_us: FxHashMap<u64, u64>,
     zdo_reply_window_start_us: u64,
     zdo_reply_window_count: u8,
+    route_reply_window_start_us: u64,
+    route_reply_window_count: u8,
     nwk_status_tx_window_start_us: u64,
     nwk_status_tx_window_count: u8,
     current_rx_mac_src_ok: bool,
@@ -1041,6 +1043,8 @@ impl ZigbeeHost {
             addr_conflict_last_us: FxHashMap::default(),
             zdo_reply_window_start_us: 0,
             zdo_reply_window_count: 0,
+            route_reply_window_start_us: 0,
+            route_reply_window_count: 0,
             nwk_status_tx_window_start_us: 0,
             nwk_status_tx_window_count: 0,
             current_rx_mac_src_ok: true,
@@ -1350,6 +1354,12 @@ impl ZigbeeHost {
     /// Return the next outgoing APS security frame counter for NV persistence across restarts.
     pub fn aps_frame_counter(&self) -> u32 {
         self.aps_frame_counter
+    }
+
+    /// Advance the outgoing NWK security frame counter to at least `min_fc` without ever
+    /// regressing it (e.g., when reconciling persisted frame counters after a transient NV error).
+    pub fn raise_nwk_frame_counter(&mut self, min_fc: u32) {
+        self.nwk_frame_counter = self.nwk_frame_counter.max(min_fc);
     }
 
     /// Advance the outgoing APS security frame counter to at least `min_fc` without ever

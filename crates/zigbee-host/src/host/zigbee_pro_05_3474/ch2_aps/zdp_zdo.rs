@@ -38,10 +38,32 @@ impl ZigbeeHost {
         encode_body: impl FnOnce(&Self, &mut [u8]) -> Result<usize, ApsZclError>,
     ) -> bool {
         let mut encode_once = Some(encode_body);
-        self.build_zdo_reply_spinel_inner(src_addr, rsp_cluster, now_us, &mut |host, buf| {
+        self.build_zdo_reply_spinel_inner(src_addr, rsp_cluster, None, now_us, &mut |host, buf| {
             let f = encode_once.take().ok_or(ApsZclError::TooShort)?;
             f(host, buf)
         })
+    }
+
+    #[inline]
+    fn build_zdo_reply_spinel_with_direct_pjt(
+        &mut self,
+        src_addr: u16,
+        rsp_cluster: u16,
+        direct_pjt: Option<(u64, crate::host::PendingJoinTimeout)>,
+        now_us: u64,
+        encode_body: impl FnOnce(&Self, &mut [u8]) -> Result<usize, ApsZclError>,
+    ) -> bool {
+        let mut encode_once = Some(encode_body);
+        self.build_zdo_reply_spinel_inner(
+            src_addr,
+            rsp_cluster,
+            direct_pjt,
+            now_us,
+            &mut |host, buf| {
+                let f = encode_once.take().ok_or(ApsZclError::TooShort)?;
+                f(host, buf)
+            },
+        )
     }
 
     #[inline(never)]
@@ -49,6 +71,7 @@ impl ZigbeeHost {
         &mut self,
         src_addr: u16,
         rsp_cluster: u16,
+        direct_pjt: Option<(u64, crate::host::PendingJoinTimeout)>,
         now_us: u64,
         encode_body: &mut dyn FnMut(&Self, &mut [u8]) -> Result<usize, ApsZclError>,
     ) -> bool {
@@ -57,7 +80,11 @@ impl ZigbeeHost {
         }
         const ZDO_REPLY_WINDOW_US: u64 = 1_000_000;
         const ZDO_REPLY_MAX_PER_SEC: u8 = 32;
-        if self.immediate_tx.len() >= crate::host::MAX_IMMEDIATE_TX.saturating_sub(8) {
+        let is_sleepy_direct_pjt =
+            direct_pjt.is_some_and(|(_, p)| p.is_direct_end_device && !p.rx_on_when_idle);
+        if !is_sleepy_direct_pjt
+            && self.immediate_tx.len() >= crate::host::MAX_IMMEDIATE_TX.saturating_sub(8)
+        {
             return false;
         }
         if now_us.saturating_sub(self.zdo_reply_window_start_us) >= ZDO_REPLY_WINDOW_US {
@@ -78,14 +105,38 @@ impl ZigbeeHost {
             return false;
         };
         let mut spinel_buf = [0u8; 3 + ieee802154_core::frame::MAX_PSDU_LEN];
-        if let Ok(len) = self.build_encrypted_nwk_data_spinel_into(
-            src_addr,
-            true,
-            &buf[..hdr_len + body_len],
-            &mut spinel_buf,
-        ) {
+        let built = if direct_pjt.is_some() {
+            self.build_encrypted_nwk_data_spinel_direct_into(
+                src_addr,
+                true,
+                &buf[..hdr_len + body_len],
+                &mut spinel_buf,
+            )
+        } else {
+            self.build_encrypted_nwk_data_spinel_into(
+                src_addr,
+                true,
+                &buf[..hdr_len + body_len],
+                &mut spinel_buf,
+            )
+        };
+        if let Ok(len) = built {
             self.zdo_reply_window_count = self.zdo_reply_window_count.saturating_add(1);
-            self.enqueue_reply_spinel_slice(src_addr, &spinel_buf[..len], now_us);
+            if let Some((ieee, pjt)) = direct_pjt {
+                if pjt.is_direct_end_device && !pjt.rx_on_when_idle {
+                    let is_denied = !self.end_device_children.contains(&ieee);
+                    self.enqueue_indirect_spinel_for_ieee_with_denied(
+                        ieee,
+                        spinel_buf[..len].to_vec(),
+                        now_us,
+                        is_denied,
+                    );
+                } else {
+                    self.enqueue_reply_spinel_slice(src_addr, &spinel_buf[..len], now_us);
+                }
+            } else {
+                self.enqueue_reply_spinel_slice(src_addr, &spinel_buf[..len], now_us);
+            }
             true
         } else {
             false
@@ -362,10 +413,14 @@ impl ZigbeeHost {
                         u16::from(tsn),
                         now_us,
                     );
+                    let direct_pjt = self
+                        .direct_pending_join_reply_target(src_addr, mac_src, auth_src_ieee, now_us)
+                        .map(|pjt| (auth_src_ieee, pjt));
                     let rsp_bytes = NodeDescRsp::coordinator_z30(tsn, 0x0000).encode();
-                    let replied = self.build_zdo_reply_spinel(
+                    let replied = self.build_zdo_reply_spinel_with_direct_pjt(
                         src_addr,
                         ZDO_NODE_DESC_RSP,
+                        direct_pjt,
                         now_us,
                         |_, buf| {
                             if buf.len() < rsp_bytes.len() {

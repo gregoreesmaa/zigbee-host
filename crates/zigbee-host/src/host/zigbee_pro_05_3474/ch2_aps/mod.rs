@@ -166,23 +166,31 @@ impl ZigbeeHost {
             None
         };
         let pending_cmd_joiner_ieee = if aps.frame_type == ApsFrameType::Command {
-            nwk_header
-                .src_ieee
-                .or(aps_aux_source_ieee)
-                .or(verify_key_cmd_ieee)
-                .filter(|ieee| {
+            let holder_has_no_tclk = self.short_to_ieee.get(&src_addr).is_none_or(|&holder| {
+                self.devices
+                    .get(&holder)
+                    .and_then(|r| r.link_key.as_ref())
+                    .is_none()
+            });
+            if holder_has_no_tclk {
+                let explicit_ieee = nwk_header
+                    .src_ieee
+                    .or(aps_aux_source_ieee)
+                    .or(verify_key_cmd_ieee);
+                if let Some(ieee) = explicit_ieee {
                     self.pending_join_timeouts
-                        .get(ieee)
+                        .get(&ieee)
                         .is_some_and(|p| p.device_short == src_addr && now_us < p.deadline_us)
-                })
-                .filter(|_| {
-                    self.short_to_ieee.get(&src_addr).is_none_or(|&holder| {
-                        self.devices
-                            .get(&holder)
-                            .and_then(|r| r.link_key.as_ref())
-                            .is_none()
-                    })
-                })
+                        .then_some(ieee)
+                } else {
+                    self.pending_join_timeouts
+                        .iter()
+                        .find(|(_, p)| p.device_short == src_addr && now_us < p.deadline_us)
+                        .map(|(&ieee, _)| ieee)
+                }
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -291,12 +299,24 @@ impl ZigbeeHost {
         // still send the APS ACK so the sender stops retrying, while suppressing duplicate
         // ZCL/ZDO application dispatch. When `ack_request == false`, `maybe_enqueue_aps_ack`
         // emits no ACK per §2.2.8.4.3.1 (PDF p. 102).
+        let is_node_desc_req_coord = aps.frame_type == ApsFrameType::Data
+            && aps.profile_id == Some(PROFILE_ZDO)
+            && aps.dst_endpoint == Some(0)
+            && aps.cluster_id == Some(crate::aps_zcl::ZDO_NODE_DESC_REQ)
+            && crate::aps_zcl::parse_node_desc_req(&nwk_payload[aps_len..])
+                .is_ok_and(|(_, target)| target == COORDINATOR_SHORT_ADDR);
+        let direct_pjt_ack = if is_node_desc_req_coord {
+            self.direct_pending_join_reply_target(src_addr, mac_src, auth_src_ieee, now_us)
+                .map(|pjt| (auth_src_ieee, pjt))
+        } else {
+            None
+        };
         if self
             .aps_dup_table
             .check_and_insert(src_addr, aps.aps_counter, now_us)
         {
             if nwk_header.dst_addr < 0xFFF8 {
-                self.maybe_enqueue_aps_ack(src_addr, &aps, now_us);
+                self.maybe_enqueue_aps_ack_with_direct_pjt(src_addr, &aps, direct_pjt_ack, now_us);
             }
             return Ok((
                 HostEvent::DuplicateApsFrame {
@@ -307,7 +327,7 @@ impl ZigbeeHost {
             ));
         }
         if nwk_header.dst_addr < 0xFFF8 {
-            self.maybe_enqueue_aps_ack(src_addr, &aps, now_us);
+            self.maybe_enqueue_aps_ack_with_direct_pjt(src_addr, &aps, direct_pjt_ack, now_us);
         }
 
         self.dispatch_aps_data_payload(
@@ -750,10 +770,42 @@ impl ZigbeeHost {
         ))
     }
 
+    pub(in crate::host) fn direct_pending_join_reply_target(
+        &self,
+        src_addr: u16,
+        mac_src: Addr,
+        auth_src_ieee: u64,
+        now_us: u64,
+    ) -> Option<crate::host::PendingJoinTimeout> {
+        let is_direct_hop =
+            mac_src == Addr::Short(src_addr) || mac_src == Addr::Extended(auth_src_ieee);
+        if !is_direct_hop {
+            return None;
+        }
+        self.pending_join_timeouts
+            .get(&auth_src_ieee)
+            .copied()
+            .filter(|p| {
+                p.parent_short == COORDINATOR_SHORT_ADDR
+                    && p.device_short == src_addr
+                    && now_us < p.deadline_us
+            })
+    }
+
     pub(in crate::host) fn maybe_enqueue_aps_ack(
         &mut self,
         src_addr: u16,
         aps: &ApsHeader,
+        now_us: u64,
+    ) {
+        self.maybe_enqueue_aps_ack_with_direct_pjt(src_addr, aps, None, now_us);
+    }
+
+    fn maybe_enqueue_aps_ack_with_direct_pjt(
+        &mut self,
+        src_addr: u16,
+        aps: &ApsHeader,
+        direct_pjt: Option<(u64, crate::host::PendingJoinTimeout)>,
         now_us: u64,
     ) {
         if !self.current_rx_mac_src_ok {
@@ -764,7 +816,10 @@ impl ZigbeeHost {
             && src_addr != COORDINATOR_SHORT_ADDR
             && src_addr < 0xFFF8
         {
+            let is_sleepy_direct_pjt =
+                direct_pjt.is_some_and(|(_, p)| p.is_direct_end_device && !p.rx_on_when_idle);
             if aps.frame_type != ApsFrameType::Command
+                && !is_sleepy_direct_pjt
                 && !self.is_sleepy_reply_target(src_addr, now_us)
                 && self.immediate_tx.len() >= crate::host::MAX_IMMEDIATE_TX.saturating_sub(8)
             {
@@ -772,7 +827,29 @@ impl ZigbeeHost {
             }
             let mut ack_buf = [0u8; 9];
             let ack_len = build_aps_ack_into(aps, &mut ack_buf);
-            self.enqueue_aps_ack_raw(src_addr, &ack_buf[..ack_len], now_us);
+            if let Some((ieee, pjt)) = direct_pjt {
+                let mut spinel_buf = [0u8; 3 + MAX_PSDU_LEN];
+                if let Ok(len) = self.build_encrypted_nwk_data_spinel_direct_into(
+                    src_addr,
+                    true,
+                    &ack_buf[..ack_len],
+                    &mut spinel_buf,
+                ) {
+                    if pjt.is_direct_end_device && !pjt.rx_on_when_idle {
+                        let is_denied = !self.end_device_children.contains(&ieee);
+                        self.enqueue_indirect_spinel_for_ieee_with_denied(
+                            ieee,
+                            spinel_buf[..len].to_vec(),
+                            now_us,
+                            is_denied,
+                        );
+                    } else {
+                        self.enqueue_reply_spinel_slice(src_addr, &spinel_buf[..len], now_us);
+                    }
+                }
+            } else {
+                self.enqueue_aps_ack_raw(src_addr, &ack_buf[..ack_len], now_us);
+            }
         }
     }
 

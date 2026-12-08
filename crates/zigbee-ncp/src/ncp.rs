@@ -264,14 +264,18 @@ pub struct ZigbeeNcp<N: NvStore> {
     last_snapshot_save_us: u64,
     last_saved_snapshot_hash: Option<u64>,
     snapshot_fail_until_us: Option<u64>,
+    snapshot_write_blocked: bool,
     fc_fail_until_us: Option<u64>,
+    fc_needs_reconcile: bool,
     last_tick_us: u64,
     boot_mtorr_due_us: Option<u64>,
     pending_channel_switch: Option<(u8, u64)>,
     persisted_nwk_fc: u32,
     persisted_aps_fc: u32,
+    assoc_device_ieee: BTreeMap<u16, u64>,
     group_members: BTreeMap<u16, Vec<u16>>,
     non_ep1_group_members: BTreeMap<u16, Vec<(u16, u8)>>,
+    non_ep1_overflowed: bool,
     group_member_ieee: BTreeMap<u16, u64>,
     spinel_tid: u8,
     zdo_tsn: u8,
@@ -322,14 +326,18 @@ impl<N: NvStore> ZigbeeNcp<N> {
             last_snapshot_save_us: 0,
             last_saved_snapshot_hash: None,
             snapshot_fail_until_us: None,
+            snapshot_write_blocked: false,
             fc_fail_until_us: None,
+            fc_needs_reconcile: false,
             last_tick_us: 0,
             boot_mtorr_due_us: None,
             pending_channel_switch: None,
             persisted_nwk_fc: 0,
             persisted_aps_fc: 0,
+            assoc_device_ieee: BTreeMap::new(),
             group_members: BTreeMap::new(),
             non_ep1_group_members: BTreeMap::new(),
+            non_ep1_overflowed: false,
             group_member_ieee: BTreeMap::new(),
             spinel_tid: 1,
             zdo_tsn: 1,
@@ -413,6 +421,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
         register_group_in(
             &mut self.group_members,
             &self.non_ep1_group_members,
+            self.non_ep1_overflowed,
             self.host.as_deref_mut(),
             group_id,
             members,
@@ -585,6 +594,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 let host = &mut self.host;
                 let group_members = &mut self.group_members;
                 let non_ep1_group_members = &mut self.non_ep1_group_members;
+                let non_ep1_overflowed = &mut self.non_ep1_overflowed;
                 let group_member_ieee = &mut self.group_member_ieee;
                 let gp_keys = &mut self.gp_keys;
                 let gp_replay = &mut self.gp_replay;
@@ -760,6 +770,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                                     host.as_deref_mut(),
                                     group_members,
                                     non_ep1_group_members,
+                                    non_ep1_overflowed,
                                     gp_keys,
                                     gp_replay,
                                     gp_commissioning_until_us,
@@ -1624,6 +1635,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                     self.gp_unverified_dedup.clear();
                     self.group_members.clear();
                     self.non_ep1_group_members.clear();
+                    self.non_ep1_overflowed = false;
                     self.group_member_ieee.clear();
                 } else if self.host.is_some() {
                     if let Some(host) = self.host.as_mut() {
@@ -1643,13 +1655,16 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 }
                 self.host = None;
                 self.server.clear_assoc_devices();
+                self.assoc_device_ieee.clear();
                 self.boot_mtorr_due_us = None;
                 self.pending_channel_switch = None;
                 self.persisted_nwk_fc = 0;
                 self.persisted_aps_fc = 0;
                 self.last_saved_snapshot_hash = None;
                 self.snapshot_fail_until_us = None;
+                self.snapshot_write_blocked = false;
                 self.fc_fail_until_us = None;
+                self.fc_needs_reconcile = false;
                 self.permit_join_was_open = false;
                 self.pending_install_codes.clear();
                 self.gp_replay = None;
@@ -1674,6 +1689,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
         now_us: u64,
     ) {
         self.server.clear_assoc_devices();
+        self.assoc_device_ieee.clear();
         self.pending_channel_switch = None;
         self.pending_af_confirms.clear();
         let server_ch = self.server.channel();
@@ -1709,62 +1725,11 @@ impl<N: NvStore> ZigbeeNcp<N> {
             },
         };
 
-        // Load any persisted hot NWK/APS frame counters from NV_ITEM_HOST_FC.
-        let (fc_nwk, fc_aps, fc_io_err) = match self.server.nv().try_len(
-            NV_SYS_ID_INTERNAL,
-            NV_ITEM_HOST_FC,
-            NV_SUB_HOST_FC,
-        ) {
-            Err(()) => (0, 0, true),
-            Ok(None) => (0, 0, false),
-            Ok(Some(8)) => {
-                let mut fc_buf = [0u8; 8];
-                if self.server.nv().get_into(
-                    NV_SYS_ID_INTERNAL,
-                    NV_ITEM_HOST_FC,
-                    NV_SUB_HOST_FC,
-                    &mut fc_buf,
-                ) == Some(8)
-                {
-                    (
-                        u32::from_le_bytes([fc_buf[0], fc_buf[1], fc_buf[2], fc_buf[3]]),
-                        u32::from_le_bytes([fc_buf[4], fc_buf[5], fc_buf[6], fc_buf[7]]),
-                        false,
-                    )
-                } else {
-                    (0, 0, true)
-                }
-            }
-            Ok(Some(_)) => (0, 0, false),
-        };
-
-        // Also inspect Z-Stack EX_NWK_SEC_MATERIAL_TABLE (sys_id=1, item=7, sub=0)
-        // bytes [0..4] (u32 LE frame_counter) written by Zigbee2MQTT / zigpy-znp
-        // during coordinator backup restoration onto a fresh NCP, falling back to
-        // legacy NV_NWKKEY[17..21] when EX_NWK_SEC_MATERIAL_TABLE[0] is absent.
-        let sec_mat_fc = {
-            let mut sec_buf = [0u8; 12];
-            if self
-                .server
-                .nv()
-                .get_into(NV_SYS_ID_ZSTACK, EX_NWK_SEC_MATERIAL_TABLE, 0, &mut sec_buf)
-                .is_some_and(|n| n >= 4)
-            {
-                u32::from_le_bytes([sec_buf[0], sec_buf[1], sec_buf[2], sec_buf[3]])
-            } else {
-                let mut nwkkey = Zeroizing::new([0u8; 21]);
-                if self
-                    .server
-                    .nv()
-                    .get_into(NV_SYS_ID_OSAL, NV_NWKKEY, NV_OSAL_SUB_ID, &mut nwkkey[..])
-                    .is_some_and(|n| n >= 21)
-                {
-                    u32::from_le_bytes([nwkkey[17], nwkkey[18], nwkkey[19], nwkkey[20]])
-                } else {
-                    0
-                }
-            }
-        };
+        // Load any persisted hot NWK/APS frame counters from NV_ITEM_HOST_FC,
+        // Z-Stack EX_NWK_SEC_MATERIAL_TABLE[0], and legacy NV_NWKKEY[17..21].
+        let (persisted_nwk_fc, fc_aps, fc_io_err) = self.read_persisted_fcs();
+        self.fc_needs_reconcile = fc_io_err;
+        self.snapshot_write_blocked = snapshot_io_err;
 
         // Load active network key sequence number from NV_NWK_ACTIVE_KEY_INFO[0]
         // (falling back to NV_NWKKEY[0]) and nwkUpdateId from NV_NIB[109].
@@ -1824,7 +1789,6 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 Zeroizing::new(self.derive_default_network_key())
             });
 
-        let persisted_nwk_fc = fc_nwk.max(sec_mat_fc);
         let safe_persisted_nwk_fc = if persisted_nwk_fc > 0 {
             persisted_nwk_fc.saturating_add(SNAPSHOT_FC_SAFETY_JUMP)
         } else {
@@ -1879,8 +1843,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 snap.network_key_seq_num = snap.network_key_seq_num.max(network_key_seq_num);
                 snap.outgoing_nwk_fc = snap
                     .outgoing_nwk_fc
-                    .max(fc_nwk)
-                    .max(sec_mat_fc)
+                    .max(persisted_nwk_fc)
                     .max(self.init_nwk_fc);
                 snap.outgoing_aps_fc = snap.outgoing_aps_fc.max(fc_aps).max(self.init_aps_fc);
                 host.restore_snapshot(&snap);
@@ -1890,6 +1853,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                     if dev.short_addr != COORD_SHORT_ADDR && dev.short_addr < 0xFFF8 {
                         self.server
                             .register_device_addr(dev.ieee_addr.to_le_bytes(), dev.short_addr);
+                        self.assoc_device_ieee.insert(dev.short_addr, dev.ieee_addr);
                         let rel = if !dev.is_end_device {
                             0x05
                         } else if dev.rx_on_when_idle {
@@ -2018,6 +1982,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                         host.import_backup_device(short_addr, ext_addr, None);
                         self.server
                             .register_device_addr(ext_addr.to_le_bytes(), short_addr);
+                        self.assoc_device_ieee.insert(short_addr, ext_addr);
                     }
                 }
             }
@@ -2149,6 +2114,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                             if short_addr < 0xFFF8 {
                                 self.server
                                     .register_device_addr(ext_addr.to_le_bytes(), short_addr);
+                                self.assoc_device_ieee.insert(short_addr, ext_addr);
                             }
                         }
                     }
@@ -2251,6 +2217,9 @@ impl<N: NvStore> ZigbeeNcp<N> {
             });
             !members.is_empty()
         });
+        if self.non_ep1_group_members.len() < MAX_GROUPS {
+            self.non_ep1_overflowed = false;
+        }
         for (&group_id, members) in &self.group_members {
             if !members.is_empty() && !self.non_ep1_group_members.contains_key(&group_id) {
                 host.register_group(group_id, members.clone());
@@ -2622,6 +2591,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
             HostEvent::Disassociated { short_addr, .. } => {
                 if let Some(short) = *short_addr {
                     self.server.remove_assoc_short_addr(short);
+                    self.assoc_device_ieee.remove(&short);
                     self.remove_from_all_groups(short);
                 }
             }
@@ -2645,6 +2615,9 @@ impl<N: NvStore> ZigbeeNcp<N> {
     }
 
     pub(crate) fn save_snapshot_now(&mut self, now_us: u64) {
+        if self.snapshot_write_blocked {
+            return;
+        }
         if self
             .snapshot_fail_until_us
             .is_some_and(|until| now_us < until)
@@ -2726,9 +2699,105 @@ impl<N: NvStore> ZigbeeNcp<N> {
         }
     }
 
+    fn read_persisted_fcs(&self) -> (u32, u32, bool) {
+        let nv = self.server.nv();
+        let (fc_nwk, fc_aps, host_fc_err) = match nv.try_len(
+            NV_SYS_ID_INTERNAL,
+            NV_ITEM_HOST_FC,
+            NV_SUB_HOST_FC,
+        ) {
+            Err(()) => (0, 0, true),
+            Ok(None) => (0, 0, false),
+            Ok(Some(8)) => {
+                let mut fc_buf = [0u8; 8];
+                if nv.get_into(
+                    NV_SYS_ID_INTERNAL,
+                    NV_ITEM_HOST_FC,
+                    NV_SUB_HOST_FC,
+                    &mut fc_buf,
+                ) == Some(8)
+                {
+                    (
+                        u32::from_le_bytes([fc_buf[0], fc_buf[1], fc_buf[2], fc_buf[3]]),
+                        u32::from_le_bytes([fc_buf[4], fc_buf[5], fc_buf[6], fc_buf[7]]),
+                        false,
+                    )
+                } else {
+                    (0, 0, true)
+                }
+            }
+            Ok(Some(_)) => (0, 0, false),
+        };
+        let (sec_mat_fc, sec_mat_err) =
+            match nv.try_len(NV_SYS_ID_ZSTACK, EX_NWK_SEC_MATERIAL_TABLE, 0) {
+                Err(()) => (0, true),
+                Ok(None) => (0, false),
+                Ok(Some(len)) if len >= 4 => {
+                    let mut sec_buf = [0u8; 12];
+                    if nv
+                        .get_into(NV_SYS_ID_ZSTACK, EX_NWK_SEC_MATERIAL_TABLE, 0, &mut sec_buf)
+                        .is_some_and(|n| n >= 4)
+                    {
+                        (
+                            u32::from_le_bytes([sec_buf[0], sec_buf[1], sec_buf[2], sec_buf[3]]),
+                            false,
+                        )
+                    } else {
+                        (0, true)
+                    }
+                }
+                Ok(Some(_)) => (0, false),
+            };
+        let (nwk_key_fc, nwk_key_err) =
+            match nv.try_len(NV_SYS_ID_OSAL, NV_NWKKEY, NV_OSAL_SUB_ID) {
+                Err(()) => (0, true),
+                Ok(None) => (0, false),
+                Ok(Some(len)) if len >= 21 => {
+                    let mut nwkkey = Zeroizing::new([0u8; 21]);
+                    if nv
+                        .get_into(NV_SYS_ID_OSAL, NV_NWKKEY, NV_OSAL_SUB_ID, &mut nwkkey[..])
+                        .is_some_and(|n| n >= 21)
+                    {
+                        (
+                            u32::from_le_bytes([nwkkey[17], nwkkey[18], nwkkey[19], nwkkey[20]]),
+                            false,
+                        )
+                    } else {
+                        (0, true)
+                    }
+                }
+                Ok(Some(_)) => (0, false),
+            };
+        (
+            fc_nwk.max(sec_mat_fc.max(nwk_key_fc)),
+            fc_aps,
+            host_fc_err || sec_mat_err || nwk_key_err,
+        )
+    }
+
     fn persist_host_fc_now(&mut self, mirror_sec_material: bool, now_us: u64) -> bool {
         if self.fc_fail_until_us.is_some_and(|until| now_us < until) {
             return false;
+        }
+        if self.fc_needs_reconcile {
+            let (stored_nwk_fc, stored_aps_fc, io_err) = self.read_persisted_fcs();
+            if io_err {
+                self.fc_fail_until_us = Some(now_us.saturating_add(NV_FAIL_BACKOFF_US));
+                return false;
+            }
+            if let Some(host) = self.host.as_mut() {
+                if stored_nwk_fc > 0 {
+                    host.raise_nwk_frame_counter(
+                        stored_nwk_fc.saturating_add(SNAPSHOT_FC_SAFETY_JUMP),
+                    );
+                }
+                if stored_aps_fc > 0 {
+                    host.raise_aps_frame_counter(
+                        stored_aps_fc.saturating_add(SNAPSHOT_FC_SAFETY_JUMP),
+                    );
+                }
+            }
+            self.fc_needs_reconcile = false;
         }
         let Some(host) = self.host.as_ref() else {
             return true;
@@ -2779,7 +2848,8 @@ impl<N: NvStore> ZigbeeNcp<N> {
     fn fc_exceeds_safety_jump(&self) -> bool {
         match self.host.as_ref() {
             Some(host) => {
-                self.persisted_nwk_fc == 0
+                self.fc_needs_reconcile
+                    || self.persisted_nwk_fc == 0
                     || self.persisted_aps_fc == 0
                     || host
                         .nwk_frame_counter()
@@ -2974,6 +3044,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 .is_none_or(|h| h.short_to_ieee(old_short).is_none_or(|e| e == ieee))
             {
                 self.server.remove_assoc_short_addr(old_short);
+                self.assoc_device_ieee.remove(&old_short);
             }
         }
         let host_allows = self
@@ -2987,6 +3058,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
         if host_allows && group_allows {
             self.remove_from_all_groups(short_addr);
             self.server.remove_assoc_short_addr(short_addr);
+            self.assoc_device_ieee.remove(&short_addr);
         }
     }
 
@@ -3006,10 +3078,16 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 .iter()
                 .copied()
                 .find(|&existing| {
-                    keep_short != Some(existing) && host.short_to_ieee(existing).is_none()
+                    keep_short != Some(existing)
+                        && (host.short_to_ieee(existing).is_none()
+                            || self
+                                .assoc_device_ieee
+                                .get(&existing)
+                                .is_some_and(|&prev| host.short_to_ieee(existing) != Some(prev)))
                 })
             {
                 self.server.remove_assoc_short_addr(stale);
+                self.assoc_device_ieee.remove(&stale);
                 if !invalidated.contains(&stale) {
                     invalidated.push(stale);
                 }
@@ -3059,18 +3137,28 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 invalidated.push(short_addr);
             }
         }
+        if self
+            .assoc_device_ieee
+            .get(&short_addr)
+            .is_some_and(|&prev| prev != ieee)
+        {
+            self.server.remove_assoc_short_addr(short_addr);
+            self.assoc_device_ieee.remove(&short_addr);
+        }
         let before_first = self.server.assoc_devices().first().copied();
         self.server.register_device_addr(ext_addr, short_addr);
+        self.assoc_device_ieee.insert(short_addr, ieee);
         if let Some(evicted) = before_first {
-            if evicted != short_addr
-                && !self.server.assoc_devices().contains(&evicted)
-                && self
+            if evicted != short_addr && !self.server.assoc_devices().contains(&evicted) {
+                self.assoc_device_ieee.remove(&evicted);
+                if self
                     .host
                     .as_ref()
                     .is_none_or(|h| h.short_to_ieee(evicted).is_none())
-                && !invalidated.contains(&evicted)
-            {
-                invalidated.push(evicted);
+                    && !invalidated.contains(&evicted)
+                {
+                    invalidated.push(evicted);
+                }
             }
         }
         for stale in invalidated {
@@ -3258,11 +3346,14 @@ fn sync_group_to_host(
 pub(crate) fn register_group_in(
     group_members: &mut BTreeMap<u16, Vec<u16>>,
     non_ep1_group_members: &BTreeMap<u16, Vec<(u16, u8)>>,
+    non_ep1_overflowed: bool,
     host: Option<&mut ZigbeeHost>,
     group_id: u16,
     members: impl IntoIterator<Item = u16>,
 ) {
-    if !group_members.contains_key(&group_id) && group_members.len() >= MAX_GROUPS {
+    if !group_members.contains_key(&group_id)
+        && (non_ep1_overflowed || group_members.len() >= MAX_GROUPS)
+    {
         return;
     }
     let entry = group_members.entry(group_id).or_default();
@@ -3281,6 +3372,7 @@ pub(crate) fn register_group_in(
 pub(crate) fn register_group_member_ep_in(
     group_members: &mut BTreeMap<u16, Vec<u16>>,
     non_ep1_group_members: &mut BTreeMap<u16, Vec<(u16, u8)>>,
+    non_ep1_overflowed: &mut bool,
     host: Option<&mut ZigbeeHost>,
     group_id: u16,
     member: u16,
@@ -3299,6 +3391,7 @@ pub(crate) fn register_group_member_ep_in(
         register_group_in(
             group_members,
             non_ep1_group_members,
+            *non_ep1_overflowed,
             host,
             group_id,
             [member],
@@ -3306,6 +3399,7 @@ pub(crate) fn register_group_member_ep_in(
         return;
     }
     if !non_ep1_group_members.contains_key(&group_id) && non_ep1_group_members.len() >= MAX_GROUPS {
+        *non_ep1_overflowed = true;
         group_members.remove(&group_id);
         if let Some(h) = host {
             h.register_group(group_id, core::iter::empty());

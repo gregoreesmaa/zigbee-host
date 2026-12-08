@@ -287,11 +287,16 @@ fn dd4_1_short_reuse_prunes_stale_group_and_leave_preserves_new_owner() {
     assert!(ncp.server().assoc_devices().contains(&reused_short));
     assert!(ncp.host().unwrap().is_in_registered_group(reused_short));
 
-    // Rebind 0x3344 to B in the host directly (simulating short reuse before group refresh),
-    // then trigger A leaving via NWK Leave command!
+    // Rebind 0x3344 to B via Device_annce (registering B as the new owner in assoc_devices and
+    // pruning A's stale group membership), then trigger A leaving via NWK Leave command!
     ncp.host_mut()
         .unwrap()
         .import_backup_device(reused_short, ieee_b, Some([0xBB; 16]));
+    let _ = ncp.feed_spinel_frame(
+        &build_device_annce_spinel(reused_short, ieee_b, 2, 1),
+        15_000,
+    );
+    let _ = ncp.drain_znp_tx();
     let leave_cmd = build_leave_cmd(&LeaveCmd {
         rejoin: false,
         request: false,

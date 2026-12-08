@@ -653,6 +653,7 @@ fn b5_lost_child_ic_sed_poll_alias_bcast_src_ieee_leave_rejoin_and_rrep_drop() {
     let child_ieee = 0x0015_8D00_C101_0001u64;
     let router_short = 0x2099u16;
     let router_ieee = 0x0015_8D00_C099_0099u64;
+    host.import_backup_device(router_short, router_ieee, None);
     host.import_backup_device(child_short, child_ieee, None);
     assert!(host.mark_backup_end_device(child_short, false));
     assert!(host.neighbors().get(child_short).is_some());

@@ -436,7 +436,13 @@ impl ZigbeeHost {
                     .is_some_and(|&ts| now_us.saturating_sub(ts) <= PENDING_REJOIN_SLEEPY_TTL_US)
                     || self
                         .ieee_to_short(device_ieee)
-                        .is_some_and(|s| self.is_sleepy_direct_neighbor(s));
+                        .is_some_and(|s| self.is_sleepy_direct_neighbor(s))
+                    || self.pending_join_timeouts.get(&device_ieee).is_some_and(|p| {
+                        p.parent_short == COORDINATOR_SHORT_ADDR
+                            && p.is_direct_end_device
+                            && !p.rx_on_when_idle
+                            && now_us < p.deadline_us
+                    });
                 let mut queue_emptied = false;
                 let mut more_pending = false;
                 let mut direct_followup: Vec<Vec<u8>> = Vec::new();

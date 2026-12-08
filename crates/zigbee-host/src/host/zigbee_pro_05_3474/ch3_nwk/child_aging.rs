@@ -461,7 +461,7 @@ impl ZigbeeHost {
                 );
             }
         }
-        if req.requested_timeout <= 14 && !self.end_device_children.contains(&ieee) {
+        if !self.end_device_children.contains(&ieee) {
             // 05-3474-23 R23.1 §3.6.10.2 step 2: silently drop if device is not a child.
             return Ok(());
         }
@@ -489,7 +489,11 @@ impl ZigbeeHost {
             Addr::Short(s) => s,
             _ => src_addr,
         };
-        if mac_dst != COORDINATOR_SHORT_ADDR && mac_dst < 0xFFF8 {
+        if mac_dst != COORDINATOR_SHORT_ADDR
+            && mac_dst < 0xFFF8
+            && (self.is_sleepy_reply_target(src_addr, now_us)
+                || self.immediate_tx.len() < crate::host::MAX_IMMEDIATE_TX.saturating_sub(8))
+        {
             if let Ok(frame) = self.build_encrypted_nwk_command_spinel_with_options(
                 src_addr,
                 mac_dst,
@@ -548,7 +552,11 @@ impl ZigbeeHost {
             Addr::Short(s) => s,
             _ => src_addr,
         };
-        if mac_dst != COORDINATOR_SHORT_ADDR && mac_dst < 0xFFF8 {
+        if mac_dst != COORDINATOR_SHORT_ADDR
+            && mac_dst < 0xFFF8
+            && (self.is_sleepy_reply_target(src_addr, now_us)
+                || self.immediate_tx.len() < crate::host::MAX_IMMEDIATE_TX.saturating_sub(8))
+        {
             if let Ok(frame) = self.build_encrypted_nwk_command_spinel_with_options(
                 src_addr,
                 mac_dst,

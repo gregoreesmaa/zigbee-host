@@ -464,7 +464,13 @@ impl ZigbeeHost {
             }
         }
 
+        self.current_rx_mac_src_ok = !matches!(
+            mac.prefix.src_addr,
+            Addr::Short(s) if self.short_to_ieee.get(&s).is_some_and(|&e| e != auth_src_ieee)
+        );
+
         if allow_nwk_side_effects
+            && self.current_rx_mac_src_ok
             && src_addr != COORDINATOR_SHORT_ADDR
             && src_addr < 0xFFF8
             && mac.prefix.src_addr == Addr::Short(src_addr)
@@ -486,11 +492,6 @@ impl ZigbeeHost {
                 rx_lqi.map(|l| (lqi_to_link_cost(l), l)),
             );
         }
-
-        self.current_rx_mac_src_ok = !matches!(
-            mac.prefix.src_addr,
-            Addr::Short(s) if self.short_to_ieee.get(&s).is_some_and(|&e| e != auth_src_ieee)
-        );
 
         if !nwk_header.frame_ctrl.multicast
             && nwk_header.dst_addr != COORDINATOR_SHORT_ADDR
@@ -601,7 +602,8 @@ impl ZigbeeHost {
                     // Zigbee PRO `05-3474-23` §3.6.2.3: if a valid NWK frame arrives from a former
                     // direct `EndDevice` child via a different MAC router (`mac_src != src_addr`),
                     // evict the stale direct child so fallback source routing seeds `&[mac_src]`.
-                    if !nwk_src_ieee_mismatch
+                    if self.current_rx_mac_src_ok
+                        && !nwk_src_ieee_mismatch
                         && nwk_header.dst_addr == COORDINATOR_SHORT_ADDR
                         && !nwk_header.frame_ctrl.multicast
                         && mac_src != src_addr
@@ -639,6 +641,9 @@ impl ZigbeeHost {
                         if mac_src != src_addr
                             && mac_src != COORDINATOR_SHORT_ADDR
                             && mac_src < 0xFFF8
+                            && self.short_to_ieee.get(&mac_src) == Some(&auth_src_ieee)
+                            && (self.is_permit_join_open(now_us)
+                                || self.short_to_ieee.contains_key(&src_addr))
                         {
                             if self
                                 .neighbors
@@ -877,6 +882,11 @@ impl ZigbeeHost {
                 } else {
                     nwk_payload
                 };
+                if !self.is_sleepy_reply_target(mac_dst, now_us)
+                    && self.immediate_tx.len() >= crate::host::MAX_IMMEDIATE_TX.saturating_sub(8)
+                {
+                    return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
+                }
                 let nwk_fc = self.alloc_nwk_frame_counter()?;
                 let mut fwd_fcf = nwk_header.frame_ctrl;
                 fwd_fcf.end_device_initiator = false;
@@ -1843,11 +1853,30 @@ impl ZigbeeHost {
         aps_payload: &[u8],
         out: &mut [u8],
     ) -> Result<usize, HostError> {
-        self.build_encrypted_nwk_data_spinel_with_ieee_into(
+        self.build_encrypted_nwk_data_spinel_with_ieee_inner(
             nwk_dst,
             None,
             None,
             is_unicast,
+            false,
+            aps_payload,
+            out,
+        )
+    }
+
+    pub(in crate::host) fn build_encrypted_nwk_data_spinel_direct_into(
+        &mut self,
+        nwk_dst: u16,
+        is_unicast: bool,
+        aps_payload: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, HostError> {
+        self.build_encrypted_nwk_data_spinel_with_ieee_inner(
+            nwk_dst,
+            None,
+            None,
+            is_unicast,
+            true,
             aps_payload,
             out,
         )
@@ -1876,19 +1905,20 @@ impl ZigbeeHost {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(in crate::host) fn build_encrypted_nwk_data_spinel_with_ieee_into(
+    fn build_encrypted_nwk_data_spinel_with_ieee_inner(
         &mut self,
         nwk_dst: u16,
         dst_ieee: Option<u64>,
         src_ieee: Option<u64>,
         is_unicast: bool,
+        force_direct: bool,
         aps_payload: &[u8],
         out: &mut [u8],
     ) -> Result<usize, HostError> {
         let nwk_seq = self.alloc_nwk_seq();
         let nwk_fc = self.alloc_nwk_frame_counter()?;
 
-        let sr_relays = if is_unicast && !self.should_skip_source_route(nwk_dst) {
+        let sr_relays = if is_unicast && !force_direct && !self.should_skip_source_route(nwk_dst) {
             self.source_routes.get_relays(nwk_dst)
         } else {
             None

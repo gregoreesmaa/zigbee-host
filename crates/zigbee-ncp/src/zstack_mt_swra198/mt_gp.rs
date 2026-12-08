@@ -230,13 +230,28 @@ impl<N: NvStore> ZigbeeNcp<N> {
                     u32::from_le_bytes([payload[34], payload[35], payload[36], payload[37]]);
                 if gpd_sec_fc != u32::MAX {
                     let (app_id, dev_id, ep) = key_id.to_app_device_and_ep();
+                    let is_individual = has_key
+                        || lookup_gp_key(
+                            &self.gp_keys,
+                            app_id,
+                            (app_id == GpAppId::SrcId).then_some(dev_id as u32),
+                            (app_id == GpAppId::Ieee).then_some(dev_id),
+                            (app_id == GpAppId::Ieee).then_some(ep),
+                        )
+                        .is_some();
                     let prev = self
                         .gp_replay
                         .as_deref()
                         .and_then(|r| r.get_last_fc_ep(app_id, dev_id, ep));
                     self.gp_replay
                         .get_or_insert_with(|| Box::new(GpReplayTable::new()))
-                        .seed_last_fc_ep_with_key_type(app_id, dev_id, ep, gpd_sec_fc, has_key);
+                        .seed_last_fc_ep_with_key_type(
+                            app_id,
+                            dev_id,
+                            ep,
+                            gpd_sec_fc,
+                            is_individual,
+                        );
                     let after = self
                         .gp_replay
                         .as_deref()
@@ -360,6 +375,20 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 (gp.command_id, gp.command_payload, false, None)
             }
             GpSecurityLevel::Full4ByteFc4ByteMic | GpSecurityLevel::Encrypted4ByteFc4ByteMic => {
+                let is_wildcard_ieee_ep =
+                    gp.app_id == GpAppId::Ieee && matches!(gp.endpoint, Some(0x00 | 0xFF));
+                let has_wildcard_ieee_key = is_wildcard_ieee_ep
+                    && gp.src_ieee.is_some_and(|dev_ieee| {
+                        self.gp_keys.iter().any(|k| {
+                            matches!(
+                                k.id,
+                                GpKeyId::Ieee {
+                                    ieee,
+                                    endpoint: 0x00 | 0xFF
+                                } if ieee == dev_ieee
+                            )
+                        })
+                    });
                 let explicit_entry = lookup_gp_key(
                     &self.gp_keys,
                     gp.app_id,
@@ -367,8 +396,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                     gp.src_ieee,
                     gp.endpoint,
                 );
-                let is_wildcard_ieee_with_provisioned_key = gp.app_id == GpAppId::Ieee
-                    && matches!(gp.endpoint, Some(0x00 | 0xFF))
+                let is_wildcard_ieee_with_provisioned_key = is_wildcard_ieee_ep
                     && gp.src_ieee.is_some_and(|dev_ieee| {
                         self.gp_keys
                             .iter()
@@ -396,12 +424,29 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 } else {
                     None
                 };
-                if let Some((plain_len, kt)) = explicit_entry.as_ref().and_then(|(key, kt)| {
-                    decrypt_gp_frame_into(gp_mpdu, &gp, key, &mut plain_buf[..])
-                        .ok()
-                        .filter(|&len| len > 0)
-                        .map(|len| (len, *kt))
-                }) {
+                let explicit_decrypted = if is_wildcard_ieee_ep && !has_wildcard_ieee_key {
+                    gp.src_ieee.and_then(|dev_ieee| {
+                        self.gp_keys
+                            .iter()
+                            .filter(|e| {
+                                matches!(e.id, GpKeyId::Ieee { ieee, .. } if ieee == dev_ieee)
+                            })
+                            .find_map(|e| {
+                                decrypt_gp_frame_into(gp_mpdu, &gp, &e.key, &mut plain_buf[..])
+                                    .ok()
+                                    .filter(|&len| len > 0)
+                                    .map(|len| (len, e.sec_key_type))
+                            })
+                    })
+                } else {
+                    explicit_entry.as_ref().and_then(|(key, kt)| {
+                        decrypt_gp_frame_into(gp_mpdu, &gp, key, &mut plain_buf[..])
+                            .ok()
+                            .filter(|&len| len > 0)
+                            .map(|len| (len, *kt))
+                    })
+                };
+                if let Some((plain_len, kt)) = explicit_decrypted {
                     verified_for_replay = Some(true);
                     matched_sec_key_type = Some(kt);
                     (plain_buf[0], &plain_buf[1..plain_len], false, None)
@@ -847,12 +892,21 @@ pub(crate) fn sniff_zcl_gp_pairing(
         if let Some(fc) = gpd_sec_fc {
             if fc != u32::MAX {
                 let (gp_app_id, dev_id, ep) = key_id.to_app_device_and_ep();
+                let is_individual = has_key
+                    || lookup_gp_key(
+                        gp_keys,
+                        gp_app_id,
+                        (gp_app_id == GpAppId::SrcId).then_some(dev_id as u32),
+                        (gp_app_id == GpAppId::Ieee).then_some(dev_id),
+                        (gp_app_id == GpAppId::Ieee).then_some(ep),
+                    )
+                    .is_some();
                 let prev = gp_replay
                     .as_deref()
                     .and_then(|r| r.get_last_fc_ep(gp_app_id, dev_id, ep));
                 gp_replay
                     .get_or_insert_with(|| Box::new(GpReplayTable::new()))
-                    .seed_last_fc_ep_with_key_type(gp_app_id, dev_id, ep, fc, has_key);
+                    .seed_last_fc_ep_with_key_type(gp_app_id, dev_id, ep, fc, is_individual);
                 let after = gp_replay
                     .as_deref()
                     .and_then(|r| r.get_last_fc_ep(gp_app_id, dev_id, ep));

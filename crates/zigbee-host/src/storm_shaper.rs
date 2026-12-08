@@ -1437,12 +1437,19 @@ impl StormShaper {
             if !is_target {
                 continue;
             }
-            let (cbit, is_coalesceable, is_mutating_onoff_level, matches_pred) = {
+            let (cbit, is_coalesceable, is_mutating_onoff_level, is_cluster_specific, matches_pred) = {
                 let tx = &unicast_queue[idx];
                 let coal = Self::is_coalesceable_actuator_zcl(tx.cluster_id, &tx.payload);
                 let mut_ol =
                     Self::is_state_mutating_on_off_or_level(tx.cluster_id, tx.dst_ep, &tx.payload);
-                (cluster_bit(tx.cluster_id), coal, mut_ol, coal && pred(tx))
+                let cluster_specific = tx.payload.len() >= 3 && (tx.payload[0] & 0x03) == 0x01;
+                (
+                    cluster_bit(tx.cluster_id),
+                    coal,
+                    mut_ol,
+                    cluster_specific,
+                    coal && pred(tx),
+                )
             };
             if matches_pred && (blocked_clusters & cbit) == 0 {
                 if let Some(removed) = unicast_queue.remove(idx) {
@@ -1466,7 +1473,7 @@ impl StormShaper {
                         blocked_clusters |= cbit;
                     }
                 }
-                if (cbit & ((1 << 1) | (1 << 2))) != 0 {
+                if (cbit & ((1 << 1) | (1 << 2))) != 0 && is_cluster_specific {
                     blocked_clusters |= 1 << 0;
                 }
             }

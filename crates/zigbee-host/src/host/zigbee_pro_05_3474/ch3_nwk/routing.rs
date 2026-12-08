@@ -450,6 +450,23 @@ impl ZigbeeHost {
                     _ => src_addr,
                 };
                 if mac_dst != COORDINATOR_SHORT_ADDR && mac_dst < 0xFFF8 {
+                    const ROUTE_REPLY_WINDOW_US: u64 = 1_000_000;
+                    const ROUTE_REPLY_MAX_PER_SEC: u8 = 16;
+                    if !self.is_sleepy_reply_target(mac_dst, now_us)
+                        && self.immediate_tx.len()
+                            >= crate::host::MAX_IMMEDIATE_TX.saturating_sub(8)
+                    {
+                        return Ok(());
+                    }
+                    if now_us.saturating_sub(self.route_reply_window_start_us)
+                        >= ROUTE_REPLY_WINDOW_US
+                    {
+                        self.route_reply_window_start_us = now_us;
+                        self.route_reply_window_count = 0;
+                    }
+                    if self.route_reply_window_count >= ROUTE_REPLY_MAX_PER_SEC {
+                        return Ok(());
+                    }
                     let dst_ieee = self
                         .short_to_ieee
                         .get(&mac_dst)
@@ -463,6 +480,8 @@ impl ZigbeeHost {
                         30,
                         &reply_bytes,
                     ) {
+                        self.route_reply_window_count =
+                            self.route_reply_window_count.saturating_add(1);
                         self.enqueue_reply_spinel(mac_dst, frame, now_us);
                     }
                 }

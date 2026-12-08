@@ -800,10 +800,11 @@ fn nwk_end_device_timeout_req_rsp_valid_indices_0_to_14_and_invalid_15() {
     assert_eq!(rsp_inv.status, ED_TIMEOUT_STATUS_INCORRECT_VALUE);
     assert_eq!(rsp_inv.parent_info, 0);
 
-    // Invalid index 15 on a fresh bound device leaves its stored timeout as None.
+    // Invalid index 15 on a fresh child without an established timeout leaves its stored timeout as None.
     let fresh_short = 0x5101;
     let fresh_ieee = 0x0015_8D00_3333_0002;
     host.import_backup_device(fresh_short, fresh_ieee, None);
+    host.mark_backup_end_device(fresh_short, true);
     let rx_fresh_inv = build_secured_nwk_spinel(
         fresh_short,
         fresh_short,

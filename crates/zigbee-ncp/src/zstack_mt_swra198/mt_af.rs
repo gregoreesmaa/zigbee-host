@@ -184,6 +184,7 @@ pub(crate) fn handle_send_af_data(
     host: Option<&mut ZigbeeHost>,
     group_members: &mut BTreeMap<u16, Vec<u16>>,
     non_ep1_group_members: &mut BTreeMap<u16, Vec<(u16, u8)>>,
+    non_ep1_overflowed: &mut bool,
     gp_keys: &mut Vec<GpKeyEntry>,
     gp_replay: &mut Option<Box<GpReplayTable>>,
     gp_commissioning_until_us: &mut Option<u64>,
@@ -452,6 +453,7 @@ pub(crate) fn handle_send_af_data(
                         register_group_member_ep_in(
                             group_members,
                             non_ep1_group_members,
+                            non_ep1_overflowed,
                             Some(host),
                             group_id,
                             dst_short,

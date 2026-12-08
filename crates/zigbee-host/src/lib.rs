@@ -9731,8 +9731,9 @@ mod tests {
                 | ED_TIMEOUT_PARENT_END_DEVICE_TIMEOUT_REQ_KEEPALIVE
         );
 
-        // Invalid timeout index 15 -> INCORRECT_VALUE, parent_info = 0
+        // Invalid timeout index 15 -> INCORRECT_VALUE, parent_info = 0 (must be an existing child)
         host.import_backup_device(0x2223, DEVICE_IEEE + 1, None);
+        host.mark_backup_end_device(0x2223, true);
         let bad_req = build_end_device_timeout_req_cmd(&EndDeviceTimeoutReqCmd {
             requested_timeout: 15,
             end_device_config: 0x00,
@@ -9956,6 +9957,8 @@ mod tests {
         let sp_len = encode_spinel_frame(&sp, &mut raw).unwrap();
         raw.truncate(sp_len);
 
+        host.import_backup_device(relay_short, relay_ieee, None);
+        host.import_backup_device(leaf_short, leaf_ieee, None);
         host.handle_spinel_rx(&raw, 1_000).unwrap();
         assert_eq!(
             host.source_routes().get_relays(leaf_short),
@@ -16601,6 +16604,8 @@ mod tests {
         let remote_ieee = 0x0015_8D00_8001_0002u64;
         let direct_short = 0x4001u16;
         let direct_ieee = 0x0015_8D00_8001_0003u64;
+        host.import_backup_device(relay_short, relay_ieee, None);
+        host.import_backup_device(remote_short, remote_ieee, None);
 
         let build_relayed_rx = |nwk_dst: u16, nwk_src: u16, nwk_src_ieee: u64, fc: u32| {
             let mut nwk_fcf = NwkFrameControl::data_secured();
