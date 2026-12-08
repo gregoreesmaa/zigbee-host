@@ -845,7 +845,7 @@ fn a2_zdo_server_handlers_addr_req_match_desc_lqi_rtg_and_parent_annce() {
     let rsp = AddrRsp::parse(&body).unwrap();
     assert_eq!(rsp.status, ZDO_STATUS_DEVICE_NOT_FOUND);
     assert_eq!(rsp.nwk_addr, 0xFFFF);
-    assert_eq!(rsp.ieee_addr, u64::MAX);
+    assert_eq!(rsp.ieee_addr, router_ieee);
 
     // Unicast IEEE_addr_req with invalid request_type=0x02 -> INV_REQUESTTYPE
     let (_, tx) = send_zdo(
@@ -864,8 +864,8 @@ fn a2_zdo_server_handlers_addr_req_match_desc_lqi_rtg_and_parent_annce() {
     assert_eq!(aps.cluster_id, Some(ZDO_IEEE_ADDR_RSP));
     let rsp = AddrRsp::parse(&body).unwrap();
     assert_eq!(rsp.status, ZDO_STATUS_INV_REQUESTTYPE);
-    assert_eq!(rsp.nwk_addr, 0xFFFF);
-    assert_eq!(rsp.ieee_addr, u64::MAX);
+    assert_eq!(rsp.nwk_addr, COORD_SHORT);
+    assert_eq!(rsp.ieee_addr, COORD_IEEE);
 
     // Broadcast IEEE_addr_req with invalid request_type=0x02 -> discarded (no ZDO reply)
     let (ev, _) = send_zdo(

@@ -559,15 +559,12 @@ fn spec_4_4_9_2_update_device_from_well_known_key_router_accepted() {
         4,
         &aps4,
     );
+    // S11-5: Well-known-key router CANNOT evict a TCLK-provisioned device via Update-Device(DeviceLeft).
     assert_eq!(
-        host.handle_spinel_rx(&rx4, 4_000).unwrap(),
-        HostEvent::DeviceLeft {
-            short_addr: tclk_child_short,
-            ieee: tclk_child_ieee,
-            rejoin: false,
-        }
+        host.handle_spinel_rx(&rx4, 4_000),
+        Err(HostError::ApsZcl(ApsZclError::SecurityNotEnabled))
     );
-    assert_eq!(host.short_to_ieee(tclk_child_short), None);
+    assert_eq!(host.short_to_ieee(tclk_child_short), Some(tclk_child_ieee));
 }
 
 /// `05-3474-23` §4.7.3 Table 4-42 (pp. 511–512) & §4.7.3.2 (p. 516):
@@ -1471,10 +1468,10 @@ fn r1_a7_7_spoofed_verify_key_routes_confirm_key_to_originator_ieee() {
     let mac = parse_frame(&tx_psdus[0]).unwrap();
     let nwk = decrypt_nwk_frame(mac.payload, &TEST_NWK_KEY, None).unwrap();
     assert_eq!(
-        nwk.header.dst_ieee,
-        Some(attacker_ieee),
-        "A7 #7: Confirm-Key(SECURITY_FAIL) NWK dst_ieee must be aps_originator_ieee, not spoofed verify.src_ieee"
+        nwk.header.dst_ieee, None,
+        "Confirm-Key omits NWK dst_ieee (routed via unicast nwk_dst to aps_originator)"
     );
+    assert_eq!(nwk.header.dst_addr, attacker_short);
     let (confirm_aps, confirm_hdr_len) = ApsHeader::parse(&nwk.payload).unwrap();
     assert!(!confirm_aps.security);
     let confirm = ConfirmKeyCommand::parse(&nwk.payload[confirm_hdr_len..]).unwrap();

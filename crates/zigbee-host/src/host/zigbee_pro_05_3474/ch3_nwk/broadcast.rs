@@ -7,7 +7,7 @@
 
 use alloc::vec::Vec;
 
-use ieee802154_core::frame::MAX_PSDU_LEN;
+use ieee802154_core::frame::{Addr, MAX_PSDU_LEN};
 
 use crate::aps_zcl::{
     build_zdo_mgmt_permit_joining_req, ApsDeliveryMode, ApsHeader,
@@ -17,9 +17,9 @@ use crate::host::{
     HostError, ZigbeeHost, COORDINATOR_SHORT_ADDR, MAC_BROADCAST_ADDR, MAX_INDIRECT_TX_DEVICES,
 };
 use crate::nwk::{
-    encrypt_nwk_frame_into, NwkAuxSecHeader, NwkDiscoverRoute, NwkFrameControl, NwkHeader,
-    NWK_BROADCAST_ALL, NWK_BROADCAST_ROUTERS, NWK_BROADCAST_RX_ON_IDLE, NWK_CMD_LINK_STATUS,
-    NWK_CMD_ROUTE_REQUEST,
+    encrypt_nwk_frame_into, DeviceType, NwkAuxSecHeader, NwkDiscoverRoute, NwkFrameControl,
+    NwkHeader, NWK_BROADCAST_ALL, NWK_BROADCAST_ROUTERS, NWK_BROADCAST_RX_ON_IDLE,
+    NWK_CMD_LINK_STATUS, NWK_CMD_ROUTE_REQUEST,
 };
 use crate::storm_shaper::{BroadcastTx, BTT_WINDOW_US};
 
@@ -154,6 +154,22 @@ impl ZigbeeHost {
         }
     }
 
+    pub(in crate::host) fn collect_expected_passive_ack_relayers(
+        &self,
+        exclude_short: Option<u16>,
+    ) -> Vec<u16> {
+        self.neighbors
+            .iter()
+            .filter(|n| {
+                n.device_type == DeviceType::Router
+                    && n.short_addr != COORDINATOR_SHORT_ADDR
+                    && n.short_addr < 0xFFF8
+                    && Some(n.short_addr) != exclude_short
+            })
+            .map(|n| n.short_addr)
+            .collect()
+    }
+
     /// Process an incoming NWK broadcast (`0xFFFF`, `0xFFFD`, `0xFFFC`) against the 9 s incoming
     /// BTT, relaying once with `radius - 1` when `radius > 1` and buffering `0xFFFF` for direct
     /// sleepy children (`05-3474-23` §3.6.6 pp. 392–395 & §3.3.1.1.8 p. 291).
@@ -163,6 +179,7 @@ impl ZigbeeHost {
     pub(in crate::host) fn handle_incoming_broadcast(
         &mut self,
         nwk_header: &NwkHeader,
+        mac_src: Addr,
         nwk_payload: &[u8],
         now_us: u64,
     ) -> Result<bool, HostError> {
@@ -203,6 +220,11 @@ impl ZigbeeHost {
                     ^ (now_us & 0xFFFF))
                     .wrapping_mul(2_654_435_761))
                     % 64_001;
+                let exclude_mac_src = match mac_src {
+                    Addr::Short(s) => Some(s),
+                    Addr::Extended(e) => self.ieee_to_short(e),
+                    Addr::None => None,
+                };
                 if self.delayed_broadcast_relays.len() >= crate::storm_shaper::BTT_MAX_ACTIVE {
                     self.delayed_broadcast_relays.remove(0);
                 }
@@ -212,6 +234,8 @@ impl ZigbeeHost {
                         nwk_seq: nwk_header.seq_num,
                         frame,
                         due_us: now_us.saturating_add(jitter_us),
+                        passive_ack: relay_hdr.radius > 1,
+                        exclude_mac_src,
                     });
             }
             if nwk_header.dst_addr == NWK_BROADCAST_ALL {
@@ -287,25 +311,41 @@ impl ZigbeeHost {
             && nwk_hdr.radius > 1
             && !is_dedicated_nwk_cmd
         {
-            if self.pending_passive_acks.len() >= crate::storm_shaper::BTT_MAX_ACTIVE {
-                self.pending_passive_acks.remove(0);
+            let expected_relayers = self.collect_expected_passive_ack_relayers(None);
+            if !expected_relayers.is_empty() {
+                if self.pending_passive_acks.len() >= crate::storm_shaper::BTT_MAX_ACTIVE {
+                    self.pending_passive_acks.remove(0);
+                }
+                self.pending_passive_acks
+                    .push(crate::host::PendingBroadcastPassiveAck {
+                        src_addr: COORDINATOR_SHORT_ADDR,
+                        nwk_seq: nwk_hdr.seq_num,
+                        frame: out[..spinel_len].to_vec(),
+                        expected_relayers,
+                        retries_left: self.config.passive_ack_retries,
+                        next_retry_us: now_us
+                            .saturating_add(crate::nwk::NWK_PASSIVE_ACK_TIMEOUT_US),
+                    });
             }
-            self.pending_passive_acks
-                .push(crate::host::PendingBroadcastPassiveAck {
-                    src_addr: COORDINATOR_SHORT_ADDR,
-                    nwk_seq: nwk_hdr.seq_num,
-                    frame: out[..spinel_len].to_vec(),
-                    retries_left: self.config.passive_ack_retries,
-                    next_retry_us: now_us.saturating_add(crate::nwk::NWK_PASSIVE_ACK_TIMEOUT_US),
-                });
         }
         Ok(spinel_len)
     }
 
-    /// Cancel any pending §3.6.6 passive-ACK retries for `(src_addr, nwk_seq)`
-    /// when a neighbor router's rebroadcast is overheard.
-    pub(in crate::host) fn cancel_broadcast_passive_ack(&mut self, src_addr: u16, nwk_seq: u8) {
-        self.pending_passive_acks
-            .retain(|p| !(p.src_addr == src_addr && p.nwk_seq == nwk_seq));
+    /// Record an overheard neighbor router rebroadcast for `(src_addr, nwk_seq)` and cancel
+    /// pending §3.6.6 passive-ACK retries once all expected router neighbors have rebroadcast.
+    pub(in crate::host) fn cancel_broadcast_passive_ack(
+        &mut self,
+        src_addr: u16,
+        nwk_seq: u8,
+        relayer_short: u16,
+    ) {
+        self.pending_passive_acks.retain_mut(|p| {
+            if p.src_addr == src_addr && p.nwk_seq == nwk_seq {
+                p.expected_relayers.retain(|&s| s != relayer_short);
+                !p.expected_relayers.is_empty()
+            } else {
+                true
+            }
+        });
     }
 }

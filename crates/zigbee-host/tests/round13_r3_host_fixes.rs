@@ -1432,14 +1432,14 @@ fn test_confirm_key_retry_and_cancel_on_ack() {
 
     // Before 800 ms: no retry yet.
     assert!(host.tick(t0 + 799_999).is_empty());
-    // At +800 ms: retry #1.
+    // At +800 ms: retry #1 rebuilds outer NWK+MAC with fresh NWK FC while preserving APS payload.
     let r1 = host.tick(t0 + 800_000);
     assert_eq!(r1.len(), 1);
-    assert_eq!(r1[0], initial[0]);
-    // At +1600 ms: retry #2.
+    assert_ne!(r1[0], initial[0]);
+    // At +1600 ms: retry #2 rebuilds outer NWK+MAC with fresh NWK FC.
     let r2 = host.tick(t0 + 1_600_000);
     assert_eq!(r2.len(), 1);
-    assert_eq!(r2[0], initial[0]);
+    assert_ne!(r2[0], r1[0]);
     // At +2400 ms: retries exhausted (bounded at 2).
     assert!(host.tick(t0 + 2_400_000).is_empty());
 

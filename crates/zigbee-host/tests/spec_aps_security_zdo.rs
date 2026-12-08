@@ -998,7 +998,7 @@ fn coordinator_zdo_auto_responses_nwk_ieee_power_simple_and_mgmt_lqi_clamp() {
     .expect("NWK_addr_rsp router neighbor miss");
     assert_eq!(nwk_dev_rsp.status, ZDO_STATUS_DEVICE_NOT_FOUND);
     assert_eq!(nwk_dev_rsp.nwk_addr, 0xFFFF);
-    assert_eq!(nwk_dev_rsp.ieee_addr, u64::MAX);
+    assert_eq!(nwk_dev_rsp.ieee_addr, known_neighbor_ieee);
 
     // 4.2 IEEE_addr_req (0x0001) for coordinator and for a router neighbor (not proxy-answered)
     let ieee_coord_rsp = AddrRsp::parse(&send_zdo(
@@ -1034,7 +1034,7 @@ fn coordinator_zdo_auto_responses_nwk_ieee_power_simple_and_mgmt_lqi_clamp() {
     .expect("IEEE_addr_rsp router neighbor miss");
     assert_eq!(ieee_dev_rsp.status, ZDO_STATUS_DEVICE_NOT_FOUND);
     assert_eq!(ieee_dev_rsp.ieee_addr, u64::MAX);
-    assert_eq!(ieee_dev_rsp.nwk_addr, 0xFFFF);
+    assert_eq!(ieee_dev_rsp.nwk_addr, 0x1005);
 
     // 4.3 Power_Desc_req (0x0003)
     let power_rsp = PowerDescRsp::parse(&send_zdo(
@@ -1267,8 +1267,8 @@ fn snapshot_tlv_rejects_every_truncation_and_corruption_mode() {
         assert_eq!(decode_snapshot(&bad), Err(NvError::BackendError));
     }
 
-    // 3. Unsupported versions (0 and 2)
-    for bad_ver in [0u16, 2u16, u16::MAX] {
+    // 3. Unsupported versions (0 and 3)
+    for bad_ver in [0u16, 3u16, u16::MAX] {
         let mut bad = blob.clone();
         bad[4..6].copy_from_slice(&bad_ver.to_le_bytes());
         assert_eq!(decode_snapshot(&bad), Err(NvError::BackendError));
@@ -1452,14 +1452,12 @@ fn bdb_tclk_retries_not_suppressed_by_aps_dup_table_and_recorded_in_diag() {
     assert_eq!(vtx2.len(), 2);
     let (confirm_nwk_hdr, confirm_payload) = decode_outgoing_nwk(&vtx2[1]);
     assert_eq!(
-        confirm_nwk_hdr.src_ieee,
-        Some(COORD_IEEE),
-        "Confirm-Key must include NWK src_ieee so multi-hop joiners can verify Trust Center origin"
+        confirm_nwk_hdr.src_ieee, None,
+        "Confirm-Key omits NWK src_ieee (matches Transport-Key(TCLK) and zigbee-on-host)"
     );
     assert_eq!(
-        confirm_nwk_hdr.dst_ieee,
-        Some(dev_ieee),
-        "Confirm-Key must include NWK dst_ieee"
+        confirm_nwk_hdr.dst_ieee, None,
+        "Confirm-Key omits NWK dst_ieee"
     );
     let (confirm_aps, confirm_hdr_len) = ApsHeader::parse(&confirm_payload).expect("confirm hdr");
     assert!(confirm_aps.security);

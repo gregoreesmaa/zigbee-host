@@ -391,7 +391,8 @@ fn tc_rejoin_reanchors_nwk_frame_counter_within_30s_window() {
     host.handle_spinel_rx(&rejoin_rx, 3_000_000).unwrap();
     let _ = host.tick(3_000_000);
 
-    // Next CCM*-authenticated NWK frame with FC = 1 within 30 s re-anchors incoming_nwk_fc = 1!
+    // S11-2: Arbitrary NWK-only Data/ZCL frame with low FC = 1 MUST be rejected (cannot
+    // re-anchor incoming_nwk_fc without proving key possession via APS-secured cmd or Verify-Key).
     let rx1_after = build_secured_nwk_rx(
         sed_short,
         sed_short,
@@ -405,18 +406,12 @@ fn tc_rejoin_reanchors_nwk_frame_counter_within_30s_window() {
         4,
         &zcl_aps(3),
     );
-    assert!(matches!(
-        host.handle_spinel_rx(&rx1_after, 5_000_000).unwrap(),
-        HostEvent::AttributeReports { .. } | HostEvent::ZclFrame { .. }
-    ));
-
-    // Replaying FC = 1 is now rejected immediately (window was one-shot).
     assert_eq!(
-        host.handle_spinel_rx(&rx1_after, 6_000_000),
+        host.handle_spinel_rx(&rx1_after, 5_000_000),
         Err(HostError::Nwk(NwkError::ReplayDetected))
     );
 
-    // After 30 s window expires, a low FC is rejected again.
+    // After 30 s window expires, a low FC is still rejected.
     let rejoin2 = build_unsecured_rejoin_rx(sed_short, sed_short, COORD_SHORT, sed_ieee, 0x80, 5);
     host.handle_spinel_rx(&rejoin2, 20_000_000).unwrap();
     let _ = host.tick(20_000_000);
@@ -600,6 +595,21 @@ fn passive_ack_skips_link_status_mtorr_and_verifies_mic_on_cancel() {
     let mut cfg = ZigbeeHostConfig::new(PAN_ID, COORD_IEEE, NWK_KEY, CHANNEL);
     cfg.passive_ack_retries = 2;
     let mut host = ZigbeeHost::new(cfg);
+    // Register router neighbor 0x2222 via Link Status so passive-ACK expects its rebroadcast (D4-1).
+    let ls_rx = build_secured_nwk_rx(
+        0x2222,
+        0x2222,
+        0xFFFC,
+        0x0015_8D00_AAAA_2222,
+        Some(0x0015_8D00_AAAA_2222),
+        NwkFrameType::Command,
+        false,
+        false,
+        0,
+        1,
+        &[0x08, 0x60],
+    );
+    host.handle_spinel_rx(&ls_rx, 100_000).unwrap();
 
     // 1. Link Status (radius 1) and MTORR (NWK_CMD_ROUTE_REQUEST) must NOT retry after 500 ms.
     assert!(host.enqueue_link_status());
@@ -817,8 +827,10 @@ fn child_aging_ticks_without_link_status_and_aged_out_leave_is_radius_1_once() {
     let leave = parse_leave_cmd(&dec_leave.payload).unwrap();
     assert!(leave.request && leave.rejoin && !leave.remove_children);
 
-    // Poll 3 for unknown/absent-neighbor SED continues to enqueue Leave(request=1, rejoin=1) per §3.6.10.4.
+    // Poll 3 within 30 s cooldown is rate-limited (S11-1); after 30 s cooldown it enqueues again.
     host.handle_spinel_rx(&poll_short, 14_400_000).unwrap();
+    assert_eq!(host.indirect_tx_len(sed_ieee), 0);
+    host.handle_spinel_rx(&poll_short, 45_000_000).unwrap();
     assert_eq!(host.indirect_tx_len(sed_ieee), 1);
 }
 

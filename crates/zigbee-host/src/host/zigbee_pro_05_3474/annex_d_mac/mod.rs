@@ -12,7 +12,6 @@ use ieee802154_core::frame::{
     ParsedFrame, MAX_PSDU_LEN,
 };
 use ieee802154_core::spinel::SpinelProp;
-use zeroize::Zeroize;
 
 use super::ch3_nwk::routing::lqi_to_link_cost;
 use crate::fxhash::insertion_sort_by_key;
@@ -163,17 +162,20 @@ impl ZigbeeHost {
                             self.source_routes.remove(short_addr);
                             self.aps_dup_table.remove_src(short_addr);
                             self.shaper.purge_device(short_addr);
-                            if let Some(rec) = self.devices.get_mut(&device_ieee) {
-                                if let Some(ref mut k) = rec.link_key {
-                                    k.zeroize();
+                            let has_verified_tclk = self
+                                .devices
+                                .get(&device_ieee)
+                                .and_then(|r| r.link_key)
+                                .is_some();
+                            if !has_verified_tclk {
+                                if let Some(rec) = self.devices.get_mut(&device_ieee) {
+                                    rec.incoming_nwk_fc = 0;
+                                    rec.incoming_aps_fc = 0;
+                                    rec.flags &= !(DEV_FLAG_HAS_NWK_FC | DEV_FLAG_HAS_APS_FC);
                                 }
-                                rec.link_key = None;
-                                rec.incoming_nwk_fc = 0;
-                                rec.incoming_aps_fc = 0;
-                                rec.flags &= !(DEV_FLAG_HAS_NWK_FC | DEV_FLAG_HAS_APS_FC);
+                                self.invalidate_tclk_cipher_cache(device_ieee);
+                                self.pending_tclk_keys.remove(&device_ieee);
                             }
-                            self.invalidate_tclk_cipher_cache(device_ieee);
-                            self.pending_tclk_keys.remove(&device_ieee);
                             let rx_on_when_idle = (capability & (1 << 3)) != 0;
                             let mut child_state_changed = false;
                             if !is_ffd {
@@ -211,12 +213,14 @@ impl ZigbeeHost {
                             if child_state_changed {
                                 self.addr_table_dirty = true;
                             }
-                            self.record_pending_join_timeout(
-                                device_ieee,
-                                COORDINATOR_SHORT_ADDR,
-                                short_addr,
-                                now_us,
-                            );
+                            if !has_verified_tclk {
+                                self.record_pending_join_timeout(
+                                    device_ieee,
+                                    COORDINATOR_SHORT_ADDR,
+                                    short_addr,
+                                    now_us,
+                                );
+                            }
                             (short_addr, MAC_ASSOC_STATUS_SUCCESS)
                         }
                     } else {
@@ -407,9 +411,6 @@ impl ZigbeeHost {
                 } else {
                     false
                 };
-                if frame_sent && self.is_aged_out_child(device_ieee) {
-                    self.clear_aged_out_child(device_ieee);
-                }
                 if queue_emptied {
                     for frame in self.build_src_match_remove_frames(device_ieee) {
                         self.push_immediate_tx(frame);
@@ -419,9 +420,11 @@ impl ZigbeeHost {
                     // When an aged-out direct SED polls via MAC Data Request with no pending
                     // indirect frame, enqueue NWK Leave(request=1, rejoin=1, remove_children=0)
                     // in indirect_tx_queue so it triggers a fast rejoin.
-                    if let Some(short_addr) = self.ieee_to_short(device_ieee) {
-                        if self.neighbors.get(short_addr).is_none() {
-                            self.enqueue_aged_out_poll_leave(device_ieee, short_addr, now_us);
+                    if self.is_aged_out_child(device_ieee) {
+                        if let Some(short_addr) = self.ieee_to_short(device_ieee) {
+                            if self.neighbors.get(short_addr).is_none() {
+                                self.enqueue_aged_out_poll_leave(device_ieee, short_addr, now_us);
+                            }
                         }
                     }
                 }
@@ -453,7 +456,7 @@ impl ZigbeeHost {
                         let is_direct_child = self.end_device_children.contains(&device_ieee)
                             || self.neighbors.get(short_addr).is_some();
                         if is_direct_child {
-                            self.neighbors.touch_with_lqi(
+                            self.neighbors.touch_activity_with_lqi(
                                 short_addr,
                                 now_us,
                                 rx_lqi.map(|l| (lqi_to_link_cost(l), l)),

@@ -313,11 +313,14 @@ impl ZigbeeHost {
                     .insert_slice(child_short, &relays[..total], now_us);
                 return;
             }
+            if self.neighbors.get(parent_short).is_some() {
+                self.source_routes
+                    .insert_slice(child_short, &[parent_short], now_us);
+            }
+            return;
         }
-        if self.neighbors.get(parent_short).is_some() {
-            self.source_routes
-                .insert_slice(child_short, &[parent_short], now_us);
-        }
+        self.source_routes
+            .insert_slice(child_short, &[parent_short], now_us);
     }
 
     /// Handle incoming NWK `Route Record` (`0x05`) per `05-3474-23` §3.4.5.
@@ -374,7 +377,7 @@ impl ZigbeeHost {
         };
         let mut link_cost = incoming_cost.max(1);
         if let Some(nb_short) = mac_src_short {
-            if let Some(&(_, outgoing_cost)) = self.neighbor_link_costs.get(&nb_short) {
+            if let Some(&(outgoing_cost, _)) = self.neighbor_link_costs.get(&nb_short) {
                 if outgoing_cost == 0 {
                     return Ok(());
                 }

@@ -39,6 +39,7 @@ impl ZigbeeHost {
         aux: &NwkAuxSecHeader,
         auth_src_ieee: u64,
         nwk_payload: &[u8],
+        deferred_nwk_fc: Option<(u64, u32)>,
         now_us: u64,
         incoming_cost: u8,
         lqi: u8,
@@ -49,15 +50,19 @@ impl ZigbeeHost {
         let (aps, aps_len) = ApsHeader::parse(nwk_payload)?;
 
         if aps.frame_type == ApsFrameType::Ack {
-            if self.last_confirm_key == Some((src_addr, aps.aps_counter)) {
-                self.last_confirm_key = None;
-                if self
-                    .pending_confirm_key_retry
-                    .as_ref()
-                    .is_some_and(|r| r.src_short == src_addr && r.aps_counter == aps.aps_counter)
-                {
-                    self.pending_confirm_key_retry = None;
-                }
+            let matched_last = self
+                .last_confirm_keys
+                .iter()
+                .position(|&(s, cnt)| s == src_addr && cnt == aps.aps_counter);
+            let matched_retry = self
+                .pending_confirm_key_retries
+                .iter()
+                .position(|r| r.src_short == src_addr && r.aps_counter == aps.aps_counter);
+            if matched_last.is_some() || matched_retry.is_some() {
+                self.last_confirm_keys
+                    .retain(|&(s, cnt)| !(s == src_addr && cnt == aps.aps_counter));
+                self.pending_confirm_key_retries
+                    .retain(|r| !(r.src_short == src_addr && r.aps_counter == aps.aps_counter));
                 self.record_tclk_diag(
                     DIAG_CONFIRM_KEY_ACK,
                     u8::from(aps.ack_format),
@@ -158,6 +163,7 @@ impl ZigbeeHost {
                 aps_len,
                 nwk_payload,
                 aps_originator_ieee,
+                deferred_nwk_fc,
                 now_us,
             );
         }
@@ -714,14 +720,12 @@ impl ZigbeeHost {
             .aps_dup_table
             .contains(src_addr, aps.aps_counter, now_us)
         {
-            if aps.ack_request {
-                let ack_blk = if eh.fragmentation == 0x01 {
-                    0
-                } else {
-                    blk_field
-                };
-                self.enqueue_aps_frag_ack(src_addr, aps, ack_blk, 0xFF, now_us);
-            }
+            let ack_blk = if eh.fragmentation == 0x01 {
+                0
+            } else {
+                blk_field
+            };
+            self.enqueue_aps_frag_ack(src_addr, aps, ack_blk, 0xFF, now_us);
             return Ok((
                 HostEvent::DuplicateApsFrame {
                     src_addr,

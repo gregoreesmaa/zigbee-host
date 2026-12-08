@@ -7065,6 +7065,7 @@ mod tests {
         let sp_len = encode_spinel_frame(&sp, &mut raw).unwrap();
         raw.truncate(sp_len);
 
+        host.permit_join(60, 0);
         assert_eq!(
             host.handle_spinel_rx(&raw, 1_000).unwrap(),
             HostEvent::NwkCommand {
@@ -7331,9 +7332,10 @@ mod tests {
             host.neighbors().get(shared_short).is_none(),
             "displaced old_ieee neighbor entry must be evicted"
         );
-        assert!(
-            host.source_routes().get(shared_short).is_none(),
-            "displaced old_ieee source route must be evicted"
+        assert_eq!(
+            host.source_routes().get_relays(shared_short),
+            Some(&[0x2222][..]),
+            "displaced old_ieee stale source route must be evicted and replaced by new parent fallback"
         );
         assert_eq!(
             host.neighbor_link_cost(shared_short),
@@ -7543,9 +7545,10 @@ mod tests {
         )
         .unwrap();
 
-        assert!(
-            host.source_routes().get(rfd_short).is_none(),
-            "stale source route must be cleared on router migration with same short addr"
+        assert_eq!(
+            host.source_routes().get_relays(rfd_short),
+            Some(&[0x2222][..]),
+            "stale source route must be cleared and replaced by new parent fallback on router migration"
         );
         assert!(
             host.neighbors().get(rfd_short).is_none(),
@@ -8303,7 +8306,10 @@ mod tests {
         // Topology/parent state updated: short_to_ieee rebound, stale route evicted, end_device_children freed.
         assert_eq!(host.short_to_ieee(new_child_short), Some(child_ieee));
         assert!(host.source_routes().get(old_child_short).is_none());
-        assert!(host.source_routes().get(new_child_short).is_none());
+        assert_eq!(
+            host.source_routes().get_relays(new_child_short),
+            Some(&[router_short][..])
+        );
         host.permit_join(60, 2_100);
         assert!(matches!(
             host.handle_spinel_rx(&build_rfd_assoc_req(other_rfd_ieee), 2_200)
@@ -13272,17 +13278,18 @@ mod tests {
             }
         );
 
-        // Stale route, incoming NWK/APS FCs, and custom link key must be cleared.
+        // Stale route is cleared, while S11-3 preserves verified TCLK and incoming NWK/APS FCs
+        // against unauthenticated MAC Association Request spoofing during permit_join.
         assert!(host.source_routes().get_relays(dev_short).is_none());
-        assert!(host.export_incoming_frame_counters().is_empty());
-        assert!(host.export_incoming_aps_frame_counters().is_empty());
+        assert!(!host.export_incoming_frame_counters().is_empty());
+        assert!(!host.export_incoming_aps_frame_counters().is_empty());
         let after_snap = host.export_snapshot();
         let entry = after_snap
             .devices
             .iter()
             .find(|d| d.ieee_addr == dev_ieee)
             .unwrap();
-        assert!(entry.link_key.is_none());
+        assert!(entry.link_key.is_some());
     }
 
     #[test]
@@ -13448,7 +13455,13 @@ mod tests {
             &aps_buf,
         );
         host.handle_spinel_rx(&rx, 5_000).unwrap();
-        assert!(host.source_routes().get_relays(dev_short).is_none());
+        // FFD Device_annce with a pre-seeded source route preserves the route and sets
+        // outgoing_cost = 0 until Link Status confirms bidirectional 1-hop reachability.
+        assert_eq!(
+            host.source_routes().get_relays(dev_short),
+            Some(&[0x1111, 0x2222][..])
+        );
+        assert_eq!(host.neighbors().get(dev_short).unwrap().outgoing_cost, 0);
     }
 
     #[test]
@@ -15483,6 +15496,7 @@ mod tests {
         let sl = encode_spinel_frame(&sp, &mut raw).unwrap();
         raw.truncate(sl);
 
+        host.permit_join(60, 0);
         assert_eq!(
             host.handle_spinel_rx(&raw, 1_000).unwrap(),
             HostEvent::IgnoredMacFrame(FrameType::Data)
@@ -15795,6 +15809,7 @@ mod tests {
         let mut raw = vec![0u8; psdu_len + 16];
         let sp_len = encode_spinel_frame(&sp, &mut raw).unwrap();
         raw.truncate(sp_len);
+        host.permit_join(60, 0);
         assert_eq!(
             host.handle_spinel_rx(&raw, 1_000).unwrap(),
             HostEvent::IgnoredMacFrame(FrameType::Data)
@@ -15926,6 +15941,7 @@ mod tests {
         let sp_len = encode_spinel_frame(&sp, &mut raw).unwrap();
         raw.truncate(sp_len);
 
+        host.permit_join(60, 0);
         assert_eq!(
             host.handle_spinel_rx(&raw, 1_000).unwrap(),
             HostEvent::RejoinResponded {
@@ -16717,6 +16733,7 @@ mod tests {
         };
 
         // 1. Sleepy rejoin from alias_short (0x1000) registers rejoin_poll_aliases[0x1000] = sed_ieee.
+        host.permit_join(60, 0);
         let sleepy_rx = build_unsecured_rejoin(alias_short, sed_ieee, 0x80, 1);
         host.handle_spinel_rx(&sleepy_rx, 1_000).unwrap();
         let _ = host.tick(1_000);

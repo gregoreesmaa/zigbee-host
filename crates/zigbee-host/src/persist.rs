@@ -17,12 +17,16 @@ use zeroize::{Zeroize, Zeroizing};
 
 /// Magic header for versioned [`CoordinatorSnapshot`] TLV blobs (`"ZBHS"`).
 pub const SNAPSHOT_MAGIC: [u8; 4] = *b"ZBHS";
-/// Current [`CoordinatorSnapshot`] binary TLV schema version (`1`).
+/// Current [`CoordinatorSnapshot`] binary TLV schema version (`2`).
+///
+/// Version 2 requires a trailing `TAG_CRC32` TLV over the entire preceding header+payload.
+/// Version 1 snapshots remain accepted by [`decode_snapshot`] for backward compatibility with
+/// existing NVS partitions.
 ///
 /// Extended per-device metadata (`has_nwk_fc`, `has_aps_fc`, `is_end_device`,
 /// `rx_on_when_idle`, `end_device_timeout_idx`) is appended as backward-compatible trailing
 /// bytes inside `TAG_DEVICE_ENTRY` (21/37 bytes vs legacy 19/35 bytes).
-pub const SNAPSHOT_VERSION: u16 = 1;
+pub const SNAPSHOT_VERSION: u16 = 2;
 
 const SNAPSHOT_HEADER_LEN: usize = 10; // magic(4) + version(2) + payload_len(4)
 const TLV_HEADER_LEN: usize = 3; // tag(1) + len(2)
@@ -600,7 +604,7 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<CoordinatorSnapshot, NvError> {
         return Err(NvError::BackendError);
     }
     let version = u16::from_le_bytes([bytes[4], bytes[5]]);
-    if version != SNAPSHOT_VERSION {
+    if version == 0 || version > SNAPSHOT_VERSION {
         return Err(NvError::BackendError);
     }
     let payload_len = u32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]) as usize;
@@ -648,6 +652,7 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<CoordinatorSnapshot, NvError> {
     let mut gp_replay = Vec::with_capacity(est_gp_replay);
 
     let mut pos = SNAPSHOT_HEADER_LEN;
+    let mut saw_crc32 = false;
     while pos < end {
         let tlv_start = pos;
         if end - pos < TLV_HEADER_LEN {
@@ -804,11 +809,15 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<CoordinatorSnapshot, NvError> {
                 }
             }
             TAG_CRC32 if len == 4 => {
+                if saw_crc32 || pos != end {
+                    return Err(NvError::BackendError);
+                }
                 let stored_crc = u32::from_le_bytes([val[0], val[1], val[2], val[3]]);
                 let computed_crc = crc32_ieee(&bytes[..tlv_start]);
                 if stored_crc != computed_crc {
                     return Err(NvError::BackendError);
                 }
+                saw_crc32 = true;
             }
             // Reject known scalar/fixed-size tags with wrong lengths; skip unknown future tags.
             TAG_PAN_ID | TAG_EXTENDED_PAN_ID | TAG_EXT_ADDR | TAG_CHANNEL | TAG_NWK_UPDATE_ID
@@ -818,6 +827,9 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<CoordinatorSnapshot, NvError> {
             }
             _ => {}
         }
+    }
+    if version >= 2 && !saw_crc32 {
+        return Err(NvError::BackendError);
     }
 
     let pan_id = pan_id.ok_or(NvError::BackendError)?;
