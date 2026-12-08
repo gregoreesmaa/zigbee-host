@@ -125,7 +125,7 @@ impl ZigbeeHost {
             if let Some((ieee, pjt)) = direct_pjt {
                 if pjt.is_direct_end_device && !pjt.rx_on_when_idle {
                     let is_denied = !self.end_device_children.contains(&ieee);
-                    self.enqueue_indirect_spinel_for_ieee_with_denied(
+                    return self.enqueue_direct_pjt_indirect_spinel(
                         ieee,
                         spinel_buf[..len].to_vec(),
                         now_us,

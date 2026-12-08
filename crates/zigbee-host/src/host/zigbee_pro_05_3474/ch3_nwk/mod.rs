@@ -109,9 +109,16 @@ impl ZigbeeHost {
                                 && fc_ok
                             {
                                 let relayer_short = match mac.prefix.src_addr {
-                                    Addr::Short(s) => Some(s),
-                                    Addr::Extended(e) => self.ieee_to_short(e),
-                                    Addr::None => None,
+                                    Addr::Short(s)
+                                        if !self
+                                            .short_to_ieee
+                                            .get(&s)
+                                            .is_some_and(|&e| e != relayer_ieee) =>
+                                    {
+                                        Some(s)
+                                    }
+                                    Addr::Extended(e) if e == relayer_ieee => self.ieee_to_short(e),
+                                    _ => None,
                                 }
                                 .or_else(|| self.ieee_to_short(relayer_ieee));
                                 if let Some(relayer_short) = relayer_short {
@@ -282,7 +289,10 @@ impl ZigbeeHost {
                         .pending_join_timeouts
                         .get(&auth_src_ieee)
                         .is_some_and(|p| {
-                            now_us < p.deadline_us && p.device_short == nwk_header.src_addr
+                            now_us < p.deadline_us
+                                && p.device_short == nwk_header.src_addr
+                                && p.parent_short == COORDINATOR_SHORT_ADDR
+                                && p.is_direct_end_device
                         })
                     && nwk_header.frame_ctrl.frame_type == NwkFrameType::Command
                     && nwk_header.dst_addr == COORDINATOR_SHORT_ADDR
@@ -361,9 +371,16 @@ impl ZigbeeHost {
             && mac.prefix.src_addr != Addr::Extended(self.config.ext_addr)
         {
             let relayer_short = match mac.prefix.src_addr {
-                Addr::Short(s) => Some(s),
-                Addr::Extended(e) => self.ieee_to_short(e),
-                Addr::None => None,
+                Addr::Short(s)
+                    if !self
+                        .short_to_ieee
+                        .get(&s)
+                        .is_some_and(|&e| e != auth_src_ieee) =>
+                {
+                    Some(s)
+                }
+                Addr::Extended(e) if e == auth_src_ieee => self.ieee_to_short(e),
+                _ => None,
             }
             .or_else(|| self.ieee_to_short(auth_src_ieee));
             if let Some(relayer_short) = relayer_short {
@@ -602,7 +619,7 @@ impl ZigbeeHost {
                     // Zigbee PRO `05-3474-23` §3.6.2.3: if a valid NWK frame arrives from a former
                     // direct `EndDevice` child via a different MAC router (`mac_src != src_addr`),
                     // evict the stale direct child so fallback source routing seeds `&[mac_src]`.
-                    if self.current_rx_mac_src_ok
+                    if self.short_to_ieee.get(&mac_src) == Some(&auth_src_ieee)
                         && !nwk_src_ieee_mismatch
                         && nwk_header.dst_addr == COORDINATOR_SHORT_ADDR
                         && !nwk_header.frame_ctrl.multicast
@@ -1076,15 +1093,28 @@ impl ZigbeeHost {
         // on unsecured NWK Rejoin Requests BEFORE allocating aps_frame_counter or transmitting
         // responses (S11-3: throttles NVS FC wear when Permit-Join is closed).
         let permit_open = self.is_permit_join_open(now_us);
-        if !self.check_and_record_unsecured_rejoin_rate_limit(device_ieee, now_us) {
-            return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
-        }
-
         let has_unique_key = self.device_custom_link_key_ref(device_ieee).is_some();
         let is_known = has_unique_key
             || (self.config.allow_rejoins_with_well_known_key
                 && !self.join_uses_install_code_key
                 && self.is_known_joined_device(device_ieee));
+        let will_deny = !is_known && (!permit_open || self.join_uses_install_code_key);
+        if will_deny {
+            if self.denied_rejoin_window_count > 0
+                && now_us.saturating_sub(self.denied_rejoin_window_start_us)
+                    < UNSECURED_REJOIN_GLOBAL_WINDOW_US
+            {
+                if self.denied_rejoin_window_count >= UNSECURED_REJOIN_CLOSED_GLOBAL_MAX_PER_SEC {
+                    return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
+                }
+            } else {
+                self.denied_rejoin_window_start_us = now_us;
+                self.denied_rejoin_window_count = 0;
+            }
+            self.denied_rejoin_window_count = self.denied_rejoin_window_count.saturating_add(1);
+        } else if !self.check_and_record_unsecured_rejoin_rate_limit(device_ieee, now_us) {
+            return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
+        }
         let is_sleepy_req = !req.is_ffd() && (req.capability & (1 << 3)) == 0;
         let (has_indirect_slot, evict_denied_ieee) = if !is_known && permit_open && is_sleepy_req {
             self.precheck_pending_join_indirect_slot(device_ieee, true, now_us)
@@ -1859,6 +1889,7 @@ impl ZigbeeHost {
             None,
             is_unicast,
             false,
+            None,
             aps_payload,
             out,
         )
@@ -1877,9 +1908,31 @@ impl ZigbeeHost {
             None,
             is_unicast,
             true,
+            None,
             aps_payload,
             out,
         )
+    }
+
+    pub(in crate::host) fn build_encrypted_nwk_data_spinel_with_relays(
+        &mut self,
+        nwk_dst: u16,
+        is_unicast: bool,
+        relay_override: Option<&[u16]>,
+        aps_payload: &[u8],
+    ) -> Result<Vec<u8>, HostError> {
+        let mut buf = [0u8; 3 + MAX_PSDU_LEN];
+        let len = self.build_encrypted_nwk_data_spinel_with_ieee_inner(
+            nwk_dst,
+            None,
+            None,
+            is_unicast,
+            false,
+            relay_override,
+            aps_payload,
+            &mut buf,
+        )?;
+        Ok(buf[..len].to_vec())
     }
 
     /// Return `true` when outbound unicast frames to `nwk_dst` should skip any cached multi-hop
@@ -1912,13 +1965,18 @@ impl ZigbeeHost {
         src_ieee: Option<u64>,
         is_unicast: bool,
         force_direct: bool,
+        relay_override: Option<&[u16]>,
         aps_payload: &[u8],
         out: &mut [u8],
     ) -> Result<usize, HostError> {
         let nwk_seq = self.alloc_nwk_seq();
         let nwk_fc = self.alloc_nwk_frame_counter()?;
 
-        let sr_relays = if is_unicast && !force_direct && !self.should_skip_source_route(nwk_dst) {
+        let sr_relays = if !is_unicast || force_direct {
+            None
+        } else if let Some(relays) = relay_override.filter(|r| !r.is_empty()) {
+            Some(relays)
+        } else if !self.should_skip_source_route(nwk_dst) {
             self.source_routes.get_relays(nwk_dst)
         } else {
             None

@@ -246,6 +246,7 @@ impl ZigbeeHost {
                                     self.push_src_match_remove_immediate(evict_ieee);
                                 }
                             }
+                            let mut preserve_awake = false;
                             if preserve_verified_existing {
                                 // S11-1: Do not let an unauthenticated MAC Association Request
                                 // wipe routing/dedup/child/indirect state of an already-bound
@@ -261,6 +262,7 @@ impl ZigbeeHost {
                                     .neighbors
                                     .get(short_addr)
                                     .is_some_and(|_| !self.sleepy_neighbors.contains(&short_addr));
+                                preserve_awake = is_known_router || is_awake_direct_neighbor;
                                 if !is_ffd
                                     && (capability & (1 << 3)) == 0
                                     && !is_known_router
@@ -330,8 +332,8 @@ impl ZigbeeHost {
                                 COORDINATOR_SHORT_ADDR,
                                 short_addr,
                                 now_us,
-                                !is_ffd,
-                                rx_on_when_idle,
+                                !is_ffd && !preserve_awake,
+                                rx_on_when_idle || preserve_awake,
                             );
                             (short_addr, MAC_ASSOC_STATUS_SUCCESS)
                         }
@@ -918,6 +920,71 @@ impl ZigbeeHost {
             {
                 self.push_src_match_insert_immediate(device_ieee);
             }
+        }
+    }
+
+    pub(in crate::host) fn enqueue_direct_pjt_indirect_spinel(
+        &mut self,
+        ieee: u64,
+        mut frame: Vec<u8>,
+        now_us: u64,
+        is_denied: bool,
+    ) -> bool {
+        let mut emptied_expired = false;
+        if is_denied {
+            if let Some(q) = self.indirect_tx_queue.get_mut(&ieee) {
+                while q.front().is_some_and(|e| {
+                    now_us.saturating_sub(e.enqueued_at_us) >= MAC_TRANSACTION_PERSISTENCE_TIME_US
+                }) {
+                    q.pop_front();
+                }
+                if q.is_empty() {
+                    self.indirect_tx_queue.remove(&ieee);
+                    if self.indirect_tx_queue.is_empty() {
+                        self.next_indirect_tx_expiry_us = u64::MAX;
+                    }
+                    emptied_expired = true;
+                }
+            }
+            let allowed = if let Some(q) = self.indirect_tx_queue.get(&ieee) {
+                let denied_count = q.iter().filter(|e| e.is_denied).count();
+                denied_count < MAX_DENIED_INDIRECT_TX_PER_DEVICE
+                    && q.len() < MAX_INDIRECT_TX_PER_DEVICE
+            } else {
+                let denied_devices_count = self
+                    .indirect_tx_queue
+                    .values()
+                    .filter(|q| q.iter().any(|e| e.is_denied))
+                    .count();
+                self.indirect_tx_queue.len() < MAX_INDIRECT_TX_DEVICES
+                    && denied_devices_count < MAX_DENIED_ASSOC_INDIRECT_DEVICES
+            };
+            if !allowed {
+                if emptied_expired {
+                    self.push_src_match_remove_immediate(ieee);
+                }
+                return false;
+            }
+        }
+        if frame.len() <= 3 {
+            if emptied_expired {
+                self.push_src_match_remove_immediate(ieee);
+            }
+            return false;
+        }
+        frame.drain(..3);
+        let was_empty = self.indirect_tx_len(ieee) == 0;
+        let ok = self.enqueue_indirect_tx_with_denied(ieee, frame, now_us, None, is_denied);
+        if ok {
+            if was_empty && !emptied_expired {
+                self.push_src_match_insert_immediate(ieee);
+            }
+            true
+        } else {
+            if emptied_expired {
+                self.push_src_match_remove_immediate(ieee);
+            }
+            false
         }
     }
 

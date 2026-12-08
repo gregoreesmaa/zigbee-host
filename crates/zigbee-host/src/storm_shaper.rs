@@ -1451,7 +1451,9 @@ impl StormShaper {
                     coal && pred(tx),
                 )
             };
-            if matches_pred && (blocked_clusters & cbit) == 0 {
+            let blocked = (blocked_clusters & cbit) != 0
+                || ((blocked_clusters & (1 << 0)) != 0 && is_mutating_onoff_level);
+            if matches_pred && !blocked {
                 if let Some(removed) = unicast_queue.remove(idx) {
                     if removed.ack_request {
                         record_canceled_aps_confirm(
@@ -1488,6 +1490,12 @@ impl StormShaper {
                 |tx| {
                     tx.dst_ep == 1
                         && (blocked_clusters & cluster_bit(tx.cluster_id)) == 0
+                        && !((blocked_clusters & (1 << 0)) != 0
+                            && Self::is_state_mutating_on_off_or_level(
+                                tx.cluster_id,
+                                tx.dst_ep,
+                                &tx.payload,
+                            ))
                         && Self::is_coalesceable_actuator_zcl(tx.cluster_id, &tx.payload)
                         && pred(tx)
                 },

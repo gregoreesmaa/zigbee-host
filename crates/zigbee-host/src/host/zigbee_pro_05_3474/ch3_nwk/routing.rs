@@ -283,6 +283,37 @@ impl ZigbeeHost {
         })
     }
 
+    pub(in crate::host) fn fill_fallback_source_route_from_parent(
+        &self,
+        parent_short: u16,
+        child_short: u16,
+        out: &mut [u16; MAX_SOURCE_ROUTE_HOPS],
+    ) -> usize {
+        if parent_short == COORDINATOR_SHORT_ADDR
+            || parent_short >= 0xFFF8
+            || child_short == COORDINATOR_SHORT_ADDR
+            || child_short >= 0xFFF8
+            || parent_short == child_short
+        {
+            return 0;
+        }
+        if let Some(parent_relays) = self.source_routes.get_relays(parent_short) {
+            let total = 1 + parent_relays.len();
+            if total <= MAX_SOURCE_ROUTE_HOPS && !parent_relays.contains(&child_short) {
+                out[0] = parent_short;
+                out[1..total].copy_from_slice(parent_relays);
+                return total;
+            }
+            if self.neighbors.get(parent_short).is_some() {
+                out[0] = parent_short;
+                return 1;
+            }
+            return 0;
+        }
+        out[0] = parent_short;
+        1
+    }
+
     /// Seed a fallback source route for `child_short` behind `parent_short` by prepending
     /// `parent_short` to `parent_short`'s cached source route (or `[parent_short]` if
     /// `parent_short` is a known 1-hop neighbor router).
@@ -401,6 +432,9 @@ impl ZigbeeHost {
         if is_many_to_one {
             return Ok(());
         }
+        if !self.current_rx_mac_src_ok {
+            return Ok(());
+        }
         let Addr::Short(nb_short) = mac_src else {
             return Ok(());
         };
@@ -427,6 +461,27 @@ impl ZigbeeHost {
             None
         };
         if let Some((responder_addr, responder_ieee_val)) = responder {
+            let mac_dst = match mac_src {
+                Addr::Short(s) => s,
+                _ => src_addr,
+            };
+            if mac_dst == COORDINATOR_SHORT_ADDR || mac_dst >= 0xFFF8 {
+                return Ok(());
+            }
+            const ROUTE_REPLY_WINDOW_US: u64 = 1_000_000;
+            const ROUTE_REPLY_MAX_PER_SEC: u8 = 16;
+            if !self.is_sleepy_reply_target(mac_dst, now_us)
+                && self.immediate_tx.len() >= crate::host::MAX_IMMEDIATE_TX.saturating_sub(8)
+            {
+                return Ok(());
+            }
+            if now_us.saturating_sub(self.route_reply_window_start_us) >= ROUTE_REPLY_WINDOW_US {
+                self.route_reply_window_start_us = now_us;
+                self.route_reply_window_count = 0;
+            }
+            if self.route_reply_window_count >= ROUTE_REPLY_MAX_PER_SEC {
+                return Ok(());
+            }
             let total_cost = u16::from(req.path_cost) + u16::from(link_cost);
             if self
                 .route_discovery
@@ -445,45 +500,22 @@ impl ZigbeeHost {
                     responder_ieee: Some(responder_ieee_val),
                 };
                 let reply_bytes = build_route_reply_cmd(&reply);
-                let mac_dst = match mac_src {
-                    Addr::Short(s) => s,
-                    _ => src_addr,
-                };
-                if mac_dst != COORDINATOR_SHORT_ADDR && mac_dst < 0xFFF8 {
-                    const ROUTE_REPLY_WINDOW_US: u64 = 1_000_000;
-                    const ROUTE_REPLY_MAX_PER_SEC: u8 = 16;
-                    if !self.is_sleepy_reply_target(mac_dst, now_us)
-                        && self.immediate_tx.len()
-                            >= crate::host::MAX_IMMEDIATE_TX.saturating_sub(8)
-                    {
-                        return Ok(());
-                    }
-                    if now_us.saturating_sub(self.route_reply_window_start_us)
-                        >= ROUTE_REPLY_WINDOW_US
-                    {
-                        self.route_reply_window_start_us = now_us;
-                        self.route_reply_window_count = 0;
-                    }
-                    if self.route_reply_window_count >= ROUTE_REPLY_MAX_PER_SEC {
-                        return Ok(());
-                    }
-                    let dst_ieee = self
-                        .short_to_ieee
-                        .get(&mac_dst)
-                        .copied()
-                        .or_else(|| (mac_dst == src_addr).then_some(originator_ieee).flatten());
-                    if let Ok(frame) = self.build_encrypted_nwk_command_spinel_with_options(
-                        mac_dst,
-                        mac_dst,
-                        dst_ieee,
-                        Some(self.config.ext_addr),
-                        30,
-                        &reply_bytes,
-                    ) {
-                        self.route_reply_window_count =
-                            self.route_reply_window_count.saturating_add(1);
-                        self.enqueue_reply_spinel(mac_dst, frame, now_us);
-                    }
+                let dst_ieee = self
+                    .short_to_ieee
+                    .get(&mac_dst)
+                    .copied()
+                    .or_else(|| (mac_dst == src_addr).then_some(originator_ieee).flatten());
+                if let Ok(frame) = self.build_encrypted_nwk_command_spinel_with_options(
+                    mac_dst,
+                    mac_dst,
+                    dst_ieee,
+                    Some(self.config.ext_addr),
+                    30,
+                    &reply_bytes,
+                ) {
+                    self.route_reply_window_count =
+                        self.route_reply_window_count.saturating_add(1);
+                    self.enqueue_reply_spinel(mac_dst, frame, now_us);
                 }
             }
         }

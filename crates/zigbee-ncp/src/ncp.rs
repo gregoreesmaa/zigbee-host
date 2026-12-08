@@ -479,8 +479,9 @@ impl<N: NvStore> ZigbeeNcp<N> {
             if frame.subsys == MtSubsys::Zdo && frame.payload.len() >= 3 {
                 if frame.cmd1 == zdo_cmd::EXT_ADD_GROUP {
                     let group_id = u16::from_le_bytes([frame.payload[1], frame.payload[2]]);
-                    if self.group_members.contains_key(&group_id)
-                        || self.group_members.len() < MAX_GROUPS
+                    if !self.non_ep1_overflowed
+                        && (self.group_members.contains_key(&group_id)
+                            || self.group_members.len() < MAX_GROUPS)
                     {
                         self.group_members.entry(group_id).or_default();
                     }
@@ -1851,9 +1852,17 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 let _ = host.take_rx_fc_dirty();
                 for dev in &snap.devices {
                     if dev.short_addr != COORD_SHORT_ADDR && dev.short_addr < 0xFFF8 {
+                        let before_first = self.server.assoc_devices().first().copied();
                         self.server
                             .register_device_addr(dev.ieee_addr.to_le_bytes(), dev.short_addr);
                         self.assoc_device_ieee.insert(dev.short_addr, dev.ieee_addr);
+                        if let Some(evicted) = before_first {
+                            if evicted != dev.short_addr
+                                && !self.server.assoc_devices().contains(&evicted)
+                            {
+                                self.assoc_device_ieee.remove(&evicted);
+                            }
+                        }
                         let rel = if !dev.is_end_device {
                             0x05
                         } else if dev.rx_on_when_idle {
@@ -1980,9 +1989,17 @@ impl<N: NvStore> ZigbeeNcp<N> {
                         && short_addr < 0xFFF8
                     {
                         host.import_backup_device(short_addr, ext_addr, None);
+                        let before_first = self.server.assoc_devices().first().copied();
                         self.server
                             .register_device_addr(ext_addr.to_le_bytes(), short_addr);
                         self.assoc_device_ieee.insert(short_addr, ext_addr);
+                        if let Some(evicted) = before_first {
+                            if evicted != short_addr
+                                && !self.server.assoc_devices().contains(&evicted)
+                            {
+                                self.assoc_device_ieee.remove(&evicted);
+                            }
+                        }
                     }
                 }
             }
@@ -2112,9 +2129,17 @@ impl<N: NvStore> ZigbeeNcp<N> {
                         if *key != [0u8; 16] {
                             host.import_backup_device(short_addr, ext_addr, Some(*key));
                             if short_addr < 0xFFF8 {
+                                let before_first = self.server.assoc_devices().first().copied();
                                 self.server
                                     .register_device_addr(ext_addr.to_le_bytes(), short_addr);
                                 self.assoc_device_ieee.insert(short_addr, ext_addr);
+                                if let Some(evicted) = before_first {
+                                    if evicted != short_addr
+                                        && !self.server.assoc_devices().contains(&evicted)
+                                    {
+                                        self.assoc_device_ieee.remove(&evicted);
+                                    }
+                                }
                             }
                         }
                     }
@@ -2217,7 +2242,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
             });
             !members.is_empty()
         });
-        if self.non_ep1_group_members.len() < MAX_GROUPS {
+        if host.export_device_count() == 0 {
             self.non_ep1_overflowed = false;
         }
         for (&group_id, members) in &self.group_members {
@@ -2240,6 +2265,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
         self.push_spinel_set(SpinelProp::MacRawStreamEnabled, &[1]);
 
         self.host = Some(host);
+        self.prune_stale_assoc_and_groups();
         self.boot_mtorr_due_us = Some(now_us.saturating_add(BOOT_MTORR_DELAY_US));
         self.permit_join_was_open = false;
         if (!restored || channel_changed) && !snapshot_io_err {
@@ -2405,6 +2431,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                         .as_deref_mut()
                         .is_some_and(ZigbeeHost::take_addr_table_dirty)
                     {
+                        self.prune_stale_assoc_and_groups();
                         self.save_snapshot_ota(now_us);
                     }
                 } else if *status == MAC_ASSOC_STATUS_SUCCESS
@@ -2434,6 +2461,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                         .as_deref_mut()
                         .is_some_and(ZigbeeHost::take_addr_table_dirty)
                     {
+                        self.prune_stale_assoc_and_groups();
                         self.save_snapshot_ota(now_us);
                     }
                 } else {
@@ -3092,6 +3120,8 @@ impl<N: NvStore> ZigbeeNcp<N> {
                     invalidated.push(stale);
                 }
             }
+            self.assoc_device_ieee
+                .retain(|s, _| self.server.assoc_devices().contains(s));
             for members in self.group_members.values() {
                 for &m in members {
                     let is_stale = host.short_to_ieee(m).is_none()
@@ -3121,6 +3151,9 @@ impl<N: NvStore> ZigbeeNcp<N> {
     }
 
     pub(crate) fn register_device_addr_synced(&mut self, ext_addr: [u8; 8], short_addr: u16) {
+        if short_addr == COORD_SHORT_ADDR || short_addr >= 0xFFF8 {
+            return;
+        }
         let ieee = u64::from_le_bytes(ext_addr);
         let mut invalidated = self.collect_and_prune_stale_assoc(Some(short_addr));
         if let Some((&old_short, _)) = self

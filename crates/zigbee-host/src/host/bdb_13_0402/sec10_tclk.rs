@@ -529,6 +529,7 @@ impl ZigbeeHost {
                 &new_tclk,
                 self.last_tick_us,
                 false,
+                None,
             )
             .map(|(_, _, frame)| frame);
         new_tclk.zeroize();
@@ -543,6 +544,7 @@ impl ZigbeeHost {
         new_tclk: &[u8; 16],
         now_us: u64,
         use_initial_join_key: bool,
+        relay_override: Option<&[u16]>,
     ) -> Result<(u8, Vec<u8>, Vec<u8>), HostError> {
         let current_key = self.device_link_key_ref(device_ieee);
         let is_zero = bool::from(new_tclk.ct_eq(&[0u8; 16]));
@@ -572,7 +574,12 @@ impl ZigbeeHost {
             build_transport_link_key_aps_with_cipher(&cmd, aps_cnt, aps_fc, &klk_cipher)?
         };
         self.stage_pending_tclk(device_ieee, new_tclk, now_us);
-        let frame = self.build_encrypted_nwk_data_spinel(src_short, true, &aps_bytes)?;
+        let frame = self.build_encrypted_nwk_data_spinel_with_relays(
+            src_short,
+            true,
+            relay_override,
+            &aps_bytes,
+        )?;
         Ok((aps_cnt, aps_bytes, frame))
     }
 
@@ -699,10 +706,20 @@ impl ZigbeeHost {
                                     .is_some()
                         });
                     if !blocked_by_tclk_collision {
+                        let displaced_other = self
+                            .short_to_ieee
+                            .get(&src_short)
+                            .is_some_and(|&e| e != cmd.src_ieee);
                         let preserved_route = (pjt.parent_short != COORDINATOR_SHORT_ADDR
-                            && was_relayed)
-                            .then(|| self.source_routes.get_relays(src_short).map(<[u16]>::to_vec))
-                            .flatten();
+                            && was_relayed
+                            && (!displaced_other
+                                || self
+                                    .source_routes
+                                    .get_relays(src_short)
+                                    .and_then(|r| r.first())
+                                    == Some(&pjt.parent_short)))
+                        .then(|| self.source_routes.get_relays(src_short).map(<[u16]>::to_vec))
+                        .flatten();
                         self.handle_direct_child_roamed(pjt.parent_short, src_short, cmd.src_ieee);
                         self.bind_short_to_ieee(src_short, cmd.src_ieee);
                         if pjt.parent_short == COORDINATOR_SHORT_ADDR {
@@ -926,6 +943,8 @@ impl ZigbeeHost {
                     return Err(HostError::MissingPendingTclk(aps_originator_ieee));
                 },
             );
+            let mut relay_override_buf = [0u16; crate::nwk::MAX_SOURCE_ROUTE_HOPS];
+            let mut relay_override_len = 0usize;
             if src_addr != COORDINATOR_SHORT_ADDR && src_addr < 0xFFF8 {
                 if !self.short_to_ieee.contains_key(&src_addr)
                     && self.ieee_to_short(aps_originator_ieee).is_none()
@@ -950,7 +969,17 @@ impl ZigbeeHost {
                             }
                         } else if was_relayed {
                             self.pending_rejoin_sleepy.remove(&aps_originator_ieee);
-                            if self.source_routes.get_relays(src_addr).is_none() {
+                            let displaced_other = self
+                                .short_to_ieee
+                                .get(&src_addr)
+                                .is_some_and(|&e| e != aps_originator_ieee);
+                            if displaced_other {
+                                relay_override_len = self.fill_fallback_source_route_from_parent(
+                                    pjt.parent_short,
+                                    src_addr,
+                                    &mut relay_override_buf,
+                                );
+                            } else if self.source_routes.get_relays(src_addr).is_none() {
                                 self.seed_fallback_source_route_from_parent(
                                     pjt.parent_short,
                                     src_addr,
@@ -961,6 +990,8 @@ impl ZigbeeHost {
                     }
                 }
             }
+            let relay_override =
+                (relay_override_len > 0).then_some(&relay_override_buf[..relay_override_len]);
             let (tk_aps_cnt, tk_aps_bytes, tk_frame) = self
                 .handle_tclk_request_key_with_new_key_at(
                     src_addr,
@@ -968,6 +999,7 @@ impl ZigbeeHost {
                     &new_tclk,
                     now_us,
                     use_initial_join_key,
+                    relay_override,
                 )?;
             self.enqueue_pending_tclk_cmd_retry(src_addr, tk_aps_cnt, tk_aps_bytes, now_us);
             self.record_tclk_diag(
@@ -977,7 +1009,11 @@ impl ZigbeeHost {
                 (self.aps_frame_counter & 0xFFFF) as u16,
                 now_us,
             );
-            self.maybe_enqueue_aps_ack(src_addr, aps, now_us);
+            if aps.security {
+                self.maybe_enqueue_aps_ack_critical(src_addr, aps, now_us);
+            } else {
+                self.maybe_enqueue_aps_ack(src_addr, aps, now_us);
+            }
             self.enqueue_reply_spinel_with_aps_counter(
                 src_addr,
                 tk_frame,
@@ -992,7 +1028,6 @@ impl ZigbeeHost {
                 None,
             ));
         }
-        self.maybe_enqueue_aps_ack(src_addr, aps, now_us);
         Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None))
     }
 
@@ -1146,7 +1181,11 @@ impl ZigbeeHost {
                 now_us,
             );
         }
-        self.maybe_enqueue_aps_ack(src_addr, aps, now_us);
+        if verified {
+            self.maybe_enqueue_aps_ack_critical(src_addr, aps, now_us);
+        } else {
+            self.maybe_enqueue_aps_ack(src_addr, aps, now_us);
+        }
         if verified {
             if had_pending
                 || aps.security

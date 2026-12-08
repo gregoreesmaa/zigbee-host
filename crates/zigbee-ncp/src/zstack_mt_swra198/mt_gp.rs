@@ -231,6 +231,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 if gpd_sec_fc != u32::MAX {
                     let (app_id, dev_id, ep) = key_id.to_app_device_and_ep();
                     let is_individual = has_key
+                        || matches!(sec_key_type, 4 | 7)
                         || lookup_gp_key(
                             &self.gp_keys,
                             app_id,
@@ -893,6 +894,7 @@ pub(crate) fn sniff_zcl_gp_pairing(
             if fc != u32::MAX {
                 let (gp_app_id, dev_id, ep) = key_id.to_app_device_and_ep();
                 let is_individual = has_key
+                    || matches!(sec_key_type, 4 | 7)
                     || lookup_gp_key(
                         gp_keys,
                         gp_app_id,

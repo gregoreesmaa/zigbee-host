@@ -672,7 +672,11 @@ impl ZigbeeHost {
                     was_relayed,
                     now_us,
                 )?;
-                self.maybe_enqueue_aps_ack(src_addr, aps, now_us);
+                if aps.security && !matches!(event, HostEvent::IgnoredMacFrame(_)) {
+                    self.maybe_enqueue_aps_ack_critical(src_addr, aps, now_us);
+                } else {
+                    self.maybe_enqueue_aps_ack(src_addr, aps, now_us);
+                }
                 return Ok((event, None));
             }
             APS_CMD_REQUEST_KEY => {
@@ -698,9 +702,7 @@ impl ZigbeeHost {
                     now_us,
                 );
             }
-            _ => {
-                self.maybe_enqueue_aps_ack(src_addr, aps, now_us);
-            }
+            _ => {}
         }
 
         Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None))
@@ -1064,7 +1066,7 @@ impl ZigbeeHost {
                 {
                     return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
                 }
-                if (!originator_has_unique_key || !self.is_permit_join_open(now_us))
+                if !originator_has_unique_key
                     && !self.check_and_record_unsecured_rejoin_rate_limit(upd.device_ieee, now_us)
                 {
                     return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));

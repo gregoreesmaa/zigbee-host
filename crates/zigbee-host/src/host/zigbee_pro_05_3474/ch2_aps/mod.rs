@@ -173,10 +173,13 @@ impl ZigbeeHost {
                     .is_none()
             });
             if holder_has_no_tclk {
+                let is_direct_hop =
+                    mac_src == Addr::Short(src_addr) || mac_src == Addr::Extended(auth_src_ieee);
                 let explicit_ieee = nwk_header
                     .src_ieee
                     .or(aps_aux_source_ieee)
-                    .or(verify_key_cmd_ieee);
+                    .or(verify_key_cmd_ieee)
+                    .or_else(|| is_direct_hop.then_some(auth_src_ieee));
                 if let Some(ieee) = explicit_ieee {
                     self.pending_join_timeouts
                         .get(&ieee)
@@ -207,16 +210,6 @@ impl ZigbeeHost {
             .or(nwk_header.src_ieee)
             .or_else(|| self.short_to_ieee.get(&src_addr).copied())
             .or(aps_aux_source_ieee)
-            .or_else(|| {
-                if aps.frame_type == ApsFrameType::Command {
-                    self.pending_join_timeouts
-                        .iter()
-                        .find(|(_, p)| p.device_short == src_addr)
-                        .map(|(&ieee, _)| ieee)
-                } else {
-                    None
-                }
-            })
             .or_else(|| {
                 if mac_src == Addr::Short(src_addr) {
                     return None;
@@ -316,7 +309,13 @@ impl ZigbeeHost {
             .check_and_insert(src_addr, aps.aps_counter, now_us)
         {
             if nwk_header.dst_addr < 0xFFF8 {
-                self.maybe_enqueue_aps_ack_with_direct_pjt(src_addr, &aps, direct_pjt_ack, now_us);
+                self.maybe_enqueue_aps_ack_with_direct_pjt(
+                    src_addr,
+                    &aps,
+                    direct_pjt_ack,
+                    false,
+                    now_us,
+                );
             }
             return Ok((
                 HostEvent::DuplicateApsFrame {
@@ -327,7 +326,13 @@ impl ZigbeeHost {
             ));
         }
         if nwk_header.dst_addr < 0xFFF8 {
-            self.maybe_enqueue_aps_ack_with_direct_pjt(src_addr, &aps, direct_pjt_ack, now_us);
+            self.maybe_enqueue_aps_ack_with_direct_pjt(
+                src_addr,
+                &aps,
+                direct_pjt_ack,
+                false,
+                now_us,
+            );
         }
 
         self.dispatch_aps_data_payload(
@@ -798,7 +803,16 @@ impl ZigbeeHost {
         aps: &ApsHeader,
         now_us: u64,
     ) {
-        self.maybe_enqueue_aps_ack_with_direct_pjt(src_addr, aps, None, now_us);
+        self.maybe_enqueue_aps_ack_with_direct_pjt(src_addr, aps, None, false, now_us);
+    }
+
+    pub(in crate::host) fn maybe_enqueue_aps_ack_critical(
+        &mut self,
+        src_addr: u16,
+        aps: &ApsHeader,
+        now_us: u64,
+    ) {
+        self.maybe_enqueue_aps_ack_with_direct_pjt(src_addr, aps, None, true, now_us);
     }
 
     fn maybe_enqueue_aps_ack_with_direct_pjt(
@@ -806,6 +820,7 @@ impl ZigbeeHost {
         src_addr: u16,
         aps: &ApsHeader,
         direct_pjt: Option<(u64, crate::host::PendingJoinTimeout)>,
+        exempt_headroom: bool,
         now_us: u64,
     ) {
         if !self.current_rx_mac_src_ok {
@@ -818,7 +833,7 @@ impl ZigbeeHost {
         {
             let is_sleepy_direct_pjt =
                 direct_pjt.is_some_and(|(_, p)| p.is_direct_end_device && !p.rx_on_when_idle);
-            if aps.frame_type != ApsFrameType::Command
+            if !exempt_headroom
                 && !is_sleepy_direct_pjt
                 && !self.is_sleepy_reply_target(src_addr, now_us)
                 && self.immediate_tx.len() >= crate::host::MAX_IMMEDIATE_TX.saturating_sub(8)
@@ -837,7 +852,7 @@ impl ZigbeeHost {
                 ) {
                     if pjt.is_direct_end_device && !pjt.rx_on_when_idle {
                         let is_denied = !self.end_device_children.contains(&ieee);
-                        self.enqueue_indirect_spinel_for_ieee_with_denied(
+                        let _ = self.enqueue_direct_pjt_indirect_spinel(
                             ieee,
                             spinel_buf[..len].to_vec(),
                             now_us,
