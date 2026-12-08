@@ -556,6 +556,9 @@ impl<N: NvStore> ZnpServer<N> {
             if self.assoc_devices.len() >= MAX_ASSOC_DEVICES {
                 let evicted = self.assoc_devices.remove(0);
                 self.assoc_relations.remove(&evicted);
+                if !self.use_external_addr_mgr {
+                    self.addr_mgr.retain(|_, &mut s| s != evicted);
+                }
             }
             self.assoc_devices.push(short_addr);
         }
@@ -1802,7 +1805,7 @@ impl<N: NvStore> ZnpServer<N> {
                 let nwk_addr_of_interest = u16::from_le_bytes([frame.payload[2], frame.payload[3]]);
                 if dst_addr == self.short_addr {
                     if nwk_addr_of_interest != self.short_addr {
-                        let mut p = [0u8; 5];
+                        let mut p = [0u8; 18];
                         p[0..2].copy_from_slice(&self.short_addr.to_le_bytes()); // srcaddr
                         p[2] = 0x81; // ZDO_DEVICE_NOT_FOUND
                         p[3..5].copy_from_slice(&nwk_addr_of_interest.to_le_bytes()); // nwkaddr
@@ -1937,7 +1940,7 @@ impl<N: NvStore> ZnpServer<N> {
                 let nwk_addr_of_interest = u16::from_le_bytes([frame.payload[2], frame.payload[3]]);
                 if dst_addr == self.short_addr {
                     if nwk_addr_of_interest != self.short_addr {
-                        let mut p = [0u8; 5];
+                        let mut p = [0u8; 7];
                         p[0..2].copy_from_slice(&self.short_addr.to_le_bytes());
                         p[2] = 0x81; // ZDO_DEVICE_NOT_FOUND
                         p[3..5].copy_from_slice(&nwk_addr_of_interest.to_le_bytes());
@@ -2364,7 +2367,8 @@ impl<N: NvStore> ZnpServer<N> {
                     &mut payload[16..32],
                 ) != Some(16)
                 {
-                    payload[16..32].fill(0);
+                    payload[0] |= 1 << 4;
+                    payload[16..32].fill(0xFF);
                 }
                 on_response(MtFrameRef::srsp(
                     MtSubsys::Util,

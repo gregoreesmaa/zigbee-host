@@ -649,12 +649,20 @@ impl ZigbeeHost {
 
         let meta =
             capture_meta.then(|| self.build_rx_aps_meta(nwk_header, mac_src, aps, Vec::new()));
+        let payload = if self.use_rx_zcl_scratch && aps_payload.len() <= self.rx_zcl_scratch.len() {
+            self.rx_zcl_scratch[..aps_payload.len()].copy_from_slice(aps_payload);
+            self.rx_zcl_scratch_len = aps_payload.len();
+            Vec::new()
+        } else {
+            self.rx_zcl_scratch_len = 0;
+            aps_payload.to_vec()
+        };
         Ok((
             HostEvent::ZclFrame {
                 src_addr,
                 src_ep,
                 cluster_id,
-                payload: aps_payload.to_vec(),
+                payload,
             },
             meta,
         ))

@@ -781,8 +781,12 @@ fn ep242_green_power_profile_zcl_read_roundtrip() {
             src_addr: ROUTER_SHORT,
             src_ep: ENDPOINT_GREEN_POWER,
             cluster_id: CLUSTER_GREEN_POWER,
-            payload: read_rsp_zcl.clone(),
+            payload: Vec::new(),
         })
+    );
+    assert_eq!(
+        ncp.host().unwrap().last_rx_zcl_payload(),
+        read_rsp_zcl.as_slice()
     );
 
     let znp_inds = decode_znp_frames(&ncp.drain_znp_tx());

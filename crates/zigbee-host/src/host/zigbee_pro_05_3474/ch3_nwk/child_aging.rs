@@ -223,6 +223,7 @@ impl ZigbeeHost {
     /// Age out direct end-device children whose `last_seen_us` exceeded their negotiated
     /// End Device Timeout (`05-3474-23` §3.6.11).
     pub(in crate::host) fn tick_child_aging(&mut self, now_us: u64) {
+        self.rebase_restored_children(now_us);
         self.next_child_aging_due_us = now_us.saturating_add(CHILD_AGING_TICK_INTERVAL_US);
         if self.end_device_children.is_empty() {
             return;

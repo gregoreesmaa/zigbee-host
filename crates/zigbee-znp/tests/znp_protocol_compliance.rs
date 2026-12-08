@@ -4066,13 +4066,15 @@ fn r6_f9_1_f9_2_f9_3_set_channel_nib_mask_and_nv_fast_paths() {
         "F9-1: nib[36..40] must be updated to 1 << 25"
     );
 
-    // F9-2: UTIL_GET_NV_INFO returns exact 32-byte payload with preconfig key.
+    // F9-2 & I9-3: UTIL_GET_NV_INFO returns exact 32-byte payload; when NV_PRECFGKEY is absent,
+    // status bit 4 (0x10) is set and preconfig_key is filled with 0xFF.
     let out = wire_dispatch(
         &mut server,
         MtFrame::sreq(MtSubsys::Util, util_cmd::GET_NV_INFO, vec![]),
     );
     let rsp = UtilGetNvInfoRsp::decode(&out.responses[0].payload).expect("decode UTIL_GET_NV_INFO");
-    assert_eq!(rsp.status, ZnpStatus::Success.as_u8());
+    assert_eq!(rsp.status, 1 << 4);
+    assert_eq!(rsp.preconfig_key, [0xFF; 16]);
     assert_eq!(rsp.scan_channels, 1u32 << 25);
     assert_eq!(rsp.pan_id, 0x1A62);
 

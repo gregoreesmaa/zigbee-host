@@ -188,7 +188,10 @@ impl ZigbeeHost {
                             .get(&aps_originator_ieee)
                             .and_then(|r| r.link_key.as_ref())
                             .is_some()
-                            && self.is_permit_join_open(now_us)
+                            && (self.is_permit_join_open(now_us)
+                                || self
+                                    .pending_join_timeouts
+                                    .contains_key(&aps_originator_ieee))
                             && (!self.join_uses_install_code_key
                                 || self.install_code_keys.contains_key(&aps_originator_ieee))
                             && self
@@ -698,6 +701,20 @@ impl ZigbeeHost {
                 {
                     return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
                 }
+                if upd.device_short != COORDINATOR_SHORT_ADDR && upd.device_short < 0xFFF8 {
+                    if let Some(&existing_ieee) = self.short_to_ieee.get(&upd.device_short) {
+                        if existing_ieee != upd.device_ieee {
+                            let existing_has_verified_tclk = self
+                                .devices
+                                .get(&existing_ieee)
+                                .and_then(|r| r.link_key)
+                                .is_some();
+                            if existing_has_verified_tclk || !self.is_permit_join_open(now_us) {
+                                return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
+                            }
+                        }
+                    }
+                }
                 let child_has_verified_tclk = self
                     .devices
                     .get(&upd.device_ieee)
@@ -709,20 +726,6 @@ impl ZigbeeHost {
                     // reset so a legitimate factory-reset device can re-pair via S12-1.
                     self.record_pending_tc_rejoin_fc_reset(upd.device_ieee, now_us);
                 } else {
-                    if upd.device_short != COORDINATOR_SHORT_ADDR && upd.device_short < 0xFFF8 {
-                        if let Some(&existing_ieee) = self.short_to_ieee.get(&upd.device_short) {
-                            if existing_ieee != upd.device_ieee {
-                                let existing_has_verified_tclk = self
-                                    .devices
-                                    .get(&existing_ieee)
-                                    .and_then(|r| r.link_key)
-                                    .is_some();
-                                if existing_has_verified_tclk || !self.is_permit_join_open(now_us) {
-                                    return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
-                                }
-                            }
-                        }
-                    }
                     self.handle_direct_child_roamed(
                         parent_short,
                         upd.device_short,

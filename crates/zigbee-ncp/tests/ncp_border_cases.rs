@@ -746,7 +746,7 @@ fn payload_boundary_max_znp_mt_and_ieee802154_psdu_limits() {
         .unwrap();
     assert_eq!(
         AfDataConfirm::decode(&over_cnf.payload).unwrap().status,
-        ZnpStatus::BufferFull.as_u8()
+        ZnpStatus::InvalidParam.as_u8()
     );
     assert!(ncp.drain_spinel_tx().is_empty());
 
@@ -772,7 +772,7 @@ fn payload_boundary_max_znp_mt_and_ieee802154_psdu_limits() {
         .unwrap();
     assert_eq!(
         AfDataConfirm::decode(&max_cnf.payload).unwrap().status,
-        ZnpStatus::BufferFull.as_u8()
+        ZnpStatus::InvalidParam.as_u8()
     );
 }
 

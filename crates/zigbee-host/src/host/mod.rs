@@ -596,6 +596,9 @@ impl ImmediateTxQueue {
             emit(&self.data[start..end]);
         }
         self.data.clear();
+        if self.data.capacity() > 2048 {
+            self.data.shrink_to(1024);
+        }
         self.read_pos = 0;
     }
 }
@@ -820,6 +823,9 @@ pub struct ZigbeeHost {
     last_tick_us: u64,
     immediate_tx: ImmediateTxQueue,
     scheduled_scratch: Vec<HostScheduledTx>,
+    rx_zcl_scratch: [u8; MAX_PSDU_LEN],
+    rx_zcl_scratch_len: usize,
+    use_rx_zcl_scratch: bool,
     aps_tx_failures: Vec<(u16, u8)>,
     aps_frag_slots: Box<[ApsFragSlot]>,
     pending_passive_acks: Vec<PendingBroadcastPassiveAck>,
@@ -961,6 +967,9 @@ impl ZigbeeHost {
             last_tick_us: 0,
             immediate_tx: ImmediateTxQueue::new(),
             scheduled_scratch: Vec::new(),
+            rx_zcl_scratch: [0u8; MAX_PSDU_LEN],
+            rx_zcl_scratch_len: 0,
+            use_rx_zcl_scratch: false,
             aps_tx_failures: Vec::new(),
             aps_frag_slots: Self::new_boxed_aps_frag_slots(),
             pending_passive_acks: Vec::new(),
@@ -1061,16 +1070,11 @@ impl ZigbeeHost {
                         .map(|(&k, _)| k)
                 });
             let evict_ieee = evict_ieee?;
-            if let Some(removed) = self.devices.remove(&evict_ieee) {
-                if let Some(s) = removed.short_opt() {
-                    if self.short_to_ieee.get(&s) == Some(&evict_ieee) {
-                        self.short_to_ieee.remove(&s);
-                        self.addr_table_dirty = true;
-                    }
-                }
-            }
-            self.prev_nwk_incoming_fc.remove(&evict_ieee);
-            self.pending_tclk_keys.remove(&evict_ieee);
+            let evict_short = self
+                .devices
+                .get(&evict_ieee)
+                .map_or(SHORT_ADDR_UNKNOWN, |rec| rec.short_addr);
+            self.purge_device_state(evict_short, evict_ieee);
         }
         self.invalidate_export_order();
         let rec = self.devices.entry(ieee).or_default();
@@ -1742,6 +1746,30 @@ impl ZigbeeHost {
         self.handle_mac_psdu_rx_inner(psdu, rx_lqi, now_us, true, true)
     }
 
+    /// Zero-allocation variant of [`Self::handle_mac_psdu_rx_raw`]: for `HostEvent::ZclFrame`
+    /// with payload `<= MAX_PSDU_LEN`, copies the raw ZCL/ZDO payload into the host's internal
+    /// scratch buffer (`last_rx_zcl_payload()`) and returns `payload: Vec::new()` so transparent
+    /// NCP callers incur zero heap allocations on steady-state RX frames.
+    pub fn handle_mac_psdu_rx_raw_zero_alloc(
+        &mut self,
+        psdu: &[u8],
+        rx_lqi: Option<u8>,
+        now_us: u64,
+    ) -> Result<(HostEvent, Option<RxApsMeta>), HostError> {
+        self.rx_zcl_scratch_len = 0;
+        self.use_rx_zcl_scratch = true;
+        let res = self.handle_mac_psdu_rx_inner(psdu, rx_lqi, now_us, true, true);
+        self.use_rx_zcl_scratch = false;
+        res
+    }
+
+    /// Borrow the raw ZCL/ZDO payload populated by the most recent
+    /// [`Self::handle_mac_psdu_rx_raw_zero_alloc`] call returning `HostEvent::ZclFrame`.
+    #[inline]
+    pub fn last_rx_zcl_payload(&self) -> &[u8] {
+        &self.rx_zcl_scratch[..self.rx_zcl_scratch_len]
+    }
+
     fn handle_mac_psdu_rx_inner(
         &mut self,
         psdu: &[u8],
@@ -1823,7 +1851,8 @@ impl ZigbeeHost {
             self.pending_tclk_cmd_retries.retain(|r| r.src_short != s);
             self.last_confirm_keys.retain(|&(short, _, _)| short != s);
         }
-        if mapped_short != Some(short_addr)
+        if short_addr < 0xFFF8
+            && mapped_short != Some(short_addr)
             && self
                 .short_to_ieee
                 .get(&short_addr)

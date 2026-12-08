@@ -544,6 +544,29 @@ fn route_reply_and_mtorr_populate_ieee_and_path_cost() {
     let orig_short = 0x2601u16;
     let orig_ieee = 0x0015_8D00_AA05_0001u64;
     host.import_backup_device(orig_short, orig_ieee, None);
+    // Establish bidirectional link cost for `orig_short` via Link Status before RREQ (I7-2).
+    let ls_payload = [
+        zigbee_host::NWK_CMD_LINK_STATUS,
+        0x61, // first=1, last=1, count=1
+        0x00,
+        0x00, // coordinator 0x0000
+        0x11, // incoming_cost=1, outgoing_cost=1
+    ];
+    let ls_rx = build_secured_nwk_rx(
+        orig_short,
+        orig_short,
+        NWK_BROADCAST_RX_ON_IDLE,
+        orig_ieee,
+        Some(orig_ieee),
+        NwkFrameType::Command,
+        false,
+        false,
+        0,
+        1,
+        &ls_payload,
+    );
+    host.handle_spinel_rx(&ls_rx, 900_000).unwrap();
+    let _ = host.tick(900_000);
 
     let rreq = build_route_request_cmd(&RouteRequestCmd {
         options: 0x00,
@@ -562,7 +585,7 @@ fn route_reply_and_mtorr_populate_ieee_and_path_cost() {
         false,
         false,
         1,
-        1,
+        2,
         &rreq,
     );
     host.handle_spinel_rx(&rreq_rx, 1_000_000).unwrap();

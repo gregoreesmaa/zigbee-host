@@ -102,7 +102,7 @@ impl ZigbeeHost {
                 .filter(|(_, rec)| rec.short_opt().is_some() || rec.link_key.is_some())
                 .map(|(&ieee, _)| ieee),
         );
-        self.sorted_export_ieees.sort_unstable();
+        debug_assert!(self.sorted_export_ieees.windows(2).all(|w| w[0] < w[1]));
         self.sorted_link_key_ieees.clear();
         self.sorted_link_key_ieees
             .extend(self.sorted_export_ieees.iter().copied().filter(|ieee| {
@@ -191,13 +191,13 @@ impl ZigbeeHost {
     pub fn export_device_entries(
         &self,
     ) -> impl Iterator<Item = (u16, u64, Option<&[u8; 16]>)> + '_ {
-        let mut entries: Vec<(u16, u64, Option<&[u8; 16]>)> = self
+        let entries: Vec<(u16, u64, Option<&[u8; 16]>)> = self
             .devices
             .iter()
             .filter(|(_, rec)| rec.short_opt().is_some() || rec.link_key.is_some())
             .map(|(&ieee, rec)| (rec.short_addr, ieee, rec.link_key.as_ref()))
             .collect();
-        entries.sort_unstable_by_key(|&(_, ieee, _)| ieee);
+        debug_assert!(entries.windows(2).all(|w| w[0].1 < w[1].1));
         entries.into_iter()
     }
 
@@ -228,13 +228,13 @@ impl ZigbeeHost {
     /// Export all per-device incoming NWK security frame counters `(source_ieee, frame_counter)`
     /// for NV persistence across coordinator restarts (sorted by IEEE address).
     pub fn export_incoming_frame_counters(&self) -> Vec<(u64, u32)> {
-        let mut out: Vec<(u64, u32)> = self
+        let out: Vec<(u64, u32)> = self
             .devices
             .iter()
             .filter(|(_, rec)| rec.has_nwk_fc())
             .map(|(&ieee, rec)| (ieee, rec.incoming_nwk_fc))
             .collect();
-        out.sort_unstable_by_key(|&(ieee, _)| ieee);
+        debug_assert!(out.windows(2).all(|w| w[0].0 < w[1].0));
         out
     }
 
@@ -344,6 +344,11 @@ impl ZigbeeHost {
         self.clear_previous_network_key();
         self.pending_tclk_keys.clear();
         self.pending_join_timeouts.clear();
+        self.pending_tclk_cmd_retries.clear();
+        self.last_confirm_keys.clear();
+        for slot in self.aps_frag_slots.iter_mut() {
+            slot.clear();
+        }
         self.child_keepalive_received.clear();
         for slot in self.tclk_cipher_cache.iter_mut() {
             *slot = None;
@@ -365,12 +370,7 @@ impl ZigbeeHost {
             }
             let dev_has_nwk_fc = dev.has_nwk_fc || dev.incoming_nwk_fc > 0;
             let dev_has_aps_fc = dev.has_aps_fc || dev.incoming_aps_fc > 0;
-            if dev_has_nwk_fc
-                || dev_has_aps_fc
-                || dev.link_key.is_some()
-                || has_valid_short
-                || dev.is_end_device
-            {
+            if dev_has_nwk_fc || dev_has_aps_fc || dev.link_key.is_some() || has_valid_short {
                 let rec = self.ensure_trusted_device_entry_mut(dev.ieee_addr);
                 if dev_has_nwk_fc
                     && (!rec.has_nwk_fc() || dev.incoming_nwk_fc > rec.incoming_nwk_fc)

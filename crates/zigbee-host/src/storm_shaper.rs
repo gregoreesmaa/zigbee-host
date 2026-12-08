@@ -1219,6 +1219,15 @@ impl StormShaper {
                 {
                     return false;
                 }
+                if self.pending_zcl.iter().any(|(addr, _, cmd)| {
+                    *addr == m
+                        && cmd.cluster_id == CLUSTER_LEVEL_CONTROL
+                        && cmd.cmd_id == ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF
+                        && cmd.payload_len >= 1
+                        && (cmd.payload[0] > 0) != target_on
+                }) {
+                    return false;
+                }
             }
             mi += 1;
         }
@@ -2227,7 +2236,10 @@ impl StormShaper {
                     }
                     6 => {
                         let drop_to_5 = active[0].saturating_add(BTT_WINDOW_US).max(gear2_at);
-                        settle_at.min(drop_to_5)
+                        let drop_to_3 = active[active.len() - 4]
+                            .saturating_add(BTT_WINDOW_US)
+                            .max(gear1_at);
+                        settle_at.min(drop_to_5).min(drop_to_3)
                     }
                     _ => {
                         let drop_to_6 =
@@ -2235,7 +2247,10 @@ impl StormShaper {
                         let drop_to_5 = active[active.len() - 6]
                             .saturating_add(BTT_WINDOW_US)
                             .max(gear2_at);
-                        drop_to_6.max(settle_at).min(drop_to_5)
+                        let drop_to_3 = active[active.len() - 4]
+                            .saturating_add(BTT_WINDOW_US)
+                            .max(gear1_at);
+                        drop_to_6.max(settle_at).min(drop_to_5).min(drop_to_3)
                     }
                 }
             }
@@ -2320,6 +2335,39 @@ impl StormShaper {
         } else {
             BroadcastClass::Interactive
         };
+
+        if self.pending_groupcasts.len() >= self.config.max_broadcast_queue {
+            let will_replace_or_remove_in_pg = match kind {
+                GroupcastKind::Off => self
+                    .pending_groupcasts
+                    .iter()
+                    .any(|q| q.group_id == group_id),
+                GroupcastKind::On => self.pending_groupcasts.iter().any(|q| {
+                    q.group_id == group_id
+                        && matches!(q.kind, GroupcastKind::Off | GroupcastKind::On)
+                }),
+                GroupcastKind::Level { with_on_off: true } => {
+                    self.pending_groupcasts.iter().any(|q| {
+                        q.group_id == group_id
+                            && matches!(q.kind, GroupcastKind::Off | GroupcastKind::Level { .. })
+                    })
+                }
+                GroupcastKind::Level { with_on_off: false } => {
+                    self.pending_groupcasts.iter().any(|q| {
+                        q.group_id == group_id
+                            && matches!(q.kind, GroupcastKind::Level { with_on_off: false })
+                    })
+                }
+                GroupcastKind::Color(sub) => self.pending_groupcasts.iter().any(|q| {
+                    q.group_id == group_id
+                        && matches!(q.kind, GroupcastKind::Color(ext) if sub.supersedes(ext))
+                }),
+            };
+            if !will_replace_or_remove_in_pg {
+                self.stats.broadcasts_throttled += 1;
+                return false;
+            }
+        }
 
         match kind {
             GroupcastKind::Off => {
@@ -2893,12 +2941,21 @@ impl StormShaper {
         };
 
         if class == BroadcastClass::Priority {
-            // Jump ahead of non-priority queued broadcasts, behind any earlier priority broadcasts.
-            let insert_pos = self
+            // Jump ahead of non-priority queued broadcasts, behind any earlier priority broadcasts,
+            // and strictly after any earlier group_state_mutation for the same group_id.
+            let mut insert_pos = self
                 .broadcast_queue
                 .iter()
                 .position(|q| q.class != BroadcastClass::Priority)
                 .unwrap_or(self.broadcast_queue.len());
+            if let Some(sem) = item.groupcast {
+                if let Some(last_mut_idx) = self.broadcast_queue.iter().rposition(|q| {
+                    q.group_state_mutation
+                        .is_some_and(|(gid, _)| gid == sem.group_id)
+                }) {
+                    insert_pos = insert_pos.max(last_mut_idx + 1);
+                }
+            }
             self.broadcast_queue.insert(insert_pos, item);
         } else {
             self.broadcast_queue.push_back(item);
@@ -3140,11 +3197,25 @@ impl StormShaper {
             }
 
             let pg_eligible = self.pending_groupcasts.iter().position(|item| {
-                self.btt_eligible_at_us(item.class, Some(item.enqueued_at_us), now_us) <= now_us
+                let blocked_by_mutation = self.broadcast_queue.iter().any(|q| {
+                    q.group_state_mutation
+                        .is_some_and(|(gid, _)| gid == item.group_id)
+                });
+                !blocked_by_mutation
+                    && self.btt_eligible_at_us(item.class, Some(item.enqueued_at_us), now_us)
+                        <= now_us
             });
             let mut bq_eligible: Option<(usize, u8)> = None;
             for (idx, item) in self.broadcast_queue.iter().enumerate() {
-                if self.broadcast_item_eligible_at_us(item, now_us) <= now_us {
+                let blocked_by_mutation = item.groupcast.is_some_and(|sem| {
+                    self.broadcast_queue.iter().take(idx).any(|q| {
+                        q.group_state_mutation
+                            .is_some_and(|(gid, _)| gid == sem.group_id)
+                    })
+                });
+                if !blocked_by_mutation
+                    && self.broadcast_item_eligible_at_us(item, now_us) <= now_us
+                {
                     let rank = class_rank(item.class);
                     if bq_eligible.is_none_or(|(_, best_rank)| rank < best_rank) {
                         bq_eligible = Some((idx, rank));

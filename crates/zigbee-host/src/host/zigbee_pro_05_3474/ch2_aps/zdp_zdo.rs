@@ -53,6 +53,9 @@ impl ZigbeeHost {
         now_us: u64,
         encode_body: &mut dyn FnMut(&Self, &mut [u8]) -> Result<usize, ApsZclError>,
     ) -> bool {
+        if src_addr == COORDINATOR_SHORT_ADDR || src_addr >= 0xFFF8 {
+            return false;
+        }
         let aps_cnt = self.shaper.alloc_aps_counter();
         let mut buf = [0u8; 96];
         let Ok(hdr_len) = ApsHeader::zdo(ApsDeliveryMode::Unicast, rsp_cluster, aps_cnt, true)
@@ -63,10 +66,14 @@ impl ZigbeeHost {
         let Ok(body_len) = encode_body(self, &mut buf[hdr_len..]) else {
             return false;
         };
-        if let Ok(frame) =
-            self.build_encrypted_nwk_data_spinel(src_addr, true, &buf[..hdr_len + body_len])
-        {
-            self.enqueue_reply_spinel(src_addr, frame, now_us);
+        let mut spinel_buf = [0u8; 3 + ieee802154_core::frame::MAX_PSDU_LEN];
+        if let Ok(len) = self.build_encrypted_nwk_data_spinel_into(
+            src_addr,
+            true,
+            &buf[..hdr_len + body_len],
+            &mut spinel_buf,
+        ) {
+            self.enqueue_reply_spinel_slice(src_addr, &spinel_buf[..len], now_us);
             true
         } else {
             false
@@ -162,6 +169,14 @@ impl ZigbeeHost {
                     .ieee_to_short(annce.ieee_addr)
                     .filter(|&s| s != annce.nwk_addr)
                 {
+                    let annce_has_tclk = self
+                        .devices
+                        .get(&annce.ieee_addr)
+                        .and_then(|r| r.link_key.as_ref())
+                        .is_some();
+                    if !is_direct_hop && (annce_has_tclk || !self.is_permit_join_open(now_us)) {
+                        return Ok(Some((HostEvent::IgnoredMacFrame(FrameType::Data), None)));
+                    }
                     self.neighbors.remove(old_short);
                     self.neighbor_link_costs.remove(&old_short);
                     let old_sleepy = self.sleepy_neighbors.remove(&old_short);

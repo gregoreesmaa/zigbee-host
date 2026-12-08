@@ -1166,7 +1166,11 @@ impl GpDuplicateTable {
                 self.count -= 1;
             }
             if entry.occupied {
-                if entry.app_id == app_id && entry.device_id == device_id && entry.endpoint == ep {
+                if entry.app_id == app_id
+                    && entry.device_id == device_id
+                    && entry.endpoint == ep
+                    && entry.mac_seq == mac_seq
+                {
                     matched_idx = Some(i);
                 }
                 if entry.lru_seq < oldest_seq {
@@ -1178,16 +1182,8 @@ impl GpDuplicateTable {
             }
         }
 
-        if let Some(idx) = matched_idx {
-            let entry = &mut self.entries[idx];
-            if entry.mac_seq == mac_seq {
-                return true;
-            }
-            self.seq = self.seq.wrapping_add(1);
-            entry.mac_seq = mac_seq;
-            entry.expires_at_us = now_us.saturating_add(GP_DUPLICATE_TIMEOUT_US);
-            entry.lru_seq = self.seq;
-            return false;
+        if matched_idx.is_some() {
+            return true;
         }
 
         let target = first_free.unwrap_or(oldest_idx);

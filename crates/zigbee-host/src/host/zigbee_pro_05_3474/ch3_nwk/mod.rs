@@ -302,6 +302,7 @@ impl ZigbeeHost {
         // `NWK Leave (request=1, rejoin=1, remove_children=0, radius=1)` so the orphaned End
         // Device immediately rejoins a valid parent.
         if nwk_header.frame_ctrl.end_device_initiator
+            && mac.prefix.dst_addr != Addr::Short(MAC_BROADCAST_ADDR)
             && src_addr != COORDINATOR_SHORT_ADDR
             && src_addr < 0xFFF8
             && (mac.prefix.src_addr == Addr::Short(src_addr)
@@ -468,17 +469,30 @@ impl ZigbeeHost {
                 && nwk_payload.first() == Some(&NWK_CMD_ROUTE_RECORD);
             if !is_route_record && nwk_header.dst_addr == COORDINATOR_SHORT_ADDR {
                 if let Addr::Short(mac_src) = mac.prefix.src_addr {
-                    if mac_src != src_addr
-                        && mac_src != COORDINATOR_SHORT_ADDR
-                        && mac_src < 0xFFF8
-                        && self
+                    if mac_src != src_addr && mac_src != COORDINATOR_SHORT_ADDR && mac_src < 0xFFF8
+                    {
+                        if self
+                            .neighbors
+                            .get(src_addr)
+                            .is_some_and(|n| n.device_type == DeviceType::EndDevice)
+                        {
+                            if let Some(src_ieee) = nwk_header
+                                .src_ieee
+                                .or_else(|| self.short_to_ieee.get(&src_addr).copied())
+                            {
+                                self.handle_direct_child_roamed(mac_src, src_addr, src_ieee);
+                                self.source_routes
+                                    .insert_slice(src_addr, &[mac_src], now_us);
+                            }
+                        } else if self
                             .neighbors
                             .get(src_addr)
                             .is_none_or(|n| n.outgoing_cost == 0)
-                        && self.source_routes.get_relays(src_addr).is_none()
-                    {
-                        self.source_routes
-                            .insert_slice(src_addr, &[mac_src], now_us);
+                            && self.source_routes.get_relays(src_addr).is_none()
+                        {
+                            self.source_routes
+                                .insert_slice(src_addr, &[mac_src], now_us);
+                        }
                     }
                 }
             }

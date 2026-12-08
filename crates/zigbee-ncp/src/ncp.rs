@@ -1229,7 +1229,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
             };
 
         let (event, aps_meta) = match self.host.as_mut() {
-            Some(host) => host.handle_mac_psdu_rx_raw(psdu, rx_lqi_opt, now_us)?,
+            Some(host) => host.handle_mac_psdu_rx_raw_zero_alloc(psdu, rx_lqi_opt, now_us)?,
             None => return Ok(None),
         };
         let rx_lqi = rx_lqi_opt.unwrap_or(DEFAULT_LINK_QUALITY);
@@ -2329,8 +2329,26 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 cluster_id,
                 payload,
             } => {
+                let mut zcl_stack = [0u8; MAX_PSDU_LEN];
+                let payload_slice: &[u8] = if payload.is_empty() {
+                    if let Some(scratch) = self.host.as_deref().map(ZigbeeHost::last_rx_zcl_payload)
+                    {
+                        let n = scratch.len().min(zcl_stack.len());
+                        zcl_stack[..n].copy_from_slice(&scratch[..n]);
+                        &zcl_stack[..n]
+                    } else {
+                        payload.as_slice()
+                    }
+                } else {
+                    payload.as_slice()
+                };
                 if *src_ep == 0 {
-                    self.emit_zdo_incoming_rsp(*src_addr, *cluster_id, payload, aps_meta.as_ref());
+                    self.emit_zdo_incoming_rsp(
+                        *src_addr,
+                        *cluster_id,
+                        payload_slice,
+                        aps_meta.as_ref(),
+                    );
                 } else {
                     if *cluster_id == zigbee_host::CLUSTER_GREEN_POWER
                         && *src_ep == zigbee_host::ENDPOINT_GREEN_POWER
@@ -2341,7 +2359,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                         sniff_zcl_gp_commissioning_mode(
                             &mut self.gp_commissioning_until_us,
                             &mut self.gp_commissioning_exit_on_pairing,
-                            payload,
+                            payload_slice,
                             now_us,
                         );
                     }
@@ -2349,7 +2367,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                         *src_addr,
                         *src_ep,
                         *cluster_id,
-                        payload,
+                        payload_slice,
                         link_quality,
                         now_us,
                         aps_meta.as_ref(),

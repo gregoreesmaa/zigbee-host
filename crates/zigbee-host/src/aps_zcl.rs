@@ -2007,9 +2007,15 @@ pub fn parse_remove_device_aps(
             aux.key_type as u8,
         )));
     }
-    let (fc, plaintext) =
-        decrypt_aps_command_payload(bytes, hdr_len, tc_link_key, fallback_tc_ieee)?;
-    let cmd = RemoveDeviceCommand::parse(&plaintext)?;
+    let mut plaintext = zeroize::Zeroizing::new([0u8; 16]);
+    let (fc, plaintext_len) = decrypt_aps_command_payload_into(
+        bytes,
+        hdr_len,
+        tc_link_key,
+        fallback_tc_ieee,
+        plaintext.as_mut_slice(),
+    )?;
+    let cmd = RemoveDeviceCommand::parse(&plaintext[..plaintext_len])?;
     Ok((aps_hdr, fc, cmd))
 }
 

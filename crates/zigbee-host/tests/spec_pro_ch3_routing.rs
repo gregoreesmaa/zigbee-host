@@ -437,6 +437,27 @@ fn route_request_for_direct_end_device_child_replies_with_route_reply() {
 
     let requester_short = 0x2010u16;
     let requester_ieee = 0x0015_8D00_EE02_0002u64;
+    // Establish bidirectional link cost for `requester_short` via Link Status before RREQ (I7-2).
+    let ls_payload = [
+        zigbee_host::NWK_CMD_LINK_STATUS,
+        0x61, // first=1, last=1, count=1
+        0x00,
+        0x00, // coordinator 0x0000
+        0x11, // incoming_cost=1, outgoing_cost=1
+    ];
+    let ls_rx = build_secured_nwk_spinel(
+        requester_short,
+        requester_short,
+        NWK_BROADCAST_ROUTERS,
+        requester_ieee,
+        NwkFrameType::Command,
+        1,
+        None,
+        &ls_payload,
+    );
+    host.handle_spinel_rx(&ls_rx, 9_000).unwrap();
+    let _ = host.tick(9_000);
+
     let rreq = build_route_request_cmd(&RouteRequestCmd {
         options: 0,
         route_req_id: 0x42,
@@ -450,7 +471,7 @@ fn route_request_for_direct_end_device_child_replies_with_route_reply() {
         NWK_BROADCAST_ROUTERS,
         requester_ieee,
         NwkFrameType::Command,
-        1,
+        2,
         None,
         &rreq,
     );
@@ -491,7 +512,7 @@ fn route_request_for_direct_end_device_child_replies_with_route_reply() {
         NWK_BROADCAST_ROUTERS,
         requester_ieee,
         NwkFrameType::Command,
-        2,
+        3,
         None,
         &rreq_other,
     );

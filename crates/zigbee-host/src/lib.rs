@@ -4006,6 +4006,16 @@ mod tests {
 
         let cfg = ZigbeeHostConfig::new(0x1A62, COORD_IEEE, TEST_NWK_KEY, 15);
         let mut host = ZigbeeHost::new(cfg);
+        host.neighbors_mut().upsert(NeighborEntry {
+            short_addr: 0x3333,
+            ext_addr: Some(DEVICE_IEEE),
+            device_type: DeviceType::Router,
+            incoming_cost: 1,
+            outgoing_cost: 1,
+            age: 0,
+            lqi: 255,
+            last_seen_us: 1_000,
+        });
 
         // 2. Incoming NWK Route Request targeting coordinator -> auto-replies with Route Reply.
         let rreq_no_ieee = RouteRequestCmd {
@@ -7071,6 +7081,16 @@ mod tests {
         raw.truncate(sp_len);
 
         host.permit_join(60, 0);
+        host.neighbors_mut().upsert(NeighborEntry {
+            short_addr: relay_short,
+            ext_addr: Some(relay_ieee),
+            device_type: DeviceType::Router,
+            incoming_cost: 1,
+            outgoing_cost: 1,
+            age: 0,
+            lqi: 255,
+            last_seen_us: 1_000,
+        });
         assert_eq!(
             host.handle_spinel_rx(&raw, 1_000).unwrap(),
             HostEvent::NwkCommand {
@@ -13283,9 +13303,9 @@ mod tests {
             }
         );
 
-        // Stale route is cleared, while S11-3 preserves verified TCLK and incoming NWK/APS FCs
+        // S11-1 & S11-3: Preserve source_routes, verified TCLK, and incoming NWK/APS FCs
         // against unauthenticated MAC Association Request spoofing during permit_join.
-        assert!(host.source_routes().get_relays(dev_short).is_none());
+        assert!(host.source_routes().get_relays(dev_short).is_some());
         assert!(!host.export_incoming_frame_counters().is_empty());
         assert!(!host.export_incoming_aps_frame_counters().is_empty());
         let after_snap = host.export_snapshot();
@@ -13882,6 +13902,16 @@ mod tests {
         let mut host = ZigbeeHost::new(ZigbeeHostConfig::new(0x1A62, COORD_IEEE, TEST_NWK_KEY, 15));
         let router_short = 0x2001u16;
         let router_ieee = 0x0015_8D00_2001_0001u64;
+        host.neighbors_mut().upsert(NeighborEntry {
+            short_addr: router_short,
+            ext_addr: Some(router_ieee),
+            device_type: DeviceType::Router,
+            incoming_cost: 1,
+            outgoing_cost: 1,
+            age: 0,
+            lqi: 255,
+            last_seen_us: 10_000,
+        });
 
         let rreq = build_route_request_cmd(&RouteRequestCmd {
             options: 0,

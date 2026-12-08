@@ -300,20 +300,19 @@ pub(crate) fn handle_send_af_data(
             let mut aps_buf = [0u8; MAX_PSDU_LEN];
             let hdr_len = aps.encode_into(&mut aps_buf);
             let total = hdr_len + req.data.len();
-            if total <= MAX_PSDU_LEN {
-                aps_buf[hdr_len..total].copy_from_slice(req.data);
-                let ok = host.enqueue_aps_broadcast(
-                    NWK_BROADCAST_RX_ON_IDLE,
-                    req.radius,
-                    aps_buf[..total].to_vec(),
-                );
-                if !interpan_active {
-                    flush_host_spinel_into(Some(host), spinel_tx, use_ot_stream_raw_meta, now_us);
-                }
-                ok
-            } else {
-                false
+            if total > MAX_PSDU_LEN - 37 {
+                return (ZnpStatus::InvalidParam.as_u8(), gp_keys_mutated, None);
             }
+            aps_buf[hdr_len..total].copy_from_slice(req.data);
+            let ok = host.enqueue_aps_broadcast(
+                NWK_BROADCAST_RX_ON_IDLE,
+                req.radius,
+                aps_buf[..total].to_vec(),
+            );
+            if !interpan_active {
+                flush_host_spinel_into(Some(host), spinel_tx, use_ot_stream_raw_meta, now_us);
+            }
+            ok
         }
         // Broadcast
         0x0F => {
@@ -341,16 +340,15 @@ pub(crate) fn handle_send_af_data(
             let mut aps_buf = [0u8; MAX_PSDU_LEN];
             let hdr_len = aps.encode_into(&mut aps_buf);
             let total = hdr_len + req.data.len();
-            if total <= MAX_PSDU_LEN {
-                aps_buf[hdr_len..total].copy_from_slice(req.data);
-                let ok = host.enqueue_aps_broadcast(nwk_dst, req.radius, aps_buf[..total].to_vec());
-                if !interpan_active {
-                    flush_host_spinel_into(Some(host), spinel_tx, use_ot_stream_raw_meta, now_us);
-                }
-                ok
-            } else {
-                false
+            if total > MAX_PSDU_LEN - 37 {
+                return (ZnpStatus::InvalidParam.as_u8(), gp_keys_mutated, None);
             }
+            aps_buf[hdr_len..total].copy_from_slice(req.data);
+            let ok = host.enqueue_aps_broadcast(nwk_dst, req.radius, aps_buf[..total].to_vec());
+            if !interpan_active {
+                flush_host_spinel_into(Some(host), spinel_tx, use_ot_stream_raw_meta, now_us);
+            }
+            ok
         }
         // Short unicast (or broadcast if dst_short >= 0xFFF8) or IEEE unicast (0x03)
         0x02 | 0x03 => {
@@ -374,25 +372,16 @@ pub(crate) fn handle_send_af_data(
                 let mut aps_buf = [0u8; MAX_PSDU_LEN];
                 let hdr_len = aps.encode_into(&mut aps_buf);
                 let total = hdr_len + req.data.len();
-                if total <= MAX_PSDU_LEN {
-                    aps_buf[hdr_len..total].copy_from_slice(req.data);
-                    let ok = host.enqueue_aps_broadcast(
-                        dst_short,
-                        req.radius,
-                        aps_buf[..total].to_vec(),
-                    );
-                    if !interpan_active {
-                        flush_host_spinel_into(
-                            Some(host),
-                            spinel_tx,
-                            use_ot_stream_raw_meta,
-                            now_us,
-                        );
-                    }
-                    ok
-                } else {
-                    false
+                if total > MAX_PSDU_LEN - 37 {
+                    return (ZnpStatus::InvalidParam.as_u8(), gp_keys_mutated, None);
                 }
+                aps_buf[hdr_len..total].copy_from_slice(req.data);
+                let ok =
+                    host.enqueue_aps_broadcast(dst_short, req.radius, aps_buf[..total].to_vec());
+                if !interpan_active {
+                    flush_host_spinel_into(Some(host), spinel_tx, use_ot_stream_raw_meta, now_us);
+                }
+                ok
             } else {
                 // Sniff ZCL Groups commands (cluster 0x0004: AddGroup 0x00, RemoveGroup 0x03,
                 // RemoveAllGroups 0x04) to keep group_members and StormShaper in sync.

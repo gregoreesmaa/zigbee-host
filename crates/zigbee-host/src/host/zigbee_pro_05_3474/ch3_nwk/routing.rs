@@ -371,24 +371,20 @@ impl ZigbeeHost {
         if is_many_to_one {
             return Ok(());
         }
-        let mac_src_short = match mac_src {
-            Addr::Short(s) => Some(s),
-            _ => None,
+        let Addr::Short(nb_short) = mac_src else {
+            return Ok(());
         };
-        let mut link_cost = incoming_cost.max(1);
-        if let Some(nb_short) = mac_src_short {
-            if let Some(&(outgoing_cost, _)) = self.neighbor_link_costs.get(&nb_short) {
-                if outgoing_cost == 0 {
-                    return Ok(());
-                }
-                link_cost = incoming_cost.max(outgoing_cost).max(1);
-            } else if let Some(nb) = self.neighbors.get(nb_short) {
-                if nb.outgoing_cost == 0 {
-                    return Ok(());
-                }
-                link_cost = incoming_cost.max(nb.outgoing_cost).max(1);
-            }
+        let outgoing_cost = if let Some(&(c, _)) = self.neighbor_link_costs.get(&nb_short) {
+            c
+        } else if let Some(nb) = self.neighbors.get(nb_short) {
+            nb.outgoing_cost
+        } else {
+            return Ok(());
+        };
+        if outgoing_cost == 0 {
+            return Ok(());
         }
+        let link_cost = incoming_cost.max(outgoing_cost).max(1);
         let responder = if req.dst_addr == COORDINATOR_SHORT_ADDR {
             Some((COORDINATOR_SHORT_ADDR, self.config.ext_addr))
         } else if req.dst_addr < 0xFFF8 {
@@ -592,6 +588,18 @@ impl ZigbeeHost {
                                                 &target_addr.to_le_bytes(),
                                             );
                                             self.push_immediate_tx(rm_short);
+                                            if !was_sleepy {
+                                                let rm_ext = self.encode_spinel_remove(
+                                                    ieee802154_core::spinel::SpinelProp::MacSrcMatchExtEntries,
+                                                    &child_ieee.to_le_bytes(),
+                                                );
+                                                self.push_immediate_tx(rm_ext);
+                                                for alias_rm in self
+                                                    .remove_rejoin_poll_aliases_for_ieee(child_ieee)
+                                                {
+                                                    self.push_immediate_tx(alias_rm);
+                                                }
+                                            }
                                         }
                                         self.enqueue_reply_spinel(new_short, frame, now_us);
                                         if was_sleepy && self.indirect_tx_len(child_ieee) > 0 {

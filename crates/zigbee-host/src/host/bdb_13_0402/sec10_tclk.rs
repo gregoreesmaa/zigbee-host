@@ -612,13 +612,27 @@ impl ZigbeeHost {
                     && src_short != COORDINATOR_SHORT_ADDR
                     && src_short < 0xFFF8
                 {
-                    self.handle_direct_child_roamed(pjt.parent_short, src_short, cmd.src_ieee);
-                    self.bind_short_to_ieee(src_short, cmd.src_ieee);
-                    self.seed_fallback_source_route_from_parent(
-                        pjt.parent_short,
-                        src_short,
-                        now_us,
-                    );
+                    let blocked_by_tclk_collision = self
+                        .short_to_ieee
+                        .get(&src_short)
+                        .copied()
+                        .is_some_and(|existing_ieee| {
+                            existing_ieee != cmd.src_ieee
+                                && self
+                                    .devices
+                                    .get(&existing_ieee)
+                                    .and_then(|r| r.link_key)
+                                    .is_some()
+                        });
+                    if !blocked_by_tclk_collision {
+                        self.handle_direct_child_roamed(pjt.parent_short, src_short, cmd.src_ieee);
+                        self.bind_short_to_ieee(src_short, cmd.src_ieee);
+                        self.seed_fallback_source_route_from_parent(
+                            pjt.parent_short,
+                            src_short,
+                            now_us,
+                        );
+                    }
                 }
             }
         }
@@ -691,7 +705,12 @@ impl ZigbeeHost {
         }
         if req.key_type == REQUEST_KEY_TYPE_TC_LINK_KEY {
             if use_initial_join_key && !self.install_code_keys.contains_key(&aps_originator_ieee) {
-                if self.join_uses_install_code_key || !self.is_permit_join_open(now_us) {
+                if self.join_uses_install_code_key
+                    || (!self.is_permit_join_open(now_us)
+                        && !self
+                            .pending_join_timeouts
+                            .contains_key(&aps_originator_ieee))
+                {
                     return Err(HostError::ApsZcl(ApsZclError::SecurityNotEnabled));
                 }
             }

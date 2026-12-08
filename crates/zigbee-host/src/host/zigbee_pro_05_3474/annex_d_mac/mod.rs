@@ -99,6 +99,7 @@ impl ZigbeeHost {
                 {
                     return Ok((HostEvent::IgnoredMacFrame(FrameType::MacCommand), None));
                 }
+                let mut preserve_verified_existing = false;
                 let (assigned_short, status) = if !self.is_permit_join_open(now_us)
                     || (self.join_uses_install_code_key
                         && !self.install_code_keys.contains_key(&device_ieee))
@@ -146,7 +147,15 @@ impl ZigbeeHost {
                     } else if let Some(short_addr) =
                         existing_short.or_else(|| self.alloc_router_short_addr())
                     {
-                        if !self.bind_short_to_ieee(short_addr, device_ieee) {
+                        let has_verified_tclk = self
+                            .devices
+                            .get(&device_ieee)
+                            .and_then(|r| r.link_key)
+                            .is_some();
+                        preserve_verified_existing = has_verified_tclk && existing_short.is_some();
+                        if !preserve_verified_existing
+                            && !self.bind_short_to_ieee(short_addr, device_ieee)
+                        {
                             (MAC_BROADCAST_ADDR, MAC_ASSOC_STATUS_PAN_AT_CAPACITY)
                         } else {
                             if let Some(evict_ieee) = evict_denied_ieee {
@@ -159,70 +168,74 @@ impl ZigbeeHost {
                                     }
                                 }
                             }
-                            self.source_routes.remove(short_addr);
-                            self.aps_dup_table.remove_src(short_addr);
-                            self.shaper.purge_device(short_addr);
-                            let has_verified_tclk = self
-                                .devices
-                                .get(&device_ieee)
-                                .and_then(|r| r.link_key)
-                                .is_some();
-                            if !has_verified_tclk {
-                                if let Some(rec) = self.devices.get_mut(&device_ieee) {
-                                    rec.incoming_nwk_fc = 0;
-                                    rec.incoming_aps_fc = 0;
-                                    rec.flags &= !(DEV_FLAG_HAS_NWK_FC | DEV_FLAG_HAS_APS_FC);
-                                }
-                                self.invalidate_tclk_cipher_cache(device_ieee);
-                                self.pending_tclk_keys.remove(&device_ieee);
-                            } else {
+                            if preserve_verified_existing {
+                                // S11-1: Do not let an unauthenticated MAC Association Request
+                                // wipe routing/dedup/child/indirect state of an already-bound
+                                // verified-TCLK device; only arm pending FC reset & join timeout
+                                // so a legitimate factory-reset device can still complete TCLK
+                                // re-pairing after permit-join closes (S12-3).
                                 self.record_pending_tc_rejoin_fc_reset(device_ieee, now_us);
-                            }
-                            let rx_on_when_idle = (capability & (1 << 3)) != 0;
-                            let mut child_state_changed = false;
-                            if !is_ffd {
-                                child_state_changed |= self.add_end_device_child(device_ieee);
-                                self.child_keepalive_received.insert(device_ieee);
-                                child_state_changed |=
-                                    self.end_device_timeouts.remove(&short_addr).is_some();
-                                child_state_changed |=
-                                    self.set_neighbor_rx_on_when_idle(short_addr, rx_on_when_idle);
-                                self.upsert_neighbor(NeighborEntry {
-                                    short_addr,
-                                    ext_addr: Some(device_ieee),
-                                    device_type: DeviceType::EndDevice,
-                                    incoming_cost,
-                                    outgoing_cost: 1,
-                                    age: 0,
-                                    lqi,
-                                    last_seen_us: now_us,
-                                });
                             } else {
-                                self.clear_aged_out_child(device_ieee);
-                                child_state_changed |= self.remove_end_device_child(device_ieee);
-                                child_state_changed |= self.sleepy_neighbors.remove(&short_addr);
-                                child_state_changed |=
-                                    self.end_device_timeouts.remove(&short_addr).is_some();
-                                if self
-                                    .neighbors
-                                    .get(short_addr)
-                                    .is_some_and(|n| n.device_type == DeviceType::EndDevice)
-                                {
-                                    self.neighbors.remove(short_addr);
-                                    self.neighbor_link_costs.remove(&short_addr);
+                                self.source_routes.remove(short_addr);
+                                self.aps_dup_table.remove_src(short_addr);
+                                self.shaper.purge_device(short_addr);
+                                if !has_verified_tclk {
+                                    if let Some(rec) = self.devices.get_mut(&device_ieee) {
+                                        rec.incoming_nwk_fc = 0;
+                                        rec.incoming_aps_fc = 0;
+                                        rec.flags &= !(DEV_FLAG_HAS_NWK_FC | DEV_FLAG_HAS_APS_FC);
+                                    }
+                                    self.invalidate_tclk_cipher_cache(device_ieee);
+                                    self.pending_tclk_keys.remove(&device_ieee);
+                                } else {
+                                    self.record_pending_tc_rejoin_fc_reset(device_ieee, now_us);
+                                }
+                                let rx_on_when_idle = (capability & (1 << 3)) != 0;
+                                let mut child_state_changed = false;
+                                if !is_ffd {
+                                    child_state_changed |= self.add_end_device_child(device_ieee);
+                                    self.child_keepalive_received.insert(device_ieee);
+                                    child_state_changed |=
+                                        self.end_device_timeouts.remove(&short_addr).is_some();
+                                    child_state_changed |= self
+                                        .set_neighbor_rx_on_when_idle(short_addr, rx_on_when_idle);
+                                    self.upsert_neighbor(NeighborEntry {
+                                        short_addr,
+                                        ext_addr: Some(device_ieee),
+                                        device_type: DeviceType::EndDevice,
+                                        incoming_cost,
+                                        outgoing_cost: 1,
+                                        age: 0,
+                                        lqi,
+                                        last_seen_us: now_us,
+                                    });
+                                } else {
+                                    self.clear_aged_out_child(device_ieee);
+                                    child_state_changed |=
+                                        self.remove_end_device_child(device_ieee);
+                                    child_state_changed |=
+                                        self.sleepy_neighbors.remove(&short_addr);
+                                    child_state_changed |=
+                                        self.end_device_timeouts.remove(&short_addr).is_some();
+                                    if self
+                                        .neighbors
+                                        .get(short_addr)
+                                        .is_some_and(|n| n.device_type == DeviceType::EndDevice)
+                                    {
+                                        self.neighbors.remove(short_addr);
+                                        self.neighbor_link_costs.remove(&short_addr);
+                                    }
+                                }
+                                if child_state_changed {
+                                    self.addr_table_dirty = true;
                                 }
                             }
-                            if child_state_changed {
-                                self.addr_table_dirty = true;
-                            }
-                            if !has_verified_tclk {
-                                self.record_pending_join_timeout(
-                                    device_ieee,
-                                    COORDINATOR_SHORT_ADDR,
-                                    short_addr,
-                                    now_us,
-                                );
-                            }
+                            self.record_pending_join_timeout(
+                                device_ieee,
+                                COORDINATOR_SHORT_ADDR,
+                                short_addr,
+                                now_us,
+                            );
                             (short_addr, MAC_ASSOC_STATUS_SUCCESS)
                         }
                     } else {
@@ -252,7 +265,7 @@ impl ZigbeeHost {
                 if should_enqueue {
                     let rsp_psdu =
                         self.build_association_response_psdu(device_ieee, assigned_short, status)?;
-                    if !is_denied {
+                    if !is_denied && !preserve_verified_existing {
                         self.mark_sent_ext_nonce_ieee(device_ieee);
                         self.pending_rejoin_sleepy.remove(&device_ieee);
                         if self.indirect_tx_queue.remove(&device_ieee).is_some()
