@@ -178,36 +178,25 @@ impl ZigbeeHost {
                     if let Some(Ok((fc, len))) = pending_res {
                         (fc, len, true, false)
                     } else {
-                        // S11-1: Allow a factory-reset Zigbee 3.0 device whose verified TCLK is
-                        // preserved in `self.devices` to re-pair ONLY while `permit_join` is open
-                        // (and install-code policy is satisfied) by falling back to its initial
-                        // join key (install-code key if registered, else `ZigBeeAlliance09`)
-                        // strictly for `APS_CMD_REQUEST_KEY`.
+                        // S11-2: Allow a factory-reset Zigbee 3.0 device whose verified TCLK is
+                        // preserved in `self.devices` to re-pair ONLY on explicit unsecured join
+                        // paths (`pending_join_timeouts`, armed by MAC Association and
+                        // `UpdateDeviceStatus::StandardUnsecuredJoin`, NOT Trust Center Rejoin)
+                        // when install-code policy is satisfied, strictly for
+                        // `APS_CMD_REQUEST_KEY`.
                         let allow_initial_fallback = self
                             .devices
                             .get(&aps_originator_ieee)
                             .and_then(|r| r.link_key.as_ref())
                             .is_some()
-                            && (self.is_permit_join_open(now_us)
-                                || self
-                                    .pending_join_timeouts
-                                    .contains_key(&aps_originator_ieee))
-                            && (!self.join_uses_install_code_key
-                                || self.install_code_keys.contains_key(&aps_originator_ieee))
                             && self
-                                .pending_tc_rejoin_fc_reset
+                                .pending_join_timeouts
                                 .get(&aps_originator_ieee)
-                                .is_some_and(|&ts| {
-                                    now_us.saturating_sub(ts)
-                                        <= crate::host::PENDING_TC_REJOIN_FC_RESET_TTL_US
+                                .is_some_and(|p| {
+                                    now_us < p.deadline_us && p.device_short == src_addr
                                 })
-                            && (self
-                                .ieee_to_short(aps_originator_ieee)
-                                .is_none_or(|s| s == src_addr)
-                                || self
-                                    .pending_join_timeouts
-                                    .get(&aps_originator_ieee)
-                                    .is_some_and(|p| p.device_short == src_addr));
+                            && (!self.join_uses_install_code_key
+                                || self.install_code_keys.contains_key(&aps_originator_ieee));
                         let initial_fallback = if allow_initial_fallback {
                             let res = if let Some(ic_key) =
                                 self.install_code_keys.get(&aps_originator_ieee)

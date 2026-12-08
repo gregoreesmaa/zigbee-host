@@ -442,6 +442,7 @@ fn denied_rejoin_response_to_sed_queued_in_indirect_tx() {
             device_ieee: unsec_sed_ieee,
             assigned_short: 0xFFFF,
             status: MAC_ASSOC_STATUS_PAN_ACCESS_DENIED,
+            secured: false,
         }
     );
     assert_eq!(
@@ -495,6 +496,7 @@ fn denied_rejoin_response_to_sed_queued_in_indirect_tx() {
             device_ieee: sec_sed_ieee,
             assigned_short: 0xFFFF,
             status: MAC_ASSOC_STATUS_PAN_AT_CAPACITY,
+            secured: true,
         }
     );
     assert_eq!(
@@ -549,6 +551,7 @@ fn unsecured_tc_rejoin_sed_restores_child_state_on_device_annce() {
             device_ieee: sed_ieee,
             assigned_short: sed_short,
             status: MAC_ASSOC_STATUS_SUCCESS,
+            secured: false,
         }
     );
     // Unauthenticated Rejoin Request must NOT prematurely mutate end_device_children/neighbors.

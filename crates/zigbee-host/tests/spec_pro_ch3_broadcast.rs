@@ -228,6 +228,7 @@ fn join_direct_end_device(
             device_ieee: ieee,
             assigned_short: short_addr,
             status: MAC_ASSOC_STATUS_SUCCESS,
+            secured: true,
         }
     );
     // Drain the Rejoin Response (and any MacSrcMatch updates) so tests start clean.

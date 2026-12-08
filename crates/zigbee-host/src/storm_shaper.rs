@@ -1971,22 +1971,25 @@ impl StormShaper {
                 return None;
             }
             // Supersede any un-ACKed in-flight actuator command to the same tuple & axis so stale
-            // retries cannot rubber-band sliders or reverse newer commands.
-            remove_in_flight_for_addr(
-                &mut self.in_flight,
-                &mut self.next_in_flight_timeout_us,
-                &mut self.canceled_aps_confirms,
-                true,
-                dst_addr,
-                |tx| {
-                    tx.dst_ep == dst_ep
-                        && tx.src_ep == src_ep
-                        && tx.cluster_id == cluster_id
-                        && tx.profile_id == profile_id
-                        && Self::is_coalesceable_actuator_zcl(tx.cluster_id, &tx.payload)
-                        && Self::zcl_cmd_supersedes(cluster_id, incoming_cmd_id, tx.payload[2])
-                },
-            );
+            // retries cannot rubber-band sliders or reverse newer commands, unless a queued barrier
+            // for this endpoint separates the in-flight command from this newer command (L4-3).
+            if barrier_start == 0 {
+                remove_in_flight_for_addr(
+                    &mut self.in_flight,
+                    &mut self.next_in_flight_timeout_us,
+                    &mut self.canceled_aps_confirms,
+                    true,
+                    dst_addr,
+                    |tx| {
+                        tx.dst_ep == dst_ep
+                            && tx.src_ep == src_ep
+                            && tx.cluster_id == cluster_id
+                            && tx.profile_id == profile_id
+                            && Self::is_coalesceable_actuator_zcl(tx.cluster_id, &tx.payload)
+                            && Self::zcl_cmd_supersedes(cluster_id, incoming_cmd_id, tx.payload[2])
+                    },
+                );
+            }
             if !is_zdo
                 && Self::is_state_mutating_on_off_or_level(cluster_id, dst_ep, &payload)
                 && !self.pending_verifications.is_empty()
@@ -2408,30 +2411,45 @@ impl StormShaper {
             BroadcastClass::Interactive
         };
 
+        let barrier_start = self
+            .broadcast_queue
+            .iter()
+            .rposition(|q| q.is_group_barrier_for(group_id))
+            .map_or(0, |idx| idx + 1);
+        let min_cancel_pg_seq = if barrier_start > 0 {
+            self.broadcast_queue[barrier_start - 1].seq
+        } else {
+            0
+        };
+
         if self.pending_groupcasts.len() >= self.config.max_broadcast_queue {
             let will_replace_or_remove_in_pg = match kind {
                 GroupcastKind::Off => self
                     .pending_groupcasts
                     .iter()
-                    .any(|q| q.group_id == group_id),
+                    .any(|q| q.group_id == group_id && q.seq > min_cancel_pg_seq),
                 GroupcastKind::On => self.pending_groupcasts.iter().any(|q| {
                     q.group_id == group_id
+                        && q.seq > min_cancel_pg_seq
                         && matches!(q.kind, GroupcastKind::Off | GroupcastKind::On)
                 }),
                 GroupcastKind::Level { with_on_off: true } => {
                     self.pending_groupcasts.iter().any(|q| {
                         q.group_id == group_id
+                            && q.seq > min_cancel_pg_seq
                             && matches!(q.kind, GroupcastKind::Off | GroupcastKind::Level { .. })
                     })
                 }
                 GroupcastKind::Level { with_on_off: false } => {
                     self.pending_groupcasts.iter().any(|q| {
                         q.group_id == group_id
+                            && q.seq > min_cancel_pg_seq
                             && matches!(q.kind, GroupcastKind::Level { with_on_off: false })
                     })
                 }
                 GroupcastKind::Color(sub) => self.pending_groupcasts.iter().any(|q| {
                     q.group_id == group_id
+                        && q.seq > min_cancel_pg_seq
                         && matches!(q.kind, GroupcastKind::Color(ext) if sub.supersedes(ext))
                 }),
             };
@@ -2441,11 +2459,6 @@ impl StormShaper {
             }
         }
 
-        let barrier_start = self
-            .broadcast_queue
-            .iter()
-            .rposition(|q| q.is_group_barrier_for(group_id))
-            .map_or(0, |idx| idx + 1);
         let seq = self.next_bcast_seq();
 
         match kind {
@@ -2466,6 +2479,7 @@ impl StormShaper {
                 let before = self.pending_groupcasts.len();
                 self.pending_groupcasts.retain(|q| {
                     !(q.group_id == group_id
+                        && q.seq > min_cancel_pg_seq
                         && matches!(
                             q.kind,
                             GroupcastKind::Level { .. } | GroupcastKind::Color(_)
@@ -2474,6 +2488,7 @@ impl StormShaper {
                 self.stats.deduped_commands += (before - self.pending_groupcasts.len()) as u64;
                 if let Some(existing) = self.pending_groupcasts.iter_mut().find(|q| {
                     q.group_id == group_id
+                        && q.seq > min_cancel_pg_seq
                         && matches!(q.kind, GroupcastKind::Off | GroupcastKind::On)
                 }) {
                     existing.payload = payload;
@@ -2504,6 +2519,7 @@ impl StormShaper {
                 }
                 if let Some(existing) = self.pending_groupcasts.iter_mut().find(|q| {
                     q.group_id == group_id
+                        && q.seq > min_cancel_pg_seq
                         && matches!(q.kind, GroupcastKind::Off | GroupcastKind::On)
                 }) {
                     existing.payload = payload;
@@ -2533,11 +2549,16 @@ impl StormShaper {
                     }
                 }
                 let before = self.pending_groupcasts.len();
-                self.pending_groupcasts
-                    .retain(|q| !(q.group_id == group_id && matches!(q.kind, GroupcastKind::Off)));
+                self.pending_groupcasts.retain(|q| {
+                    !(q.group_id == group_id
+                        && q.seq > min_cancel_pg_seq
+                        && matches!(q.kind, GroupcastKind::Off))
+                });
                 self.stats.deduped_commands += (before - self.pending_groupcasts.len()) as u64;
                 if let Some(idx) = self.pending_groupcasts.iter().position(|q| {
-                    q.group_id == group_id && matches!(q.kind, GroupcastKind::Level { .. })
+                    q.group_id == group_id
+                        && q.seq > min_cancel_pg_seq
+                        && matches!(q.kind, GroupcastKind::Level { .. })
                 }) {
                     let existing = &mut self.pending_groupcasts[idx];
                     existing.payload = payload;
@@ -2549,7 +2570,10 @@ impl StormShaper {
                     let mut i = idx + 1;
                     while i < self.pending_groupcasts.len() {
                         let q = &self.pending_groupcasts[i];
-                        if q.group_id == group_id && matches!(q.kind, GroupcastKind::Level { .. }) {
+                        if q.group_id == group_id
+                            && q.seq > min_cancel_pg_seq
+                            && matches!(q.kind, GroupcastKind::Level { .. })
+                        {
                             self.pending_groupcasts.remove(i);
                             self.stats.deduped_commands += 1;
                         } else {
@@ -2577,6 +2601,7 @@ impl StormShaper {
                 }
                 if let Some(existing) = self.pending_groupcasts.iter_mut().find(|q| {
                     q.group_id == group_id
+                        && q.seq > min_cancel_pg_seq
                         && matches!(q.kind, GroupcastKind::Level { with_on_off: false })
                 }) {
                     existing.payload = payload;
@@ -2606,6 +2631,7 @@ impl StormShaper {
                 }
                 if let Some(idx) = self.pending_groupcasts.iter().position(|q| {
                     q.group_id == group_id
+                        && q.seq > min_cancel_pg_seq
                         && matches!(q.kind, GroupcastKind::Color(ext) if sub.supersedes(ext))
                 }) {
                     self.pending_groupcasts[idx].payload = payload;
@@ -2618,6 +2644,7 @@ impl StormShaper {
                         let mut i = idx + 1;
                         while i < self.pending_groupcasts.len() {
                             if self.pending_groupcasts[i].group_id == group_id
+                                && self.pending_groupcasts[i].seq > min_cancel_pg_seq
                                 && matches!(
                                     self.pending_groupcasts[i].kind,
                                     GroupcastKind::Color(_)
@@ -2695,6 +2722,10 @@ impl StormShaper {
                 self.pending_groupcasts
                     .iter()
                     .any(|pg| pg.group_id == gid && pg.seq < item.seq)
+                    || self.broadcast_queue.iter().take(idx).any(|q| {
+                        q.groupcast.is_some_and(|sem| sem.group_id == gid)
+                            || q.is_group_barrier_for(gid)
+                    })
             });
             if !blocked_by_barrier {
                 consider(self.broadcast_item_eligible_at_us(item, now_us));
@@ -3397,6 +3428,10 @@ impl StormShaper {
                     self.pending_groupcasts
                         .iter()
                         .any(|pg| pg.group_id == gid && pg.seq < item.seq)
+                        || self.broadcast_queue.iter().take(idx).any(|q| {
+                            q.groupcast.is_some_and(|sem| sem.group_id == gid)
+                                || q.is_group_barrier_for(gid)
+                        })
                 });
                 if !blocked_by_barrier && self.broadcast_item_eligible_at_us(item, now_us) <= now_us
                 {

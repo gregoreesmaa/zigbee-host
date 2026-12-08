@@ -96,6 +96,10 @@ pub const MAX_INDIRECT_TX_DEVICES: usize = 32;
 /// exhausting heap or RCP `MacSrcMatch` slots.
 pub const MAX_DENIED_ASSOC_INDIRECT_DEVICES: usize = 4;
 
+/// Maximum `is_denied`-tagged indirect TX entries buffered simultaneously per device (`2`:
+/// sufficient for one `Rejoin Response` + `Transport-Key` pair when `permit_join` is closed).
+const MAX_DENIED_INDIRECT_TX_PER_DEVICE: usize = 2;
+
 /// Maximum temporary SED NWK Rejoin poll aliases (`old_short -> device_ieee`) tracked
 /// while an indirect `Rejoin Response` is awaiting a `Data Request` poll on the old short address.
 const MAX_REJOIN_POLL_ALIASES: usize = 16;
@@ -142,12 +146,16 @@ pub const MAX_LOCAL_ENDPOINTS: usize = 32;
 /// so NVS or Inter-PAN stalls cannot cause unbounded heap growth.
 pub const MAX_IMMEDIATE_TX: usize = 64;
 
-/// Per-IEEE cooldown for unsecured NWK `Rejoin Request` (`0x06`) frames (`5 s`).
+/// Per-IEEE cooldown for unsecured NWK `Rejoin Request` (`0x06`) frames while Permit-Join is open (`5 s`).
 const UNSECURED_REJOIN_PER_IEEE_COOLDOWN_US: u64 = 5_000_000;
+/// Per-IEEE cooldown for unsecured NWK `Rejoin Request` (`0x06`) frames while Permit-Join is closed (`15 s`).
+const UNSECURED_REJOIN_CLOSED_PER_IEEE_COOLDOWN_US: u64 = 15_000_000;
 /// Global rate-limit window for unsecured NWK `Rejoin Request` frames (`1 s`).
 const UNSECURED_REJOIN_GLOBAL_WINDOW_US: u64 = 1_000_000;
-/// Maximum unsecured NWK `Rejoin Request` frames accepted globally per second (`4`).
+/// Maximum unsecured NWK `Rejoin Request` frames accepted globally per second while Permit-Join is open (`4`).
 const UNSECURED_REJOIN_GLOBAL_MAX_PER_SEC: u8 = 4;
+/// Maximum unsecured NWK `Rejoin Request` frames accepted globally per second while Permit-Join is closed (`2`).
+const UNSECURED_REJOIN_CLOSED_GLOBAL_MAX_PER_SEC: u8 = 2;
 /// Maximum tracked IEEE entries in the unsecured rejoin cooldown table (`64`).
 const UNSECURED_REJOIN_COOLDOWN_CAP: usize = 64;
 
@@ -393,6 +401,7 @@ pub enum HostEvent {
         device_ieee: u64,
         assigned_short: u16,
         status: u8,
+        secured: bool,
     },
     /// Received an IEEE 802.15.4 MAC `Data Request` (`0x04`) indirect poll from `device_ieee`.
     IndirectPoll { device_ieee: u64, frame_sent: bool },
@@ -1563,7 +1572,7 @@ impl ZigbeeHost {
                     dst_addr,
                     aps_counter,
                 } => {
-                    let sleepy_ieee = if self.is_sleepy_direct_neighbor(dst_addr) {
+                    let sleepy_ieee = if self.is_sleepy_reply_target(dst_addr, now_us) {
                         self.short_to_ieee.get(&dst_addr).copied()
                     } else {
                         None
@@ -1622,7 +1631,7 @@ impl ZigbeeHost {
                 HostScheduledTx::UnicastNoAck(tx) => {
                     let dst_addr = tx.dst_addr;
                     let aps_counter = tx.aps_counter;
-                    let sleepy_ieee = if self.is_sleepy_direct_neighbor(dst_addr) {
+                    let sleepy_ieee = if self.is_sleepy_reply_target(dst_addr, now_us) {
                         self.short_to_ieee.get(&dst_addr).copied()
                     } else {
                         None

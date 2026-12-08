@@ -138,6 +138,7 @@ pub enum GpError {
     MissingSecurityFrameCounter,
     MissingMic,
     ReplayDetected,
+    FrameCounterExhausted,
     Crypto(CcmError),
 }
 
@@ -158,6 +159,7 @@ impl core::fmt::Display for GpError {
             }
             Self::MissingMic => f.write_str("missing GP 4-byte MIC for secured frame"),
             Self::ReplayDetected => f.write_str("GP frame counter replay detected"),
+            Self::FrameCounterExhausted => f.write_str("GP frame counter exhausted"),
             Self::Crypto(e) => write!(f, "GP crypto error: {e}"),
         }
     }
@@ -578,6 +580,9 @@ pub fn encrypt_gp_frame_into(
         let fc = frame
             .sec_frame_counter
             .ok_or(GpError::MissingSecurityFrameCounter)?;
+        if fc == u32::MAX {
+            return Err(GpError::FrameCounterExhausted);
+        }
         Some(build_gp_nonce(
             frame.app_id,
             frame.direction,
@@ -666,6 +671,9 @@ pub fn decrypt_gp_frame_into(
             let fc = frame
                 .sec_frame_counter
                 .ok_or(GpError::MissingSecurityFrameCounter)?;
+            if fc == u32::MAX {
+                return Err(GpError::FrameCounterExhausted);
+            }
             let mic = frame.mic.ok_or(GpError::MissingMic)?;
             let expected_len = frame
                 .payload_offset
@@ -694,6 +702,9 @@ pub fn decrypt_gp_frame_into(
             let fc = frame
                 .sec_frame_counter
                 .ok_or(GpError::MissingSecurityFrameCounter)?;
+            if fc == u32::MAX {
+                return Err(GpError::FrameCounterExhausted);
+            }
             let mic = frame.mic.ok_or(GpError::MissingMic)?;
             let ct_end = frame
                 .payload_offset
@@ -834,6 +845,9 @@ impl GpReplayTable {
         fc: u32,
         is_individual: bool,
     ) -> Result<(), GpError> {
+        if fc == u32::MAX {
+            return Err(GpError::FrameCounterExhausted);
+        }
         let ep = Self::normalize_endpoint(app_id, endpoint);
         let mut first_free: Option<usize> = None;
         let mut oldest_shared: Option<(usize, u64)> = None;

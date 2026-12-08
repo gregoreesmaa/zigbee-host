@@ -9181,6 +9181,7 @@ mod tests {
                 device_ieee: router_ieee,
                 assigned_short: 0x2222,
                 status: MAC_ASSOC_STATUS_SUCCESS,
+                secured: true,
             }
         );
 
@@ -9222,6 +9223,7 @@ mod tests {
                 device_ieee: rfd_ieee,
                 assigned_short: 0xFFFF,
                 status: MAC_ASSOC_STATUS_PAN_AT_CAPACITY,
+                secured: true,
             }
         );
         // 05-3474-23 R23.1 §3.6.1.6.1.2 (p. 347): denied Rejoin Response to a sleepy RFD
@@ -9594,6 +9596,7 @@ mod tests {
                 device_ieee: unknown_ieee,
                 assigned_short: 0xFFFF,
                 status: MAC_ASSOC_STATUS_PAN_ACCESS_DENIED,
+                secured: false,
             }
         );
         assert!(host.neighbors().get(0x3333).is_none());
@@ -9651,6 +9654,7 @@ mod tests {
                 device_ieee: DEVICE_IEEE,
                 assigned_short: 0x4444,
                 status: MAC_ASSOC_STATUS_SUCCESS,
+                secured: false,
             }
         );
         assert_eq!(
@@ -12312,41 +12316,42 @@ mod tests {
         let _ = host.tick(1_000_000);
         let aps_fc_after_first = host.aps_frame_counter();
 
-        // 2. Same IEEE within 5 s cooldown is dropped without advancing aps_frame_counter or TX.
-        let ev2 = host.handle_spinel_rx(&rx_known, 3_000_000).unwrap();
+        // 2. Same IEEE within 15 s closed-join cooldown is dropped without advancing aps_frame_counter or TX.
+        let ev2 = host.handle_spinel_rx(&rx_known, 6_000_000).unwrap();
         assert_eq!(ev2, HostEvent::IgnoredMacFrame(FrameType::Data));
         assert_eq!(host.aps_frame_counter(), aps_fc_after_first);
-        assert!(host.tick(3_000_000).is_empty());
+        assert!(host.tick(6_000_000).is_empty());
 
-        // 3. After >= 5 s, same IEEE is accepted again.
-        let ev3 = host.handle_spinel_rx(&rx_known, 6_000_000).unwrap();
+        // 3. After >= 15 s (closed-join), same IEEE is accepted again.
+        let ev3 = host.handle_spinel_rx(&rx_known, 16_000_000).unwrap();
         assert!(matches!(
             ev3,
             HostEvent::RejoinResponded {
                 status: MAC_ASSOC_STATUS_SUCCESS,
+                secured: false,
                 ..
             }
         ));
-        let _ = host.tick(6_000_000);
+        let _ = host.tick(16_000_000);
 
-        // 4. Global rate limit: max 4 unsecured rejoins per 1 s window across distinct IEEEs.
-        let base_t = 20_000_000u64;
-        for i in 0..4u64 {
+        // 4. Global rate limit: max 2 unsecured rejoins per 1 s window when Permit-Join is closed.
+        let base_t = 35_000_000u64;
+        for i in 0..2u64 {
             let rx_i = build_unsec_rejoin(0x5000 + i as u16, 0x0015_8D00_BBBB_0000 + i, 0x0E);
             let ev = host.handle_spinel_rx(&rx_i, base_t + i * 10_000).unwrap();
             assert!(matches!(ev, HostEvent::RejoinResponded { .. }));
         }
         let _ = host.tick(base_t + 50_000);
-        let fc_before_5th = host.aps_frame_counter();
-        let rx_5th = build_unsec_rejoin(0x5004, 0x0015_8D00_BBBB_0004, 0x0E);
-        let ev_5th = host.handle_spinel_rx(&rx_5th, base_t + 100_000).unwrap();
-        assert_eq!(ev_5th, HostEvent::IgnoredMacFrame(FrameType::Data));
-        assert_eq!(host.aps_frame_counter(), fc_before_5th);
+        let fc_before_3rd = host.aps_frame_counter();
+        let rx_3rd = build_unsec_rejoin(0x5002, 0x0015_8D00_BBBB_0002, 0x0E);
+        let ev_3rd = host.handle_spinel_rx(&rx_3rd, base_t + 100_000).unwrap();
+        assert_eq!(ev_3rd, HostEvent::IgnoredMacFrame(FrameType::Data));
+        assert_eq!(host.aps_frame_counter(), fc_before_3rd);
         assert!(host.tick(base_t + 100_000).is_empty());
 
-        // After >= 1 s window rolls over, 5th IEEE is accepted.
-        let ev_5th_after = host.handle_spinel_rx(&rx_5th, base_t + 1_000_000).unwrap();
-        assert!(matches!(ev_5th_after, HostEvent::RejoinResponded { .. }));
+        // After >= 1 s window rolls over, 3rd IEEE is accepted.
+        let ev_3rd_after = host.handle_spinel_rx(&rx_3rd, base_t + 1_000_000).unwrap();
+        assert!(matches!(ev_3rd_after, HostEvent::RejoinResponded { .. }));
     }
 
     #[test]
@@ -14223,6 +14228,7 @@ mod tests {
                 device_ieee: sed_ieee,
                 assigned_short: crate::host::MAC_BROADCAST_ADDR,
                 status: MAC_ASSOC_STATUS_PAN_AT_CAPACITY,
+                secured: false,
             }
         );
 
@@ -14847,6 +14853,7 @@ mod tests {
                 device_ieee: unknown_ieee,
                 assigned_short: 0xFFFF,
                 status: MAC_ASSOC_STATUS_PAN_ACCESS_DENIED,
+                secured: false,
             }
         );
         // Only Rejoin Response (Denied), no Transport-Key.
@@ -14862,6 +14869,7 @@ mod tests {
                 device_ieee: known_ieee,
                 assigned_short: 0x4102,
                 status: MAC_ASSOC_STATUS_SUCCESS,
+                secured: false,
             }
         );
         // Rejoin Response + Transport-Key.
@@ -14966,6 +14974,7 @@ mod tests {
                 device_ieee: sed_ieee,
                 assigned_short: sed_short,
                 status: MAC_ASSOC_STATUS_SUCCESS,
+                secured: false,
             }
         );
         // Both Rejoin Response and Transport-Key must be buffered in indirect_tx_queue.
@@ -15983,6 +15992,7 @@ mod tests {
                 device_ieee: sed_ieee,
                 assigned_short: known_short,
                 status: MAC_ASSOC_STATUS_SUCCESS,
+                secured: false,
             }
         );
         // Should have installed MacSrcMatchShortEntries for BOTH known_short and old_mac_short.

@@ -1035,7 +1035,11 @@ impl ZigbeeHost {
         const NWK_MIC_LEN: usize = 4;
         const APS_UNICAST_HDR_LEN: usize = 8;
 
-        let sr_relays = self.source_routes.get_relays(dst_addr);
+        let sr_relays = if self.should_skip_source_route(dst_addr) {
+            None
+        } else {
+            self.source_routes.get_relays(dst_addr)
+        };
         let sr_len = sr_relays.map_or(0, |r| 2 + r.len() * 2);
         let mac_dst = sr_relays
             .and_then(|r| r.last().copied())
@@ -1138,7 +1142,11 @@ impl ZigbeeHost {
             .checked_add(1)
             .ok_or(NwkError::FrameCounterExhausted)?;
 
-        let sr_relays = self.source_routes.get_relays(dst_addr);
+        let sr_relays = if self.should_skip_source_route(dst_addr) {
+            None
+        } else {
+            self.source_routes.get_relays(dst_addr)
+        };
         let mut nwk_fcf = NwkFrameControl::data_secured();
         if sr_relays.is_some() {
             nwk_fcf.source_route = true;

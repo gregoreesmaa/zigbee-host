@@ -246,6 +246,7 @@ fn orphan_guard_exempts_ed_timeout_req_and_pending_rejoin_sleepy() {
             device_ieee: sed_ieee,
             assigned_short: sed_short,
             status: MAC_ASSOC_STATUS_SUCCESS,
+            secured: false,
         }
     );
     let _ = host.tick(1_000_000);
@@ -526,6 +527,7 @@ fn unsecured_rejoin_validates_dst_hop_and_preserves_known_state() {
             device_ieee: dev_ieee,
             assigned_short: dev_short,
             status: MAC_ASSOC_STATUS_SUCCESS,
+            secured: false,
         }
     );
     assert!(

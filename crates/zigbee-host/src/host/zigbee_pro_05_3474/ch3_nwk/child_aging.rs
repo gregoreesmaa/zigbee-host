@@ -220,6 +220,27 @@ impl ZigbeeHost {
             && self.source_routes.get_relays(short_addr).is_none()
     }
 
+    /// Return `true` iff `dst_short` should receive replies via `indirect_tx_queue`: either an
+    /// established sleepy direct neighbor, or a non-router target with an active (non-expired)
+    /// `pending_rejoin_sleepy` hint awaiting `Verify-Key` / `End_Device_Timeout_Req` (S12-1).
+    pub fn is_sleepy_reply_target(&self, dst_short: u16, now_us: u64) -> bool {
+        if self.is_sleepy_direct_neighbor(dst_short) {
+            return true;
+        }
+        if self
+            .neighbors
+            .get(dst_short)
+            .is_some_and(|n| n.device_type == DeviceType::Router)
+        {
+            return false;
+        }
+        self.short_to_ieee.get(&dst_short).is_some_and(|ieee| {
+            self.pending_rejoin_sleepy
+                .get(ieee)
+                .is_some_and(|&ts| now_us.saturating_sub(ts) <= PENDING_REJOIN_SLEEPY_TTL_US)
+        })
+    }
+
     /// Age out direct end-device children whose `last_seen_us` exceeded their negotiated
     /// End Device Timeout (`05-3474-23` §3.6.11).
     pub(in crate::host) fn tick_child_aging(&mut self, now_us: u64) {

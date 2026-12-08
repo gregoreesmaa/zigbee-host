@@ -22,11 +22,13 @@ use crate::host::bdb_13_0402::sec10_tclk::DIAG_DEV_LEAVE;
 use crate::host::{
     HostError, HostEvent, RxApsMeta, ZigbeeHost, COORDINATOR_SHORT_ADDR, DEV_FLAG_HAS_NWK_FC,
     DEV_FLAG_SENT_EXT_NONCE, MAC_ASSOC_STATUS_PAN_ACCESS_DENIED, MAC_ASSOC_STATUS_PAN_AT_CAPACITY,
-    MAC_ASSOC_STATUS_SUCCESS, MAC_BROADCAST_ADDR, MAX_DENIED_ASSOC_INDIRECT_DEVICES, MAX_DEVICES,
-    MAX_INDIRECT_TX_DEVICES, MAX_PENDING_REJOIN_SLEEPY, MAX_PENDING_TC_REJOIN_FC_RESET,
-    PENDING_REJOIN_SLEEPY_TTL_US, PENDING_TC_REJOIN_FC_RESET_TTL_US, UNSECURED_REJOIN_COOLDOWN_CAP,
-    UNSECURED_REJOIN_GLOBAL_MAX_PER_SEC, UNSECURED_REJOIN_GLOBAL_WINDOW_US,
-    UNSECURED_REJOIN_PER_IEEE_COOLDOWN_US,
+    MAC_ASSOC_STATUS_SUCCESS, MAC_BROADCAST_ADDR, MAX_DENIED_ASSOC_INDIRECT_DEVICES,
+    MAX_DENIED_INDIRECT_TX_PER_DEVICE, MAX_DEVICES, MAX_INDIRECT_TX_DEVICES,
+    MAX_INDIRECT_TX_PER_DEVICE, MAX_PENDING_REJOIN_SLEEPY, MAX_PENDING_TC_REJOIN_FC_RESET,
+    PENDING_REJOIN_SLEEPY_TTL_US, PENDING_TC_REJOIN_FC_RESET_TTL_US,
+    UNSECURED_REJOIN_CLOSED_GLOBAL_MAX_PER_SEC, UNSECURED_REJOIN_CLOSED_PER_IEEE_COOLDOWN_US,
+    UNSECURED_REJOIN_COOLDOWN_CAP, UNSECURED_REJOIN_GLOBAL_MAX_PER_SEC,
+    UNSECURED_REJOIN_GLOBAL_WINDOW_US, UNSECURED_REJOIN_PER_IEEE_COOLDOWN_US,
 };
 use crate::nwk::{
     build_leave_cmd, build_network_status_cmd, build_network_update_cmd, build_rejoin_response_cmd,
@@ -789,10 +791,22 @@ impl ZigbeeHost {
         if nwk_header.dst_addr != COORDINATOR_SHORT_ADDR || !is_direct_hop {
             return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
         }
-        // Per-IEEE 5 s cooldown and global 4/s rate limit on unsecured NWK Rejoin
-        // Requests BEFORE allocating aps_frame_counter or transmitting responses.
+        // Per-IEEE cooldown (5 s open, 15 s closed) and global rate limit (4/s open, 2/s closed)
+        // on unsecured NWK Rejoin Requests BEFORE allocating aps_frame_counter or transmitting
+        // responses (S11-3: throttles NVS FC wear when Permit-Join is closed).
+        let permit_open = self.is_permit_join_open(now_us);
+        let per_ieee_cooldown_us = if permit_open {
+            UNSECURED_REJOIN_PER_IEEE_COOLDOWN_US
+        } else {
+            UNSECURED_REJOIN_CLOSED_PER_IEEE_COOLDOWN_US
+        };
+        let global_max_per_sec = if permit_open {
+            UNSECURED_REJOIN_GLOBAL_MAX_PER_SEC
+        } else {
+            UNSECURED_REJOIN_CLOSED_GLOBAL_MAX_PER_SEC
+        };
         if let Some(&last_us) = self.unsecured_rejoin_last_us.get(&device_ieee) {
-            if now_us.saturating_sub(last_us) < UNSECURED_REJOIN_PER_IEEE_COOLDOWN_US {
+            if now_us.saturating_sub(last_us) < per_ieee_cooldown_us {
                 return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
             }
         }
@@ -800,7 +814,7 @@ impl ZigbeeHost {
             && now_us.saturating_sub(self.unsecured_rejoin_window_start_us)
                 < UNSECURED_REJOIN_GLOBAL_WINDOW_US
         {
-            if self.unsecured_rejoin_window_count >= UNSECURED_REJOIN_GLOBAL_MAX_PER_SEC {
+            if self.unsecured_rejoin_window_count >= global_max_per_sec {
                 return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
             }
         } else {
@@ -810,9 +824,8 @@ impl ZigbeeHost {
         if !self.unsecured_rejoin_last_us.contains_key(&device_ieee)
             && self.unsecured_rejoin_last_us.len() >= UNSECURED_REJOIN_COOLDOWN_CAP
         {
-            self.unsecured_rejoin_last_us.retain(|_, &mut ts| {
-                now_us.saturating_sub(ts) < UNSECURED_REJOIN_PER_IEEE_COOLDOWN_US
-            });
+            self.unsecured_rejoin_last_us
+                .retain(|_, &mut ts| now_us.saturating_sub(ts) < per_ieee_cooldown_us);
             if self.unsecured_rejoin_last_us.len() >= UNSECURED_REJOIN_COOLDOWN_CAP {
                 if let Some(oldest_ieee) = self
                     .unsecured_rejoin_last_us
@@ -832,7 +845,6 @@ impl ZigbeeHost {
             || (self.config.allow_rejoins_with_well_known_key
                 && !self.join_uses_install_code_key
                 && self.devices.contains_key(&device_ieee));
-        let permit_open = self.is_permit_join_open(now_us);
         let (assigned_short, status) =
             if !is_known && (!permit_open || self.join_uses_install_code_key) {
                 // Unknown device (or device without a unique link key) with
@@ -924,7 +936,7 @@ impl ZigbeeHost {
             Addr::Short(s) => s,
             _ => nwk_dst,
         };
-        let is_sleepy_req = (req.capability & (1 << 3)) == 0;
+        let is_sleepy_req = !req.is_ffd() && (req.capability & (1 << 3)) == 0;
         let sleepy_rejoin = status == MAC_ASSOC_STATUS_SUCCESS && is_sleepy_req;
         let target_is_sleepy = is_sleepy_req
             || (status == MAC_ASSOC_STATUS_SUCCESS
@@ -981,17 +993,19 @@ impl ZigbeeHost {
                     {
                         false
                     } else {
-                        self.indirect_tx_queue
-                            .get(&device_ieee)
-                            .is_some_and(|q| !is_denied || q.iter().all(|e| e.is_denied))
-                            || (!self.indirect_tx_queue.contains_key(&device_ieee)
-                                && self.indirect_tx_queue.len() < MAX_INDIRECT_TX_DEVICES
-                                && self
-                                    .indirect_tx_queue
-                                    .values()
-                                    .filter(|q| q.iter().any(|e| e.is_denied))
-                                    .count()
-                                    < MAX_DENIED_ASSOC_INDIRECT_DEVICES)
+                        self.indirect_tx_queue.get(&device_ieee).is_some_and(|q| {
+                            (!is_denied || q.iter().all(|e| e.is_denied))
+                                && q.iter().filter(|e| e.is_denied).count()
+                                    < MAX_DENIED_INDIRECT_TX_PER_DEVICE
+                                && q.len() < MAX_INDIRECT_TX_PER_DEVICE
+                        }) || (!self.indirect_tx_queue.contains_key(&device_ieee)
+                            && self.indirect_tx_queue.len() < MAX_INDIRECT_TX_DEVICES
+                            && self
+                                .indirect_tx_queue
+                                .values()
+                                .filter(|q| q.iter().any(|e| e.is_denied))
+                                .count()
+                                < MAX_DENIED_ASSOC_INDIRECT_DEVICES)
                     };
                     if should_enqueue {
                         self.enqueue_indirect_spinel_for_ieee_with_denied(
@@ -1059,14 +1073,18 @@ impl ZigbeeHost {
                                 tk_frame,
                                 now_us,
                             );
-                        } else if self.indirect_tx_queue.contains_key(&device_ieee)
-                            || (self.indirect_tx_queue.len() < MAX_INDIRECT_TX_DEVICES
-                                && self
-                                    .indirect_tx_queue
-                                    .values()
-                                    .filter(|q| q.iter().any(|e| e.is_denied))
-                                    .count()
-                                    < MAX_DENIED_ASSOC_INDIRECT_DEVICES)
+                        } else if self.indirect_tx_queue.get(&device_ieee).is_some_and(|q| {
+                            q.iter().filter(|e| e.is_denied).count()
+                                < MAX_DENIED_INDIRECT_TX_PER_DEVICE
+                                && q.len() < MAX_INDIRECT_TX_PER_DEVICE
+                        }) || (!self.indirect_tx_queue.contains_key(&device_ieee)
+                            && self.indirect_tx_queue.len() < MAX_INDIRECT_TX_DEVICES
+                            && self
+                                .indirect_tx_queue
+                                .values()
+                                .filter(|q| q.iter().any(|e| e.is_denied))
+                                .count()
+                                < MAX_DENIED_ASSOC_INDIRECT_DEVICES)
                         {
                             self.enqueue_indirect_spinel_for_ieee_with_denied(
                                 device_ieee,
@@ -1086,6 +1104,7 @@ impl ZigbeeHost {
                 device_ieee,
                 assigned_short,
                 status,
+                secured: false,
             },
             None,
         ));
@@ -1239,6 +1258,7 @@ impl ZigbeeHost {
                 device_ieee,
                 assigned_short,
                 status,
+                secured: true,
             },
             None,
         ));
@@ -1378,6 +1398,21 @@ impl ZigbeeHost {
         )
     }
 
+    /// Return `true` when outbound unicast frames to `nwk_dst` should skip any cached multi-hop
+    /// source route because the device has an active direct-hop `pending_join_timeouts` or
+    /// `pending_rejoin_sleepy` entry (S12-1).
+    pub(in crate::host) fn should_skip_source_route(&self, nwk_dst: u16) -> bool {
+        self.short_to_ieee.get(&nwk_dst).is_some_and(|ieee| {
+            self.pending_join_timeouts.get(ieee).is_some_and(|pjt| {
+                pjt.parent_short == COORDINATOR_SHORT_ADDR
+                    && pjt.device_short == nwk_dst
+                    && self.last_tick_us < pjt.deadline_us
+            }) || self.pending_rejoin_sleepy.get(ieee).is_some_and(|&ts| {
+                self.last_tick_us.saturating_sub(ts) <= PENDING_REJOIN_SLEEPY_TTL_US
+            })
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(in crate::host) fn build_encrypted_nwk_data_spinel_with_ieee_into(
         &mut self,
@@ -1391,7 +1426,7 @@ impl ZigbeeHost {
         let nwk_seq = self.alloc_nwk_seq();
         let nwk_fc = self.alloc_nwk_frame_counter()?;
 
-        let sr_relays = if is_unicast {
+        let sr_relays = if is_unicast && !self.should_skip_source_route(nwk_dst) {
             self.source_routes.get_relays(nwk_dst)
         } else {
             None

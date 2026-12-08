@@ -23,8 +23,8 @@ use crate::aps_zcl::{
 use crate::host::{
     HostError, HostEvent, PendingJoinTimeout, PendingTclkCmdRetry, RxApsMeta, ZigbeeHost,
     BDB_TC_NODE_JOIN_TIMEOUT_US, COORDINATOR_SHORT_ADDR, DEV_FLAG_HAS_APS_FC, DEV_FLAG_HAS_NWK_FC,
-    MAX_PENDING_TCLK, MAX_PENDING_TCLK_CMD_RETRIES, TCLK_CMD_MAX_RETRIES,
-    TCLK_CMD_RETRY_INTERVAL_US,
+    MAX_PENDING_TCLK, MAX_PENDING_TCLK_CMD_RETRIES, PENDING_REJOIN_SLEEPY_TTL_US,
+    TCLK_CMD_MAX_RETRIES, TCLK_CMD_RETRY_INTERVAL_US,
 };
 use crate::nwk::{build_leave_cmd, DeviceType, LeaveCmd, NeighborEntry, NwkHeader, ZigbeeKeyType};
 
@@ -658,33 +658,38 @@ impl ZigbeeHost {
                     }
                 }
             }
-            if self.pending_rejoin_sleepy.remove(&cmd.src_ieee).is_some()
-                && pending_join.is_none_or(|pjt| pjt.parent_short == COORDINATOR_SHORT_ADDR)
-                && src_short != COORDINATOR_SHORT_ADDR
-                && src_short < 0xFFF8
-            {
-                let mut child_state_changed = false;
-                if self.config.max_end_device_children > 0
-                    && (self.end_device_children.contains(&cmd.src_ieee)
-                        || self.end_device_children.len()
-                            < usize::from(self.config.max_end_device_children))
+            if let Some(hint_us) = self.pending_rejoin_sleepy.remove(&cmd.src_ieee) {
+                if now_us.saturating_sub(hint_us) <= PENDING_REJOIN_SLEEPY_TTL_US
+                    && pending_join.is_none_or(|pjt| pjt.parent_short == COORDINATOR_SHORT_ADDR)
+                    && src_short != COORDINATOR_SHORT_ADDR
+                    && src_short < 0xFFF8
+                    && self.source_routes.get_relays(src_short).is_none()
                 {
-                    child_state_changed |= self.add_end_device_child(cmd.src_ieee);
-                    self.child_keepalive_received.insert(cmd.src_ieee);
-                }
-                child_state_changed |= self.set_neighbor_rx_on_when_idle(src_short, false);
-                self.upsert_neighbor(NeighborEntry {
-                    short_addr: src_short,
-                    ext_addr: Some(cmd.src_ieee),
-                    device_type: DeviceType::EndDevice,
-                    incoming_cost: 1,
-                    outgoing_cost: 1,
-                    age: 0,
-                    lqi: 255,
-                    last_seen_us: now_us,
-                });
-                if child_state_changed {
-                    self.addr_table_dirty = true;
+                    let mut child_state_changed = false;
+                    if self.config.max_end_device_children > 0
+                        && (self.end_device_children.contains(&cmd.src_ieee)
+                            || self.end_device_children.len()
+                                < usize::from(self.config.max_end_device_children))
+                    {
+                        child_state_changed |= self.add_end_device_child(cmd.src_ieee);
+                        self.child_keepalive_received.insert(cmd.src_ieee);
+                    }
+                    if self.end_device_children.contains(&cmd.src_ieee) {
+                        child_state_changed |= self.set_neighbor_rx_on_when_idle(src_short, false);
+                        self.upsert_neighbor(NeighborEntry {
+                            short_addr: src_short,
+                            ext_addr: Some(cmd.src_ieee),
+                            device_type: DeviceType::EndDevice,
+                            incoming_cost: 1,
+                            outgoing_cost: 1,
+                            age: 0,
+                            lqi: 255,
+                            last_seen_us: now_us,
+                        });
+                    }
+                    if child_state_changed {
+                        self.addr_table_dirty = true;
+                    }
                 }
             }
         }

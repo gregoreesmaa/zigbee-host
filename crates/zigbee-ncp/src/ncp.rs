@@ -2249,8 +2249,9 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 device_ieee,
                 assigned_short,
                 status,
+                secured,
             } => {
-                if *status == MAC_ASSOC_STATUS_SUCCESS {
+                if *status == MAC_ASSOC_STATUS_SUCCESS && *secured {
                     self.push_zdo_tc_dev_ind(
                         *assigned_short,
                         device_ieee.to_le_bytes(),

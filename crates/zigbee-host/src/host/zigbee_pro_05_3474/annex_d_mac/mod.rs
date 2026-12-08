@@ -711,7 +711,7 @@ impl ZigbeeHost {
         now_us: u64,
         aps_counter: Option<u8>,
     ) {
-        if self.is_sleepy_direct_neighbor(dst_short) && spinel_frame.len() > 3 {
+        if self.is_sleepy_reply_target(dst_short, now_us) && spinel_frame.len() > 3 {
             if let Some(dst_ieee) = self.short_to_ieee.get(&dst_short).copied() {
                 self.enqueue_indirect_spinel_for_ieee_with_aps_counter_and_denied(
                     dst_ieee,
@@ -734,7 +734,7 @@ impl ZigbeeHost {
         spinel_frame: &[u8],
         now_us: u64,
     ) {
-        if self.is_sleepy_direct_neighbor(dst_short) && spinel_frame.len() > 3 {
+        if self.is_sleepy_reply_target(dst_short, now_us) && spinel_frame.len() > 3 {
             if let Some(dst_ieee) = self.short_to_ieee.get(&dst_short).copied() {
                 self.enqueue_indirect_spinel_for_ieee(dst_ieee, spinel_frame.to_vec(), now_us);
                 return;

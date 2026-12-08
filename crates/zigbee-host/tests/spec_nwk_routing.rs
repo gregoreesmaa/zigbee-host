@@ -274,6 +274,7 @@ fn unsecured_nwk_rx_accepts_rejoin_request_for_known_and_install_code_devices() 
             device_ieee: known_ieee,
             assigned_short: 0xFFFF,
             status: MAC_ASSOC_STATUS_PAN_ACCESS_DENIED,
+            secured: false,
         }
     );
     let tx_denied = host.tick(200_000);
@@ -329,6 +330,7 @@ fn unsecured_nwk_rx_accepts_rejoin_request_for_known_and_install_code_devices() 
             device_ieee: ic_ieee,
             assigned_short: ic_short,
             status: MAC_ASSOC_STATUS_SUCCESS,
+            secured: false,
         }
     );
     // Unauthenticated Rejoin Request must NOT wipe incoming_frame_counters or insert neighbors!
@@ -380,6 +382,7 @@ fn unsecured_nwk_rx_denies_unknown_rejoin_when_closed_without_table_poisoning() 
             device_ieee: unknown_ieee,
             assigned_short: 0xFFFF,
             status: MAC_ASSOC_STATUS_PAN_ACCESS_DENIED,
+            secured: false,
         }
     );
 
@@ -412,6 +415,7 @@ fn unsecured_nwk_rx_denies_unknown_rejoin_when_closed_without_table_poisoning() 
             device_ieee: unknown_ieee,
             assigned_short: unknown_short,
             status: MAC_ASSOC_STATUS_SUCCESS,
+            secured: false,
         }
     );
     assert_eq!(host.short_to_ieee(unknown_short), Some(unknown_ieee));

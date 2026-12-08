@@ -1186,6 +1186,7 @@ fn r5_s12_2_closed_pj_direct_tc_rejoin_reanchors_after_aps_key_proof() {
             device_ieee: dev_ieee,
             assigned_short: dev_short,
             status: MAC_ASSOC_STATUS_SUCCESS,
+            secured: false,
         }
     );
     let _ = host.handle_spinel_rx(&build_mac_data_req_short(dev_short, 3), 2_050_000);

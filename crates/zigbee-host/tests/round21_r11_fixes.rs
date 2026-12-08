@@ -828,12 +828,21 @@ fn s12_1_direct_factory_reset_sed_tclk_rejoin_clears_stale_route_and_promotes_ch
         "stale multi-hop source route must be removed on direct Request-Key"
     );
 
-    // Transport-Key(TCLK) is emitted immediately with NO stale source route.
-    let tx_tk = host.tick(2_300_000);
+    // S12-1: Transport-Key(TCLK) for the factory-reset SED is buffered in `indirect_tx_queue`
+    // (via `is_sleepy_reply_target`) and delivered on MAC Data Request with NO stale source route.
+    let _ = host.tick(2_300_000);
+    assert_eq!(
+        host.indirect_tx_len(dev_ieee),
+        1,
+        "Transport-Key(TCLK) must be buffered indirectly for factory-reset SED"
+    );
+    let poll3 = build_mac_data_request(Addr::Short(dev_short), 5);
+    host.handle_spinel_rx(&poll3, 2_350_000).unwrap();
+    let tx_tk = host.tick(2_350_000);
     let (tk_nwk_hdr, _) = tx_tk
         .iter()
         .find_map(|f| decode_tx_nwk(f))
-        .expect("Transport-Key(TCLK) emitted after Request-Key");
+        .expect("Transport-Key(TCLK) delivered on SED poll after Request-Key");
     assert!(
         tk_nwk_hdr.source_route.is_none(),
         "Transport-Key(TCLK) must transmit 1-hop directly without stale source route"

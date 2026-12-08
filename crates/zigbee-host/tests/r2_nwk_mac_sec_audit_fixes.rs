@@ -683,6 +683,7 @@ fn b5_lost_child_ic_sed_poll_alias_bcast_src_ieee_leave_rejoin_and_rrep_drop() {
             device_ieee: ic_sed_ieee,
             assigned_short: ic_sed_short,
             status: MAC_ASSOC_STATUS_SUCCESS,
+            secured: false,
         }
     );
     let _ = host.tick(2_000_000);
