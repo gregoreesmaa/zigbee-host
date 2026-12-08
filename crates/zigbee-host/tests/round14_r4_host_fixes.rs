@@ -1055,12 +1055,17 @@ fn r4_d4_passive_ack_per_router_and_radius1_relay_skip() {
         "D4-1: zero router neighbors must skip passive-ACK enrollment"
     );
 
-    // Register 2 router neighbors: 0x6001 and 0x6002.
+    // Register 2 bidirectional router neighbors: 0x6001 and 0x6002.
+    let bidir_coord = [LinkStatusEntry {
+        neighbor_addr: COORDINATOR_SHORT_ADDR,
+        incoming_cost: 1,
+        outgoing_cost: 1,
+    }];
     send_link_status(
         &mut host,
         0x6001,
         0x0015_8D00_6001_0001,
-        &[],
+        &bidir_coord,
         1,
         1,
         2_000_000,
@@ -1069,7 +1074,7 @@ fn r4_d4_passive_ack_per_router_and_radius1_relay_skip() {
         &mut host,
         0x6002,
         0x0015_8D00_6002_0002,
-        &[],
+        &bidir_coord,
         1,
         2,
         2_000_000,

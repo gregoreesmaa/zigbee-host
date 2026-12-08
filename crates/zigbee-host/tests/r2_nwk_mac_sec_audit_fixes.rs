@@ -297,7 +297,7 @@ fn s11_3_b5_5_passive_ack_rejects_self_echo_and_wrong_key_seq() {
         0,
         0,
         1,
-        &[0x08, 0x60],
+        &[0x08, 0x61, 0x00, 0x00, 0x11],
     );
     host.handle_spinel_rx(&ls_rx, 100_000).unwrap();
 

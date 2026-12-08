@@ -362,7 +362,7 @@ fn spec_p2_nwk_broadcast_passive_ack_retries_and_cancel() {
         let ls_len = zigbee_host::nwk::encrypt_nwk_frame_into(
             &ls_hdr,
             &ls_aux,
-            &[0x08, 0x60],
+            &[0x08, 0x61, 0x00, 0x00, 0x11],
             &ieee802154_core::aes_ccm::Aes128::new(&TEST_NWK_KEY),
             &mut ls_nwk,
         )

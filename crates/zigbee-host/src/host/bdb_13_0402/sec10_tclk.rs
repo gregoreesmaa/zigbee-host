@@ -21,10 +21,10 @@ use crate::aps_zcl::{
     ZIGBEE_ALLIANCE_09_KEY,
 };
 use crate::host::{
-    HostError, HostEvent, PendingConfirmKeyRetry, PendingJoinTimeout, RxApsMeta, ZigbeeHost,
-    BDB_TC_NODE_JOIN_TIMEOUT_US, CONFIRM_KEY_MAX_RETRIES, CONFIRM_KEY_RETRY_INTERVAL_US,
-    COORDINATOR_SHORT_ADDR, DEV_FLAG_HAS_APS_FC, DEV_FLAG_HAS_NWK_FC,
-    MAX_PENDING_CONFIRM_KEY_RETRIES, MAX_PENDING_TCLK,
+    HostError, HostEvent, PendingJoinTimeout, PendingTclkCmdRetry, RxApsMeta, ZigbeeHost,
+    BDB_TC_NODE_JOIN_TIMEOUT_US, COORDINATOR_SHORT_ADDR, DEV_FLAG_HAS_APS_FC, DEV_FLAG_HAS_NWK_FC,
+    MAX_PENDING_TCLK, MAX_PENDING_TCLK_CMD_RETRIES, TCLK_CMD_MAX_RETRIES,
+    TCLK_CMD_RETRY_INTERVAL_US,
 };
 use crate::nwk::{build_leave_cmd, LeaveCmd, NwkHeader, ZigbeeKeyType};
 
@@ -455,13 +455,15 @@ impl ZigbeeHost {
         device_ieee: u64,
         mut new_tclk: [u8; 16],
     ) -> Result<Vec<u8>, HostError> {
-        let res = self.handle_tclk_request_key_with_new_key_at(
-            src_short,
-            device_ieee,
-            &new_tclk,
-            self.last_tick_us,
-            false,
-        );
+        let res = self
+            .handle_tclk_request_key_with_new_key_at(
+                src_short,
+                device_ieee,
+                &new_tclk,
+                self.last_tick_us,
+                false,
+            )
+            .map(|(_, _, frame)| frame);
         new_tclk.zeroize();
         res
     }
@@ -474,7 +476,7 @@ impl ZigbeeHost {
         new_tclk: &[u8; 16],
         now_us: u64,
         use_initial_join_key: bool,
-    ) -> Result<Vec<u8>, HostError> {
+    ) -> Result<(u8, Vec<u8>, Vec<u8>), HostError> {
         let current_key = self.device_link_key_ref(device_ieee);
         let is_zero = bool::from(new_tclk.ct_eq(&[0u8; 16]));
         let is_wk = bool::from(new_tclk.ct_eq(&ZIGBEE_ALLIANCE_09_KEY));
@@ -503,7 +505,29 @@ impl ZigbeeHost {
             build_transport_link_key_aps_with_cipher(&cmd, aps_cnt, aps_fc, &klk_cipher)?
         };
         self.stage_pending_tclk(device_ieee, new_tclk, now_us);
-        self.build_encrypted_nwk_data_spinel(src_short, true, &aps_bytes)
+        let frame = self.build_encrypted_nwk_data_spinel(src_short, true, &aps_bytes)?;
+        Ok((aps_cnt, aps_bytes, frame))
+    }
+
+    fn enqueue_pending_tclk_cmd_retry(
+        &mut self,
+        src_short: u16,
+        aps_counter: u8,
+        aps_bytes: Vec<u8>,
+        now_us: u64,
+    ) {
+        self.pending_tclk_cmd_retries
+            .retain(|r| r.src_short != src_short);
+        if self.pending_tclk_cmd_retries.len() >= MAX_PENDING_TCLK_CMD_RETRIES {
+            self.pending_tclk_cmd_retries.remove(0);
+        }
+        self.pending_tclk_cmd_retries.push(PendingTclkCmdRetry {
+            src_short,
+            aps_counter,
+            aps_bytes,
+            next_retry_us: now_us.saturating_add(TCLK_CMD_RETRY_INTERVAL_US),
+            retries_left: TCLK_CMD_MAX_RETRIES,
+        });
     }
 
     /// Handle a Zigbee 3.0 TCLK `Verify-Key` (`0x0F`) by checking `HMAC-AES-MMO(TCLK, 0x03)`
@@ -518,7 +542,8 @@ impl ZigbeeHost {
         src_short: u16,
         cmd: &VerifyKeyCommand,
     ) -> Result<(bool, Vec<u8>), HostError> {
-        let (verified, _, _, frame) = self.handle_tclk_verify_key_inner(src_short, cmd)?;
+        let now_us = self.last_tick_us;
+        let (verified, _, _, frame) = self.handle_tclk_verify_key_inner(src_short, cmd, now_us)?;
         Ok((verified, frame))
     }
 
@@ -527,6 +552,7 @@ impl ZigbeeHost {
         &mut self,
         src_short: u16,
         cmd: &VerifyKeyCommand,
+        now_us: u64,
     ) -> Result<(bool, u8, Vec<u8>, Vec<u8>), HostError> {
         // 05-3474-23 §4.4.7.2.3 steps 2–3 (p. 448) & Table 4-9 (p. 431):
         // - StandardKeyType == 0x03 (Application Link Key) on Trust Center -> 0xA3 ILLEGAL_REQUEST
@@ -595,11 +621,12 @@ impl ZigbeeHost {
             || self.pending_tclk_keys.contains_key(&cmd.src_ieee);
         let aps_bytes = if has_entry {
             if verified {
-                self.last_confirm_keys.retain(|&(s, _)| s != src_short);
-                if self.last_confirm_keys.len() >= MAX_PENDING_CONFIRM_KEY_RETRIES {
+                self.last_confirm_keys.retain(|&(s, _, _)| s != src_short);
+                if self.last_confirm_keys.len() >= MAX_PENDING_TCLK_CMD_RETRIES {
                     self.last_confirm_keys.remove(0);
                 }
-                self.last_confirm_keys.push((src_short, aps_cnt));
+                self.last_confirm_keys
+                    .push((src_short, Some(aps_cnt), now_us));
             }
             let tclk = Zeroizing::new(*self.device_link_key_ref(cmd.src_ieee));
             let aps_fc = self.alloc_aps_frame_counter()?;
@@ -685,16 +712,19 @@ impl ZigbeeHost {
             if src_addr != COORDINATOR_SHORT_ADDR
                 && src_addr < 0xFFF8
                 && !self.short_to_ieee.contains_key(&src_addr)
+                && self.ieee_to_short(aps_originator_ieee).is_none()
             {
                 self.bind_short_to_ieee(src_addr, aps_originator_ieee);
             }
-            let tk_frame = self.handle_tclk_request_key_with_new_key_at(
-                src_addr,
-                aps_originator_ieee,
-                &new_tclk,
-                now_us,
-                use_initial_join_key,
-            )?;
+            let (tk_aps_cnt, tk_aps_bytes, tk_frame) = self
+                .handle_tclk_request_key_with_new_key_at(
+                    src_addr,
+                    aps_originator_ieee,
+                    &new_tclk,
+                    now_us,
+                    use_initial_join_key,
+                )?;
+            self.enqueue_pending_tclk_cmd_retry(src_addr, tk_aps_cnt, tk_aps_bytes, now_us);
             self.record_tclk_diag(
                 DIAG_TX_TRANSPORT_TCLK,
                 u8::from(has_custom) | (u8::from(was_staged) << 1),
@@ -780,7 +810,7 @@ impl ZigbeeHost {
         }
         let had_pending = self.pending_tclk_keys.contains_key(&verify.src_ieee);
         let (verified, aps_counter, aps_bytes, confirm_frame) =
-            self.handle_tclk_verify_key_inner(src_addr, &verify)?;
+            self.handle_tclk_verify_key_inner(src_addr, &verify, now_us)?;
         if verified {
             self.record_tclk_diag(
                 DIAG_VERIFY_KEY_OK,
@@ -819,19 +849,7 @@ impl ZigbeeHost {
         }
         self.maybe_enqueue_aps_ack(src_addr, aps, now_us);
         if verified {
-            self.pending_confirm_key_retries
-                .retain(|r| r.src_short != src_addr);
-            if self.pending_confirm_key_retries.len() >= MAX_PENDING_CONFIRM_KEY_RETRIES {
-                self.pending_confirm_key_retries.remove(0);
-            }
-            self.pending_confirm_key_retries
-                .push(PendingConfirmKeyRetry {
-                    src_short: src_addr,
-                    aps_counter,
-                    aps_bytes,
-                    next_retry_us: now_us.saturating_add(CONFIRM_KEY_RETRY_INTERVAL_US),
-                    retries_left: CONFIRM_KEY_MAX_RETRIES,
-                });
+            self.enqueue_pending_tclk_cmd_retry(src_addr, aps_counter, aps_bytes, now_us);
         }
         self.enqueue_reply_spinel(src_addr, confirm_frame, now_us);
         if verified {

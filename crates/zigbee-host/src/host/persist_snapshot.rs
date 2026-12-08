@@ -103,6 +103,14 @@ impl ZigbeeHost {
                 .map(|(&ieee, _)| ieee),
         );
         self.sorted_export_ieees.sort_unstable();
+        self.sorted_link_key_ieees.clear();
+        self.sorted_link_key_ieees
+            .extend(self.sorted_export_ieees.iter().copied().filter(|ieee| {
+                self.devices
+                    .get(ieee)
+                    .and_then(|rec| rec.link_key.as_ref())
+                    .is_some()
+            }));
         self.export_order_dirty = false;
     }
 
@@ -124,24 +132,57 @@ impl ZigbeeHost {
         Some((rec.short_addr, ieee, rec.link_key.as_ref()))
     }
 
-    /// Return the `index`-th IEEE-sorted verified custom Trust Center Link Key without
-    /// re-allocating or re-sorting the device table.
+    /// Return the `index`-th IEEE-sorted verified custom Trust Center Link Key in `O(1)`
+    /// using the cached sorted link-key order.
     pub fn export_link_key_at(&mut self, index: usize) -> Option<&[u8; 16]> {
         self.refresh_export_order();
-        let mut seen = 0usize;
-        for &ieee in &self.sorted_export_ieees {
-            if let Some(lk) = self
-                .devices
-                .get(&ieee)
-                .and_then(|rec| rec.link_key.as_ref())
-            {
-                if seen == index {
-                    return Some(lk);
+        let ieee = *self.sorted_link_key_ieees.get(index)?;
+        self.devices.get(&ieee)?.link_key.as_ref()
+    }
+
+    /// Slice the live Z-Stack `NV_APS_LINK_KEY_TABLE` (`OSAL 0x004C`) directly into `out`
+    /// starting at `offset` without allocating an intermediate table buffer.
+    ///
+    /// Returns `Some(written)` if `offset <= 2 + cap * 5`, or `None` if `offset` is out of range.
+    pub fn export_aps_link_key_table_slice(
+        &mut self,
+        offset: usize,
+        cap: usize,
+        out: &mut [u8],
+    ) -> Option<usize> {
+        self.refresh_export_order();
+        let total_len = 2 + cap.saturating_mul(5);
+        if offset > total_len {
+            return None;
+        }
+        let take = (total_len - offset).min(out.len());
+        let cap_le = (cap as u16).to_le_bytes();
+        let mut cached_slot = usize::MAX;
+        let mut cached_rec = [0xFE, 0xFF, 0xFF, 0xFF, 0x00];
+        for (i, dst) in out[..take].iter_mut().enumerate() {
+            let pos = offset + i;
+            if pos < 2 {
+                *dst = cap_le[pos];
+            } else {
+                let slot = (pos - 2) / 5;
+                let field = (pos - 2) % 5;
+                if slot != cached_slot {
+                    cached_slot = slot;
+                    cached_rec = [0xFE, 0xFF, 0xFF, 0xFF, 0x00];
+                    if let Some(&ieee) = self.sorted_link_key_ieees.get(slot) {
+                        if let Ok(ami_idx) = self.sorted_export_ieees.binary_search(&ieee) {
+                            if ami_idx <= usize::from(u16::MAX) && slot <= usize::from(u16::MAX) {
+                                let ami_le = (ami_idx as u16).to_le_bytes();
+                                let key_le = (slot as u16).to_le_bytes();
+                                cached_rec = [ami_le[0], ami_le[1], key_le[0], key_le[1], 0x00];
+                            }
+                        }
+                    }
                 }
-                seen += 1;
+                *dst = cached_rec[field];
             }
         }
-        None
+        Some(take)
     }
 
     /// Iterate over all known `(short_addr, ieee, verified_tclk)` device entries for backup
@@ -163,10 +204,11 @@ impl ZigbeeHost {
     /// Export the `index`-th live direct end-device child `(short_addr, addr_mgr_idx, rx_on_when_idle)`
     /// for Z-Stack `EX_DEVICE_LIST` (`0x0003`) backup export, where `addr_mgr_idx` matches the
     /// device's position in [`Self::export_device_entries`].
-    pub fn export_direct_end_device_entry(&self, index: usize) -> Option<(u16, u16, bool)> {
+    pub fn export_direct_end_device_entry(&mut self, index: usize) -> Option<(u16, u16, bool)> {
         if index >= self.end_device_children.len() {
             return None;
         }
+        self.refresh_export_order();
         let mut children: Vec<(u64, u16)> = Vec::with_capacity(self.end_device_children.len());
         for &ieee in &self.end_device_children {
             if let Some(rec) = self.devices.get(&ieee) {
@@ -178,13 +220,7 @@ impl ZigbeeHost {
         }
         children.sort_unstable_by_key(|&(ieee, _)| ieee);
         let &(target_ieee, short_addr) = children.get(index)?;
-        let ami_idx = self
-            .devices
-            .iter()
-            .filter(|(&ieee, rec)| {
-                ieee < target_ieee && (rec.short_opt().is_some() || rec.link_key.is_some())
-            })
-            .count() as u16;
+        let ami_idx = self.sorted_export_ieees.binary_search(&target_ieee).ok()? as u16;
         let rx_on_when_idle = !self.sleepy_neighbors.contains(&short_addr);
         Some((short_addr, ami_idx, rx_on_when_idle))
     }

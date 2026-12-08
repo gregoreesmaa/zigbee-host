@@ -677,8 +677,9 @@ pub(crate) fn sniff_zcl_gp_commissioning_mode(
         *gp_commissioning_until_us = None;
         *gp_commissioning_exit_on_pairing = false;
     } else {
+        let clamped_secs = window_secs.min(GP_DEFAULT_COMMISSIONING_WINDOW_SECS);
         *gp_commissioning_until_us =
-            Some(now_us.saturating_add(u64::from(window_secs).saturating_mul(1_000_000)));
+            Some(now_us.saturating_add(u64::from(clamped_secs).saturating_mul(1_000_000)));
         *gp_commissioning_exit_on_pairing = (options & 0x04) != 0;
     }
 }

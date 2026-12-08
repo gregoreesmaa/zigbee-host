@@ -195,7 +195,8 @@ impl ZigbeeHost {
             .or(fallback_ieee)
             .or(nwk_header.src_ieee)
             .ok_or(HostError::Nwk(NwkError::MissingSourceIeee))?;
-        if auth_src_ieee == self.config.ext_addr {
+        if auth_src_ieee == 0 || auth_src_ieee == u64::MAX || auth_src_ieee == self.config.ext_addr
+        {
             return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
         }
         let mut deferred_nwk_fc: Option<(u64, u32)> = None;
@@ -245,7 +246,14 @@ impl ZigbeeHost {
                     self.rx_fc_dirty = true;
                 }
                 if pending_reset_valid {
-                    self.pending_tc_rejoin_fc_reset.remove(&auth_src_ieee);
+                    let is_aps_cmd_to_coord = nwk_header.frame_ctrl.frame_type
+                        == NwkFrameType::Data
+                        && nwk_header.dst_addr == COORDINATOR_SHORT_ADDR
+                        && ApsHeader::parse(nwk_payload)
+                            .is_ok_and(|(aps, _)| aps.frame_type == ApsFrameType::Command);
+                    if !is_aps_cmd_to_coord {
+                        self.pending_tc_rejoin_fc_reset.remove(&auth_src_ieee);
+                    }
                 }
             }
         }
@@ -253,7 +261,7 @@ impl ZigbeeHost {
         if !used_prev_nwk_key
             && deferred_nwk_fc.is_none()
             && nwk_header.dst_addr >= 0xFFF8
-            && !self.pending_passive_acks.is_empty()
+            && (!self.pending_passive_acks.is_empty() || !self.delayed_broadcast_relays.is_empty())
             && mac.prefix.src_addr != Addr::Short(COORDINATOR_SHORT_ADDR)
             && mac.prefix.src_addr != Addr::Extended(self.config.ext_addr)
         {
@@ -366,7 +374,11 @@ impl ZigbeeHost {
             if mac_src == src_addr
                 && mac_src != COORDINATOR_SHORT_ADDR
                 && mac_src < 0xFFF8
+                && aux_ieee != 0
+                && aux_ieee != u64::MAX
                 && fallback_ieee != Some(aux_ieee)
+                && !self.short_to_ieee.contains_key(&mac_src)
+                && self.ieee_to_short(aux_ieee).is_none()
             {
                 self.bind_short_to_ieee(mac_src, aux_ieee);
             }
@@ -377,10 +389,9 @@ impl ZigbeeHost {
                 let valid_ieee =
                     nwk_ieee != 0 && nwk_ieee != u64::MAX && nwk_ieee != self.config.ext_addr;
                 if valid_ieee
-                    && ((is_one_hop && nwk_ieee == auth_src_ieee)
-                        || (!is_one_hop
-                            && !self.short_to_ieee.contains_key(&src_addr)
-                            && self.ieee_to_short(nwk_ieee).is_none()))
+                    && (!is_one_hop || nwk_ieee == auth_src_ieee)
+                    && !self.short_to_ieee.contains_key(&src_addr)
+                    && self.ieee_to_short(nwk_ieee).is_none()
                 {
                     self.bind_short_to_ieee(src_addr, nwk_ieee);
                 }
@@ -587,9 +598,7 @@ impl ZigbeeHost {
                 if sr.relays.is_empty() || usize::from(sr.relay_index) >= sr.relays.len() {
                     return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
                 }
-                if sr.relay_index > 0
-                    && sr.relays.get(usize::from(sr.relay_index)) != Some(&COORDINATOR_SHORT_ADDR)
-                {
+                if sr.relays.get(usize::from(sr.relay_index)) != Some(&COORDINATOR_SHORT_ADDR) {
                     return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
                 }
                 if sr.relay_index == 0 {

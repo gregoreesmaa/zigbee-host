@@ -1200,9 +1200,7 @@ impl StormShaper {
                     return false;
                 }
                 if self.in_flight.range((m, 0)..=(m, u8::MAX)).any(|(_, tx)| {
-                    tx.last_tx_us >= updated_at_us
-                        && ((tx.cluster_id == CLUSTER_ON_OFF && tx.dst_ep == 1)
-                            || Self::is_level_with_on_off_cmd(tx))
+                    Self::is_state_mutating_on_off_or_level(tx.cluster_id, tx.dst_ep, &tx.payload)
                 }) {
                     return false;
                 }
@@ -1638,6 +1636,20 @@ impl StormShaper {
     /// Purge all buffered, in-flight, coalescing, verification, and cached-state entries
     /// associated with `short_addr` (e.g., when a device leaves or its short address is reassigned).
     pub fn purge_device(&mut self, short_addr: u16) {
+        if let Some(gids) = self.member_to_groups.remove(&short_addr) {
+            for &gid in gids.as_slice() {
+                let mut remove_group = false;
+                if let Some(members) = self.groups.get_mut(&gid) {
+                    if let Ok(pos) = members.binary_search(&short_addr) {
+                        members.remove(pos);
+                    }
+                    remove_group = members.is_empty();
+                }
+                if remove_group {
+                    self.groups.remove(&gid);
+                }
+            }
+        }
         self.known_light_states.remove(&short_addr);
         self.pending_on_off.remove(short_addr);
         if !self.pending_zcl.is_empty() {
@@ -1810,6 +1822,18 @@ impl StormShaper {
                 self.cancel_pending_verifications_for(dst_addr, |_| true);
             }
 
+            if !is_zdo
+                && dst_ep == 1
+                && (!self.pending_on_off.is_empty() || !self.pending_zcl.is_empty())
+            {
+                self.pending_on_off.remove(dst_addr);
+                if !self.pending_zcl.is_empty() {
+                    self.pending_zcl.retain(|(addr, _, _)| *addr != dst_addr);
+                }
+                if self.pending_on_off.is_empty() && self.pending_zcl.is_empty() {
+                    self.coalesce_window_start_us = None;
+                }
+            }
             // Deduplicate against queued (untransmitted) actuator unicast to the same tuple & axis.
             if let Some(idx) = existing_idx {
                 if self.unicast_queue[idx].ack_request {
@@ -1869,6 +1893,18 @@ impl StormShaper {
 
         if self.unicast_queue.len() >= self.config.max_unicast_queue {
             return None;
+        }
+        if !is_zdo
+            && dst_ep == 1
+            && (!self.pending_on_off.is_empty() || !self.pending_zcl.is_empty())
+        {
+            self.pending_on_off.remove(dst_addr);
+            if !self.pending_zcl.is_empty() {
+                self.pending_zcl.retain(|(addr, _, _)| *addr != dst_addr);
+            }
+            if self.pending_on_off.is_empty() && self.pending_zcl.is_empty() {
+                self.coalesce_window_start_us = None;
+            }
         }
         if !is_zdo
             && Self::is_state_mutating_on_off_or_level(cluster_id, dst_ep, &payload)
@@ -2132,7 +2168,7 @@ impl StormShaper {
         group_id: u16,
         payload: CoalescedGroupcastPayload,
         now_us: u64,
-    ) {
+    ) -> bool {
         let kind = match payload {
             CoalescedGroupcastPayload::OnOff { on } => {
                 if on {
@@ -2193,7 +2229,7 @@ impl StormShaper {
                     existing.kind = kind;
                     existing.enqueued_at_us = now_us;
                     self.stats.deduped_commands += 1;
-                    return;
+                    return true;
                 }
             }
             GroupcastKind::On => {
@@ -2221,7 +2257,7 @@ impl StormShaper {
                     existing.kind = kind;
                     existing.enqueued_at_us = now_us;
                     self.stats.deduped_commands += 1;
-                    return;
+                    return true;
                 }
             }
             GroupcastKind::Level { with_on_off: true } => {
@@ -2263,7 +2299,7 @@ impl StormShaper {
                             i += 1;
                         }
                     }
-                    return;
+                    return true;
                 }
             }
             GroupcastKind::Level { with_on_off: false } => {
@@ -2290,7 +2326,7 @@ impl StormShaper {
                     existing.kind = kind;
                     existing.enqueued_at_us = now_us;
                     self.stats.deduped_commands += 1;
-                    return;
+                    return true;
                 }
             }
             GroupcastKind::Color(sub) => {
@@ -2333,14 +2369,14 @@ impl StormShaper {
                             }
                         }
                     }
-                    return;
+                    return true;
                 }
             }
         }
 
         if self.pending_groupcasts.len() >= self.config.max_broadcast_queue {
             self.stats.broadcasts_throttled += 1;
-            return;
+            return false;
         }
         let item = QueuedGroupcast {
             group_id,
@@ -2360,6 +2396,7 @@ impl StormShaper {
         } else {
             self.pending_groupcasts.push_back(item);
         }
+        true
     }
 
     /// Return the exact next timestamp (in microseconds) when [`Self::tick`] will have
@@ -2905,14 +2942,6 @@ impl StormShaper {
                     item.enqueued_at_us = Some(now_us);
                 }
             }
-            let pg_eligible = self.pending_groupcasts.iter().position(|item| {
-                self.btt_eligible_at_us(item.class, Some(item.enqueued_at_us), now_us) <= now_us
-            });
-            let bq_eligible = self
-                .broadcast_queue
-                .iter()
-                .position(|item| self.broadcast_item_eligible_at_us(item, now_us) <= now_us);
-
             #[inline]
             fn class_rank(class: BroadcastClass) -> u8 {
                 match class {
@@ -2922,6 +2951,23 @@ impl StormShaper {
                     BroadcastClass::LinkStatus1Hop => 3,
                 }
             }
+
+            let pg_eligible = self.pending_groupcasts.iter().position(|item| {
+                self.btt_eligible_at_us(item.class, Some(item.enqueued_at_us), now_us) <= now_us
+            });
+            let mut bq_eligible: Option<(usize, u8)> = None;
+            for (idx, item) in self.broadcast_queue.iter().enumerate() {
+                if self.broadcast_item_eligible_at_us(item, now_us) <= now_us {
+                    let rank = class_rank(item.class);
+                    if bq_eligible.is_none_or(|(_, best_rank)| rank < best_rank) {
+                        bq_eligible = Some((idx, rank));
+                        if rank == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+            let bq_eligible = bq_eligible.map(|(idx, _)| idx);
 
             let pick_bq = match (pg_eligible, bq_eligible) {
                 (Some(pi), Some(bi)) => {
@@ -3306,13 +3352,15 @@ impl StormShaper {
 
                 match best_group {
                     Some((matched, gid)) => {
-                        self.stats.coalesced_groupcasts += 1;
-                        self.stats.coalesced_commands_saved += (matched.saturating_sub(1)) as u64;
-                        self.enqueue_coalesced_groupcast(
+                        if !self.enqueue_coalesced_groupcast(
                             gid,
                             CoalescedGroupcastPayload::Zcl { src_ep, cmd },
                             now_us,
-                        );
+                        ) {
+                            break;
+                        }
+                        self.stats.coalesced_groupcasts += 1;
+                        self.stats.coalesced_commands_saved += (matched.saturating_sub(1)) as u64;
                         if let Some(members) = self.groups.get(&gid) {
                             if !self.in_flight.is_empty() {
                                 for &addr in members {
@@ -3465,13 +3513,15 @@ impl StormShaper {
 
             match best_group {
                 Some((matched, gid)) => {
-                    self.stats.coalesced_groupcasts += 1;
-                    self.stats.coalesced_commands_saved += (matched.saturating_sub(1)) as u64;
-                    self.enqueue_coalesced_groupcast(
+                    if !self.enqueue_coalesced_groupcast(
                         gid,
                         CoalescedGroupcastPayload::OnOff { on: target_on },
                         now_us,
-                    );
+                    ) {
+                        break;
+                    }
+                    self.stats.coalesced_groupcasts += 1;
+                    self.stats.coalesced_commands_saved += (matched.saturating_sub(1)) as u64;
                     if let Some(members) = self.groups.get(&gid) {
                         for &addr in members {
                             if matches!(self.known_light_states.get(&addr), Some(&(st, _)) if st != target_on)

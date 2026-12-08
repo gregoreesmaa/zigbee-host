@@ -53,15 +53,15 @@ impl ZigbeeHost {
             let matched_last = self
                 .last_confirm_keys
                 .iter()
-                .position(|&(s, cnt)| s == src_addr && cnt == aps.aps_counter);
+                .position(|&(s, cnt, _)| s == src_addr && cnt == Some(aps.aps_counter));
             let matched_retry = self
-                .pending_confirm_key_retries
+                .pending_tclk_cmd_retries
                 .iter()
                 .position(|r| r.src_short == src_addr && r.aps_counter == aps.aps_counter);
             if matched_last.is_some() || matched_retry.is_some() {
                 self.last_confirm_keys
-                    .retain(|&(s, cnt)| !(s == src_addr && cnt == aps.aps_counter));
-                self.pending_confirm_key_retries
+                    .retain(|&(s, cnt, _)| !(s == src_addr && cnt == Some(aps.aps_counter)));
+                self.pending_tclk_cmd_retries
                     .retain(|r| !(r.src_short == src_addr && r.aps_counter == aps.aps_counter));
                 self.record_tclk_diag(
                     DIAG_CONFIRM_KEY_ACK,
@@ -172,6 +172,7 @@ impl ZigbeeHost {
             return self.handle_aps_encrypted_data_rx(
                 nwk_header,
                 mac_src,
+                auth_src_ieee,
                 &aps,
                 aps_len,
                 nwk_payload,
@@ -189,6 +190,7 @@ impl ZigbeeHost {
                     return self.handle_aps_fragmented_data_rx(
                         nwk_header,
                         mac_src,
+                        auth_src_ieee,
                         &aps,
                         aps_originator_ieee,
                         &nwk_payload[aps_len..],
@@ -230,6 +232,7 @@ impl ZigbeeHost {
         self.dispatch_aps_data_payload(
             nwk_header,
             mac_src,
+            auth_src_ieee,
             &aps,
             &nwk_payload[aps_len..],
             now_us,
@@ -299,6 +302,7 @@ impl ZigbeeHost {
         &mut self,
         nwk_header: &NwkHeader,
         mac_src: Addr,
+        auth_src_ieee: u64,
         aps: &ApsHeader,
         aps_len: usize,
         nwk_payload: &[u8],
@@ -409,6 +413,7 @@ impl ZigbeeHost {
             return self.handle_aps_fragmented_data_rx(
                 nwk_header,
                 mac_src,
+                auth_src_ieee,
                 aps,
                 aps_originator_ieee,
                 &aps_dec_buf[..dec_len],
@@ -440,6 +445,7 @@ impl ZigbeeHost {
         self.dispatch_aps_data_payload(
             nwk_header,
             mac_src,
+            auth_src_ieee,
             aps,
             &aps_dec_buf[..dec_len],
             now_us,
@@ -481,6 +487,7 @@ impl ZigbeeHost {
         &mut self,
         nwk_header: &NwkHeader,
         mac_src: Addr,
+        auth_src_ieee: u64,
         aps: &ApsHeader,
         aps_payload: &[u8],
         now_us: u64,
@@ -495,6 +502,7 @@ impl ZigbeeHost {
             if let Some((ev, meta)) = self.dispatch_zdo_data_payload(
                 nwk_header,
                 mac_src,
+                auth_src_ieee,
                 aps,
                 aps_payload,
                 now_us,
@@ -671,8 +679,11 @@ impl ZigbeeHost {
     }
 
     fn enqueue_aps_ack_raw(&mut self, src_addr: u16, ack_bytes: &[u8], now_us: u64) {
-        if let Ok(ack_spinel) = self.build_encrypted_nwk_data_spinel(src_addr, true, ack_bytes) {
-            self.enqueue_reply_spinel(src_addr, ack_spinel, now_us);
+        let mut spinel_buf = [0u8; 3 + MAX_PSDU_LEN];
+        if let Ok(len) =
+            self.build_encrypted_nwk_data_spinel_into(src_addr, true, ack_bytes, &mut spinel_buf)
+        {
+            self.enqueue_reply_spinel_slice(src_addr, &spinel_buf[..len], now_us);
         }
     }
 
@@ -685,6 +696,7 @@ impl ZigbeeHost {
         &mut self,
         nwk_header: &NwkHeader,
         mac_src: Addr,
+        auth_src_ieee: u64,
         aps: &ApsHeader,
         aps_originator_ieee: u64,
         frag_payload: &[u8],
@@ -752,6 +764,7 @@ impl ZigbeeHost {
                 return self.dispatch_aps_data_payload(
                     nwk_header,
                     mac_src,
+                    auth_src_ieee,
                     aps,
                     frag_payload,
                     now_us,
@@ -900,6 +913,7 @@ impl ZigbeeHost {
             return self.dispatch_aps_data_payload(
                 nwk_header,
                 mac_src,
+                auth_src_ieee,
                 aps,
                 &reassembled[..total_len],
                 now_us,

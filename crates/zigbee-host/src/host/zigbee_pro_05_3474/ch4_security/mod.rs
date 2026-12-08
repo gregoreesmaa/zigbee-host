@@ -190,7 +190,17 @@ impl ZigbeeHost {
                             .is_some()
                             && self.is_permit_join_open(now_us)
                             && (!self.join_uses_install_code_key
-                                || self.install_code_keys.contains_key(&aps_originator_ieee));
+                                || self.install_code_keys.contains_key(&aps_originator_ieee))
+                            && self
+                                .pending_tc_rejoin_fc_reset
+                                .get(&aps_originator_ieee)
+                                .is_some_and(|&ts| {
+                                    now_us.saturating_sub(ts)
+                                        <= crate::host::PENDING_TC_REJOIN_FC_RESET_TTL_US
+                                })
+                            && self
+                                .ieee_to_short(aps_originator_ieee)
+                                .is_none_or(|s| s == src_addr);
                         let initial_fallback = if allow_initial_fallback {
                             let res = if let Some(ic_key) =
                                 self.install_code_keys.get(&aps_originator_ieee)
@@ -325,6 +335,18 @@ impl ZigbeeHost {
                 if !was_in_devices {
                     self.devices.remove(&aps_originator_ieee);
                     self.rx_fc_dirty = prev_rx_fc_dirty_before_entry;
+                } else if let Some((prev_aps_fc, prev_has_aps_fc, prev_rx_fc_dirty)) =
+                    aps_fc_rollback
+                {
+                    if let Some(rec) = self.devices.get_mut(&aps_originator_ieee) {
+                        rec.incoming_aps_fc = prev_aps_fc;
+                        if prev_has_aps_fc {
+                            rec.flags |= DEV_FLAG_HAS_APS_FC;
+                        } else {
+                            rec.flags &= !DEV_FLAG_HAS_APS_FC;
+                        }
+                    }
+                    self.rx_fc_dirty = prev_rx_fc_dirty;
                 }
                 self.record_tclk_diag(
                     DIAG_APS_CMD_DUP,
@@ -390,6 +412,18 @@ impl ZigbeeHost {
                     if !was_in_devices {
                         self.devices.remove(&aps_originator_ieee);
                         self.rx_fc_dirty = prev_rx_fc_dirty_before_entry;
+                    } else if let Some((prev_aps_fc, prev_has_aps_fc, prev_rx_fc_dirty)) =
+                        aps_fc_rollback
+                    {
+                        if let Some(rec) = self.devices.get_mut(&aps_originator_ieee) {
+                            rec.incoming_aps_fc = prev_aps_fc;
+                            if prev_has_aps_fc {
+                                rec.flags |= DEV_FLAG_HAS_APS_FC;
+                            } else {
+                                rec.flags &= !DEV_FLAG_HAS_APS_FC;
+                            }
+                        }
+                        self.rx_fc_dirty = prev_rx_fc_dirty;
                     }
                     if cmd_id != APS_CMD_UPDATE_DEVICE {
                         let code = Self::aps_cmd_err_code(&err);
@@ -427,9 +461,14 @@ impl ZigbeeHost {
                 || (cmd_id == APS_CMD_VERIFY_KEY
                     && (self.pending_tclk_keys.contains_key(&aps_originator_ieee)
                         || self
-                            .pending_confirm_key_retries
+                            .pending_tclk_cmd_retries
                             .iter()
-                            .any(|r| r.src_short == src_addr)));
+                            .any(|r| r.src_short == src_addr)
+                        || self.last_confirm_keys.iter().any(|&(s, _, ts)| {
+                            s == src_addr
+                                && now_us.saturating_sub(ts)
+                                    <= crate::host::VERIFY_KEY_RETRY_GRACE_US
+                        })));
             if !bypass_aps_dup
                 && self
                     .aps_dup_table
@@ -655,17 +694,6 @@ impl ZigbeeHost {
                 {
                     return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
                 }
-                self.handle_direct_child_roamed(parent_short, upd.device_short, upd.device_ieee);
-                if upd.device_short != COORDINATOR_SHORT_ADDR && upd.device_short < 0xFFF8 {
-                    if !self.bind_short_to_ieee(upd.device_short, upd.device_ieee) {
-                        return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
-                    }
-                    self.seed_fallback_source_route_from_parent(
-                        parent_short,
-                        upd.device_short,
-                        now_us,
-                    );
-                }
                 let child_has_verified_tclk = self
                     .devices
                     .get(&upd.device_ieee)
@@ -677,6 +705,21 @@ impl ZigbeeHost {
                     // reset so a legitimate factory-reset device can re-pair via S12-1.
                     self.record_pending_tc_rejoin_fc_reset(upd.device_ieee, now_us);
                 } else {
+                    self.handle_direct_child_roamed(
+                        parent_short,
+                        upd.device_short,
+                        upd.device_ieee,
+                    );
+                    if upd.device_short != COORDINATOR_SHORT_ADDR && upd.device_short < 0xFFF8 {
+                        if !self.bind_short_to_ieee(upd.device_short, upd.device_ieee) {
+                            return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
+                        }
+                        self.seed_fallback_source_route_from_parent(
+                            parent_short,
+                            upd.device_short,
+                            now_us,
+                        );
+                    }
                     let mut remove_rec = false;
                     if let Some(rec) = self.devices.get_mut(&upd.device_ieee) {
                         if let Some(ref mut k) = rec.link_key {
@@ -698,9 +741,9 @@ impl ZigbeeHost {
                     self.prev_nwk_incoming_fc.remove(&upd.device_ieee);
                     self.invalidate_tclk_cipher_cache(upd.device_ieee);
                     self.pending_tclk_keys.remove(&upd.device_ieee);
+                    self.aps_dup_table.remove_src(upd.device_short);
+                    self.shaper.purge_device(upd.device_short);
                 }
-                self.aps_dup_table.remove_src(upd.device_short);
-                self.shaper.purge_device(upd.device_short);
                 self.record_pending_join_timeout(
                     upd.device_ieee,
                     parent_short,

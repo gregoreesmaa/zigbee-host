@@ -580,6 +580,19 @@ impl ZigbeeHost {
                                             &rsp_bytes,
                                         )
                                     {
+                                        // Clear any stale indirect frames queued for `child_ieee`
+                                        // under the conflicting short address before enqueueing
+                                        // the unsolicited Rejoin Response (0x07).
+                                        if self.indirect_tx_queue.remove(&child_ieee).is_some() {
+                                            if self.indirect_tx_queue.is_empty() {
+                                                self.next_indirect_tx_expiry_us = u64::MAX;
+                                            }
+                                            let rm_short = self.encode_spinel_remove(
+                                                ieee802154_core::spinel::SpinelProp::MacSrcMatchShortEntries,
+                                                &target_addr.to_le_bytes(),
+                                            );
+                                            self.push_immediate_tx(rm_short);
+                                        }
                                         self.enqueue_reply_spinel(new_short, frame, now_us);
                                         if was_sleepy && self.indirect_tx_len(child_ieee) > 0 {
                                             self.register_rejoin_poll_alias(

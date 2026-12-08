@@ -523,12 +523,15 @@ pub(in crate::host) const APS_FRAG_TTL_US: u64 = 8_000_000;
 
 /// BDB `bdbTrustCenterNodeJoinTimeout` (`13-0402-13` §10.2.5 / Table 5: 15 seconds).
 pub(in crate::host) const BDB_TC_NODE_JOIN_TIMEOUT_US: u64 = 15_000_000;
-/// Bounded APS retry interval for unACKed `Confirm-Key` responses (800 ms).
-pub(in crate::host) const CONFIRM_KEY_RETRY_INTERVAL_US: u64 = 800_000;
-/// Maximum APS retries for an unACKed `Confirm-Key` response (`2` retries).
-pub(in crate::host) const CONFIRM_KEY_MAX_RETRIES: u8 = 2;
-/// Maximum concurrent pending `Confirm-Key` APS retry slots.
-pub(in crate::host) const MAX_PENDING_CONFIRM_KEY_RETRIES: usize = 4;
+/// Bounded APS retry interval for unACKed TCLK commands (`Transport-Key(TCLK)` / `Confirm-Key`) (800 ms).
+pub(in crate::host) const TCLK_CMD_RETRY_INTERVAL_US: u64 = 800_000;
+/// Maximum APS retries for an unACKed TCLK command (`2` retries).
+pub(in crate::host) const TCLK_CMD_MAX_RETRIES: u8 = 2;
+/// Maximum concurrent pending TCLK command APS retry slots.
+pub(in crate::host) const MAX_PENDING_TCLK_CMD_RETRIES: usize = 4;
+/// Post-TCLK-promotion grace window (6 s) during which sleepy/multi-hop `Verify-Key` retries
+/// (e.g. 1.6 s / 3.2 s / 4.8 s) are not dropped as APS duplicates.
+pub(in crate::host) const VERIFY_KEY_RETRY_GRACE_US: u64 = 6_000_000;
 /// Maximum buffered `aps_tx_failures` records before oldest entries are dropped.
 pub(in crate::host) const MAX_APS_TX_FAILURES: usize = 64;
 /// Per-IEEE cooldown (30 s) for aged-out child poll `NWK Leave` enqueues.
@@ -536,17 +539,65 @@ pub(in crate::host) const AGED_OUT_LEAVE_COOLDOWN_US: u64 = 30_000_000;
 /// Global rate limit (2/s) for aged-out child poll `NWK Leave` enqueues.
 pub(in crate::host) const AGED_OUT_LEAVE_MAX_PER_SEC: u8 = 2;
 
-/// Pending bounded APS retry for an unACKed `Confirm-Key` (`0x10`) response.
+/// Pending bounded APS retry for an unACKed TCLK command (`Transport-Key(TCLK)` or `Confirm-Key`).
 ///
 /// Stores the APS frame bytes so each retry rebuilds the outer NWK+MAC Spinel frame
 /// with a fresh `nwk_fc`, `nwk_seq`, `mac_dsn`, and current `source_routes` while
 /// preserving identical APS counter & APS ciphertext (`05-3474-23` §2.2.8.4.2 / §4.3.1.2).
-pub(in crate::host) struct PendingConfirmKeyRetry {
+pub(in crate::host) struct PendingTclkCmdRetry {
     pub(in crate::host) src_short: u16,
     pub(in crate::host) aps_counter: u8,
     pub(in crate::host) aps_bytes: Vec<u8>,
     pub(in crate::host) next_retry_us: u64,
     pub(in crate::host) retries_left: u8,
+}
+
+/// Flat byte-arena FIFO queue for immediate Spinel TX frames (capped at [`MAX_IMMEDIATE_TX`]).
+///
+/// Eliminates per-frame `Vec<u8>` heap allocations on hot RX paths such as APS ACK generation.
+struct ImmediateTxQueue {
+    data: Vec<u8>,
+    lens: VecDeque<usize>,
+    read_pos: usize,
+}
+
+impl ImmediateTxQueue {
+    const fn new() -> Self {
+        Self {
+            data: Vec::new(),
+            lens: VecDeque::new(),
+            read_pos: 0,
+        }
+    }
+
+    fn push_slice(&mut self, frame: &[u8]) {
+        if self.lens.len() >= MAX_IMMEDIATE_TX {
+            if let Some(old_len) = self.lens.pop_front() {
+                self.read_pos = self.read_pos.saturating_add(old_len);
+            }
+            if self.lens.is_empty() {
+                self.data.clear();
+                self.read_pos = 0;
+            }
+        }
+        if self.read_pos >= 512 && self.read_pos.saturating_mul(2) >= self.data.len() {
+            self.data.drain(..self.read_pos);
+            self.read_pos = 0;
+        }
+        self.data.extend_from_slice(frame);
+        self.lens.push_back(frame.len());
+    }
+
+    fn drain_with(&mut self, mut emit: impl FnMut(&[u8])) {
+        while let Some(len) = self.lens.pop_front() {
+            let start = self.read_pos;
+            let end = start + len;
+            self.read_pos = end;
+            emit(&self.data[start..end]);
+        }
+        self.data.clear();
+        self.read_pos = 0;
+    }
 }
 
 /// Active unsecured join awaiting BDB TCLK exchange (`Request-Key` -> `Verify-Key`).
@@ -564,7 +615,7 @@ pub(in crate::host) struct DelayedBroadcastRelay {
     pub(in crate::host) frame: Vec<u8>,
     pub(in crate::host) due_us: u64,
     pub(in crate::host) passive_ack: bool,
-    pub(in crate::host) exclude_mac_src: Option<u16>,
+    pub(in crate::host) expected_relayers: Vec<u16>,
 }
 
 pub(in crate::host) struct ApsFragSlot {
@@ -702,7 +753,7 @@ pub struct ZigbeeHost {
     nwk_cipher: Aes128,
     prev_network_key: Option<Box<(u8, Zeroizing<[u8; 16]>, Aes128)>>,
     prev_nwk_incoming_fc: FxHashMap<u64, u32>,
-    shaper: StormShaper,
+    shaper: Box<StormShaper>,
     neighbors: NeighborTable,
     neighbor_link_costs: FxHashMap<u16, (u8, u8)>,
     source_routes: SourceRouteCache,
@@ -711,6 +762,7 @@ pub struct ZigbeeHost {
     short_to_ieee: FxHashMap<u16, u64>,
     devices: FxHashMap<u64, DeviceRecord>,
     sorted_export_ieees: Vec<u64>,
+    sorted_link_key_ieees: Vec<u64>,
     export_order_dirty: bool,
     device_access_seq: u32,
     local_endpoints: Vec<LocalEndpointDesc>,
@@ -766,7 +818,7 @@ pub struct ZigbeeHost {
     last_failover_mtorr_us: Option<u64>,
     next_mtorr_due_us: Option<u64>,
     last_tick_us: u64,
-    immediate_tx: VecDeque<Vec<u8>>,
+    immediate_tx: ImmediateTxQueue,
     scheduled_scratch: Vec<HostScheduledTx>,
     aps_tx_failures: Vec<(u16, u8)>,
     aps_frag_slots: Box<[ApsFragSlot]>,
@@ -776,8 +828,8 @@ pub struct ZigbeeHost {
     tclk_diag_head: u8,
     tclk_diag_count: u8,
     tclk_diag_total: u16,
-    last_confirm_keys: Vec<(u16, u8)>,
-    pending_confirm_key_retries: Vec<PendingConfirmKeyRetry>,
+    last_confirm_keys: Vec<(u16, Option<u8>, u64)>,
+    pending_tclk_cmd_retries: Vec<PendingTclkCmdRetry>,
     last_device_left_flags: (bool, bool),
 }
 
@@ -790,6 +842,11 @@ impl Drop for ZigbeeHost {
 }
 
 impl ZigbeeHost {
+    #[inline(never)]
+    fn new_boxed_shaper(cfg: StormShaperConfig) -> Box<StormShaper> {
+        Box::new(StormShaper::new(cfg))
+    }
+
     #[inline(never)]
     fn new_boxed_route_discovery() -> Box<RouteDiscoveryTable> {
         Box::new(RouteDiscoveryTable::default())
@@ -828,7 +885,7 @@ impl ZigbeeHost {
     #[inline(never)]
     pub fn new_boxed(config: ZigbeeHostConfig) -> Box<Self> {
         let nwk_cipher = Aes128::new(&config.network_key);
-        let shaper = StormShaper::new(config.shaper);
+        let shaper = Self::new_boxed_shaper(config.shaper);
         let initial_fc = config.initial_nwk_frame_counter;
         let initial_aps_fc = config.initial_aps_frame_counter;
         let tclk_rng_seed = config.tclk_rng_seed;
@@ -846,6 +903,7 @@ impl ZigbeeHost {
             short_to_ieee: FxHashMap::default(),
             devices: FxHashMap::default(),
             sorted_export_ieees: Vec::new(),
+            sorted_link_key_ieees: Vec::new(),
             export_order_dirty: true,
             device_access_seq: 0,
             local_endpoints: Vec::new(),
@@ -901,7 +959,7 @@ impl ZigbeeHost {
             last_failover_mtorr_us: None,
             next_mtorr_due_us: None,
             last_tick_us: 0,
-            immediate_tx: VecDeque::new(),
+            immediate_tx: ImmediateTxQueue::new(),
             scheduled_scratch: Vec::new(),
             aps_tx_failures: Vec::new(),
             aps_frag_slots: Self::new_boxed_aps_frag_slots(),
@@ -912,7 +970,7 @@ impl ZigbeeHost {
             tclk_diag_count: 0,
             tclk_diag_total: 0,
             last_confirm_keys: Vec::new(),
-            pending_confirm_key_retries: Vec::new(),
+            pending_tclk_cmd_retries: Vec::new(),
             last_device_left_flags: (false, false),
         })
     }
@@ -925,6 +983,7 @@ impl ZigbeeHost {
     pub(in crate::host) fn invalidate_export_order(&mut self) {
         self.export_order_dirty = true;
         self.sorted_export_ieees.clear();
+        self.sorted_link_key_ieees.clear();
     }
 
     /// Register (or replace) a local coordinator application endpoint descriptor used to answer
@@ -1094,10 +1153,23 @@ impl ZigbeeHost {
     /// Push a frame onto `immediate_tx`, evicting the oldest entry if already at
     /// [`MAX_IMMEDIATE_TX`] (`64`) so NVS/Inter-PAN stalls cannot OOM.
     pub(crate) fn push_immediate_tx(&mut self, frame: Vec<u8>) {
-        if self.immediate_tx.len() >= MAX_IMMEDIATE_TX {
-            self.immediate_tx.pop_front();
+        self.immediate_tx.push_slice(&frame);
+    }
+
+    /// Push a borrowed frame slice onto `immediate_tx` without per-frame heap allocation.
+    pub(in crate::host) fn push_immediate_tx_slice(&mut self, frame: &[u8]) {
+        self.immediate_tx.push_slice(frame);
+    }
+
+    /// Clear any active APS fragmentation reassembly slots belonging to `short_addr` or `ieee`.
+    pub(in crate::host) fn clear_aps_frag_slots_for(&mut self, short_addr: u16, ieee: Option<u64>) {
+        for slot in self.aps_frag_slots.iter_mut() {
+            if slot.in_use
+                && (slot.src_addr == short_addr || ieee.is_some_and(|e| slot.originator_ieee == e))
+            {
+                slot.clear();
+            }
         }
-        self.immediate_tx.push_back(frame);
     }
 
     /// Return the next outgoing NWK security frame counter for NV persistence across restarts.
@@ -1260,11 +1332,12 @@ impl ZigbeeHost {
                 self.sleepy_neighbors.remove(&short_addr);
                 self.remove_end_device_child(old_ieee);
                 self.aps_dup_table.remove_src(short_addr);
+                self.clear_aps_frag_slots_for(short_addr, Some(old_ieee));
                 self.shaper.purge_device(short_addr);
                 self.pending_join_timeouts.remove(&old_ieee);
-                self.pending_confirm_key_retries
+                self.pending_tclk_cmd_retries
                     .retain(|r| r.src_short != short_addr);
-                self.last_confirm_keys.retain(|&(s, _)| s != short_addr);
+                self.last_confirm_keys.retain(|&(s, _, _)| s != short_addr);
                 if self.indirect_tx_queue.remove(&old_ieee).is_some() {
                     if self.indirect_tx_queue.is_empty() {
                         self.next_indirect_tx_expiry_us = u64::MAX;
@@ -1295,15 +1368,16 @@ impl ZigbeeHost {
             self.end_device_timeouts.remove(&old_short);
             self.sleepy_neighbors.remove(&old_short);
             self.aps_dup_table.remove_src(old_short);
+            self.clear_aps_frag_slots_for(old_short, Some(device_ieee));
             self.shaper.purge_device(old_short);
             if let Some(pjt) = self.pending_join_timeouts.get_mut(&device_ieee) {
                 if pjt.device_short == old_short {
                     pjt.device_short = short_addr;
                 }
             }
-            self.pending_confirm_key_retries
+            self.pending_tclk_cmd_retries
                 .retain(|r| r.src_short != old_short);
-            self.last_confirm_keys.retain(|&(s, _)| s != old_short);
+            self.last_confirm_keys.retain(|&(s, _, _)| s != old_short);
             if self.indirect_tx_queue.remove(&device_ieee).is_some() {
                 if self.indirect_tx_queue.is_empty() {
                     self.next_indirect_tx_expiry_us = u64::MAX;
@@ -1363,19 +1437,19 @@ impl ZigbeeHost {
         self.rebase_restored_children(now_us);
         self.tick_tclk_timeouts(now_us);
         let mut ck_idx = 0usize;
-        while ck_idx < self.pending_confirm_key_retries.len() {
-            if now_us >= self.pending_confirm_key_retries[ck_idx].next_retry_us {
-                let src_short = self.pending_confirm_key_retries[ck_idx].src_short;
-                let aps_bytes = self.pending_confirm_key_retries[ck_idx].aps_bytes.clone();
-                self.pending_confirm_key_retries[ck_idx].retries_left = self
-                    .pending_confirm_key_retries[ck_idx]
+        while ck_idx < self.pending_tclk_cmd_retries.len() {
+            if now_us >= self.pending_tclk_cmd_retries[ck_idx].next_retry_us {
+                let src_short = self.pending_tclk_cmd_retries[ck_idx].src_short;
+                let aps_bytes = self.pending_tclk_cmd_retries[ck_idx].aps_bytes.clone();
+                self.pending_tclk_cmd_retries[ck_idx].retries_left = self.pending_tclk_cmd_retries
+                    [ck_idx]
                     .retries_left
                     .saturating_sub(1);
-                if self.pending_confirm_key_retries[ck_idx].retries_left == 0 {
-                    self.pending_confirm_key_retries.remove(ck_idx);
+                if self.pending_tclk_cmd_retries[ck_idx].retries_left == 0 {
+                    self.pending_tclk_cmd_retries.remove(ck_idx);
                 } else {
-                    self.pending_confirm_key_retries[ck_idx].next_retry_us =
-                        now_us.saturating_add(CONFIRM_KEY_RETRY_INTERVAL_US);
+                    self.pending_tclk_cmd_retries[ck_idx].next_retry_us =
+                        now_us.saturating_add(TCLK_CMD_RETRY_INTERVAL_US);
                     ck_idx += 1;
                 }
                 if let Ok(frame) = self.build_encrypted_nwk_data_spinel(src_short, true, &aps_bytes)
@@ -1405,9 +1479,7 @@ impl ZigbeeHost {
                 Vec::new()
             };
 
-        while let Some(imm) = self.immediate_tx.pop_front() {
-            emit(&imm);
-        }
+        self.immediate_tx.drain_with(&mut emit);
         for frame in expired_src_match {
             emit(&frame);
         }
@@ -1535,32 +1607,29 @@ impl ZigbeeHost {
                 }
             }
         }
-        while let Some(imm) = self.immediate_tx.pop_front() {
-            emit(&imm);
-        }
+        self.immediate_tx.drain_with(&mut emit);
         // Drain jittered NWK broadcast relays (`05-3474-23` §3.6.6 `nwkcMaxBroadcastJitter` = 64 ms).
         let mut r_idx = 0usize;
         while r_idx < self.delayed_broadcast_relays.len() {
             if now_us >= self.delayed_broadcast_relays[r_idx].due_us {
                 let relay = self.delayed_broadcast_relays.remove(r_idx);
                 emit(&relay.frame);
-                if relay.passive_ack && self.config.passive_ack_retries > 0 {
-                    let expected_relayers =
-                        self.collect_expected_passive_ack_relayers(relay.exclude_mac_src);
-                    if !expected_relayers.is_empty() {
-                        if self.pending_passive_acks.len() >= crate::storm_shaper::BTT_MAX_ACTIVE {
-                            self.pending_passive_acks.remove(0);
-                        }
-                        self.pending_passive_acks.push(PendingBroadcastPassiveAck {
-                            src_addr: relay.src_addr,
-                            nwk_seq: relay.nwk_seq,
-                            frame: relay.frame,
-                            expected_relayers,
-                            retries_left: self.config.passive_ack_retries,
-                            next_retry_us: now_us
-                                .saturating_add(crate::nwk::NWK_PASSIVE_ACK_TIMEOUT_US),
-                        });
+                if relay.passive_ack
+                    && self.config.passive_ack_retries > 0
+                    && !relay.expected_relayers.is_empty()
+                {
+                    if self.pending_passive_acks.len() >= crate::storm_shaper::BTT_MAX_ACTIVE {
+                        self.pending_passive_acks.remove(0);
                     }
+                    self.pending_passive_acks.push(PendingBroadcastPassiveAck {
+                        src_addr: relay.src_addr,
+                        nwk_seq: relay.nwk_seq,
+                        frame: relay.frame,
+                        expected_relayers: relay.expected_relayers,
+                        retries_left: self.config.passive_ack_retries,
+                        next_retry_us: now_us
+                            .saturating_add(crate::nwk::NWK_PASSIVE_ACK_TIMEOUT_US),
+                    });
                 }
                 continue;
             }
@@ -1711,10 +1780,10 @@ impl ZigbeeHost {
             self.end_device_timeouts.remove(&s);
             self.sleepy_neighbors.remove(&s);
             self.aps_dup_table.remove_src(s);
+            self.clear_aps_frag_slots_for(s, Some(device_ieee));
             self.shaper.purge_device(s);
-            self.pending_confirm_key_retries
-                .retain(|r| r.src_short != s);
-            self.last_confirm_keys.retain(|&(short, _)| short != s);
+            self.pending_tclk_cmd_retries.retain(|r| r.src_short != s);
+            self.last_confirm_keys.retain(|&(short, _, _)| short != s);
         }
         if mapped_short != Some(short_addr)
             && self
@@ -1731,11 +1800,14 @@ impl ZigbeeHost {
             self.end_device_timeouts.remove(&short_addr);
             self.sleepy_neighbors.remove(&short_addr);
             self.aps_dup_table.remove_src(short_addr);
+            self.clear_aps_frag_slots_for(short_addr, Some(device_ieee));
             self.shaper.purge_device(short_addr);
-            self.pending_confirm_key_retries
+            self.pending_tclk_cmd_retries
                 .retain(|r| r.src_short != short_addr);
             self.last_confirm_keys
-                .retain(|&(short, _)| short != short_addr);
+                .retain(|&(short, _, _)| short != short_addr);
+        } else {
+            self.clear_aps_frag_slots_for(short_addr, Some(device_ieee));
         }
         self.prev_nwk_incoming_fc.remove(&device_ieee);
         self.pending_tclk_keys.remove(&device_ieee);

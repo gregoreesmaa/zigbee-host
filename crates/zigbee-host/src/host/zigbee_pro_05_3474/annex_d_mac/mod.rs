@@ -675,6 +675,23 @@ impl ZigbeeHost {
         self.push_immediate_tx(spinel_frame);
     }
 
+    /// Zero-allocation slice variant of [`Self::enqueue_reply_spinel`] for hot-path replies
+    /// (e.g. APS ACKs) to awake devices.
+    pub(in crate::host) fn enqueue_reply_spinel_slice(
+        &mut self,
+        dst_short: u16,
+        spinel_frame: &[u8],
+        now_us: u64,
+    ) {
+        if self.is_sleepy_direct_neighbor(dst_short) && spinel_frame.len() > 3 {
+            if let Some(dst_ieee) = self.short_to_ieee.get(&dst_short).copied() {
+                self.enqueue_indirect_spinel_for_ieee(dst_ieee, spinel_frame.to_vec(), now_us);
+                return;
+            }
+        }
+        self.push_immediate_tx_slice(spinel_frame);
+    }
+
     /// Queue a Spinel `StreamRaw` frame behind any pending indirect TX (e.g. an unpolled MAC
     /// `Association Response`) or for a sleepy direct neighbor, falling back to `immediate_tx`
     /// for awake devices with an empty indirect queue.

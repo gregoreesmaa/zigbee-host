@@ -817,13 +817,13 @@ impl<N: NvStore> ZnpServer<N> {
     pub fn handle_frame_ref_with<FR, FA>(
         &mut self,
         frame: MtFrameRef<'_>,
-        on_response: FR,
-        on_action: FA,
+        mut on_response: FR,
+        mut on_action: FA,
     ) where
         FR: FnMut(MtFrameRef<'_>),
         FA: FnMut(ZnpActionRef<'_>),
     {
-        self.handle_frame_ref_with_addr_lookup(frame, on_response, on_action, |_| None);
+        self.handle_frame_ref_dyn(frame, &mut on_response, &mut on_action, &|_| None);
     }
 
     /// Dispatch an incoming [`MtFrameRef`] with an external IEEE-to-short address
@@ -839,17 +839,28 @@ impl<N: NvStore> ZnpServer<N> {
         FA: FnMut(ZnpActionRef<'_>),
         FL: Fn(u64) -> Option<u16>,
     {
+        self.handle_frame_ref_dyn(frame, &mut on_response, &mut on_action, &lookup_short);
+    }
+
+    #[inline(never)]
+    fn handle_frame_ref_dyn(
+        &mut self,
+        frame: MtFrameRef<'_>,
+        on_response: &mut dyn FnMut(MtFrameRef<'_>),
+        on_action: &mut dyn FnMut(ZnpActionRef<'_>),
+        lookup_short: &dyn Fn(u64) -> Option<u16>,
+    ) {
         match frame.subsys {
-            MtSubsys::Sys => self.handle_sys_ref(frame, &mut on_response, &mut on_action),
-            MtSubsys::Af => self.handle_af_ref(frame, &mut on_response, &mut on_action),
-            MtSubsys::Zdo => self.handle_zdo_ref(frame, &mut on_response, &mut on_action),
-            MtSubsys::Util => self.handle_util_ref(frame, &mut on_response, &lookup_short),
-            MtSubsys::AppCnf => self.handle_app_cnf_ref(frame, &mut on_response, &mut on_action),
-            MtSubsys::Sapi => self.handle_sapi_ref(frame, &mut on_response),
-            MtSubsys::Gp => self.handle_gp_ref(frame, &mut on_response),
+            MtSubsys::Sys => self.handle_sys_ref(frame, on_response, on_action),
+            MtSubsys::Af => self.handle_af_ref(frame, on_response, on_action),
+            MtSubsys::Zdo => self.handle_zdo_ref(frame, on_response, on_action),
+            MtSubsys::Util => self.handle_util_ref(frame, on_response, lookup_short),
+            MtSubsys::AppCnf => self.handle_app_cnf_ref(frame, on_response, on_action),
+            MtSubsys::Sapi => self.handle_sapi_ref(frame, on_response),
+            MtSubsys::Gp => self.handle_gp_ref(frame, on_response),
             _ => {
                 if frame.cmd_type == MtCmdType::Sreq {
-                    emit_rpc_error(rpc_err::SUBSYSTEM_NOT_SUPPORTED, frame, &mut on_response);
+                    emit_rpc_error(rpc_err::SUBSYSTEM_NOT_SUPPORTED, frame, on_response);
                 }
             }
         }
@@ -860,15 +871,12 @@ impl<N: NvStore> ZnpServer<N> {
     // -----------------------------------------------------------------------
 
     #[inline(never)]
-    fn handle_sys_ref<FR, FA>(
+    fn handle_sys_ref(
         &mut self,
         frame: MtFrameRef<'_>,
-        on_response: &mut FR,
-        on_action: &mut FA,
-    ) where
-        FR: FnMut(MtFrameRef<'_>),
-        FA: FnMut(ZnpActionRef<'_>),
-    {
+        on_response: &mut dyn FnMut(MtFrameRef<'_>),
+        on_action: &mut dyn FnMut(ZnpActionRef<'_>),
+    ) {
         match frame.cmd1 {
             sys_cmd::RESET_REQ => {
                 let reset_type = SysResetReq::decode(frame.payload)
@@ -1441,15 +1449,12 @@ impl<N: NvStore> ZnpServer<N> {
     // -----------------------------------------------------------------------
 
     #[inline(never)]
-    fn handle_af_ref<FR, FA>(
+    fn handle_af_ref(
         &mut self,
         frame: MtFrameRef<'_>,
-        on_response: &mut FR,
-        on_action: &mut FA,
-    ) where
-        FR: FnMut(MtFrameRef<'_>),
-        FA: FnMut(ZnpActionRef<'_>),
-    {
+        on_response: &mut dyn FnMut(MtFrameRef<'_>),
+        on_action: &mut dyn FnMut(ZnpActionRef<'_>),
+    ) {
         match frame.cmd1 {
             af_cmd::REGISTER => match AfRegisterReq::decode(frame.payload) {
                 Ok(req) => {
@@ -1689,15 +1694,12 @@ impl<N: NvStore> ZnpServer<N> {
     // -----------------------------------------------------------------------
 
     #[inline(never)]
-    fn handle_zdo_ref<FR, FA>(
+    fn handle_zdo_ref(
         &mut self,
         frame: MtFrameRef<'_>,
-        on_response: &mut FR,
-        on_action: &mut FA,
-    ) where
-        FR: FnMut(MtFrameRef<'_>),
-        FA: FnMut(ZnpActionRef<'_>),
-    {
+        on_response: &mut dyn FnMut(MtFrameRef<'_>),
+        on_action: &mut dyn FnMut(ZnpActionRef<'_>),
+    ) {
         match frame.cmd1 {
             zdo_cmd::STARTUP_FROM_APP => match ZdoStartupFromAppReq::decode(frame.payload) {
                 Ok(_) => {
@@ -2311,15 +2313,12 @@ impl<N: NvStore> ZnpServer<N> {
     // -----------------------------------------------------------------------
 
     #[inline(never)]
-    fn handle_util_ref<FR, FL>(
+    fn handle_util_ref(
         &mut self,
         frame: MtFrameRef<'_>,
-        on_response: &mut FR,
-        lookup_short: &FL,
-    ) where
-        FR: FnMut(MtFrameRef<'_>),
-        FL: Fn(u64) -> Option<u16>,
-    {
+        on_response: &mut dyn FnMut(MtFrameRef<'_>),
+        lookup_short: &dyn Fn(u64) -> Option<u16>,
+    ) {
         match frame.cmd1 {
             util_cmd::GET_DEVICE_INFO => {
                 let count = self.assoc_devices.len().min(MAX_ASSOC_DEVICES);
@@ -2513,15 +2512,12 @@ impl<N: NvStore> ZnpServer<N> {
     // -----------------------------------------------------------------------
 
     #[inline(never)]
-    fn handle_app_cnf_ref<FR, FA>(
+    fn handle_app_cnf_ref(
         &mut self,
         frame: MtFrameRef<'_>,
-        on_response: &mut FR,
-        on_action: &mut FA,
-    ) where
-        FR: FnMut(MtFrameRef<'_>),
-        FA: FnMut(ZnpActionRef<'_>),
-    {
+        on_response: &mut dyn FnMut(MtFrameRef<'_>),
+        on_action: &mut dyn FnMut(ZnpActionRef<'_>),
+    ) {
         match frame.cmd1 {
             app_cnf_cmd::BDB_SET_CHANNEL => match AppCnfBdbSetChannelReq::decode(frame.payload) {
                 Ok(req) => {
@@ -2682,10 +2678,11 @@ impl<N: NvStore> ZnpServer<N> {
     // -----------------------------------------------------------------------
 
     #[inline(never)]
-    fn handle_sapi_ref<FR>(&mut self, frame: MtFrameRef<'_>, on_response: &mut FR)
-    where
-        FR: FnMut(MtFrameRef<'_>),
-    {
+    fn handle_sapi_ref(
+        &mut self,
+        frame: MtFrameRef<'_>,
+        on_response: &mut dyn FnMut(MtFrameRef<'_>),
+    ) {
         match frame.cmd1 {
             sapi_cmd::READ_CONFIGURATION => match SapiReadConfigurationReq::decode(frame.payload) {
                 Ok(req) => {
@@ -2776,10 +2773,12 @@ impl<N: NvStore> ZnpServer<N> {
     // GP (Green Power) subsystem
     // -----------------------------------------------------------------------
 
-    fn handle_gp_ref<FR>(&mut self, frame: MtFrameRef<'_>, on_response: &mut FR)
-    where
-        FR: FnMut(MtFrameRef<'_>),
-    {
+    #[inline(never)]
+    fn handle_gp_ref(
+        &mut self,
+        frame: MtFrameRef<'_>,
+        on_response: &mut dyn FnMut(MtFrameRef<'_>),
+    ) {
         match frame.cmd1 {
             gp_cmd::DATA_REQ | gp_cmd::SEC_RSP => {
                 if frame.cmd_type == MtCmdType::Sreq {
@@ -2850,7 +2849,7 @@ impl<N: NvStore> ZnpServer<N> {
 
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
-    fn emit_nv_read_rsp<FR>(
+    fn emit_nv_read_rsp(
         &self,
         cmd1: u8,
         sys_id: u8,
@@ -2858,10 +2857,8 @@ impl<N: NvStore> ZnpServer<N> {
         sub_id: u16,
         offset: usize,
         max_len: Option<usize>,
-        on_response: &mut FR,
-    ) where
-        FR: FnMut(MtFrameRef<'_>),
-    {
+        on_response: &mut dyn FnMut(MtFrameRef<'_>),
+    ) {
         let mut buf = Zeroizing::new([0u8; 2 + 257]);
         let total = self.read_nv_slice_into(sys_id, item_id, sub_id, offset, max_len, &mut buf);
         on_response(MtFrameRef::srsp(MtSubsys::Sys, cmd1, &buf[..total]));
@@ -3223,19 +3220,18 @@ fn fill_nv_default(sys_id: u8, item_id: u16, sub_id: u16, out: &mut [u8]) -> Opt
 }
 
 #[inline]
-fn emit_status_srsp<FR>(subsys: MtSubsys, cmd1: u8, status: u8, on_response: &mut FR)
-where
-    FR: FnMut(MtFrameRef<'_>),
-{
+fn emit_status_srsp(
+    subsys: MtSubsys,
+    cmd1: u8,
+    status: u8,
+    on_response: &mut dyn FnMut(MtFrameRef<'_>),
+) {
     let buf = [status];
     on_response(MtFrameRef::srsp(subsys, cmd1, &buf));
 }
 
 #[inline]
-fn emit_rpc_error<FR>(err_code: u8, req: MtFrameRef<'_>, on_response: &mut FR)
-where
-    FR: FnMut(MtFrameRef<'_>),
-{
+fn emit_rpc_error(err_code: u8, req: MtFrameRef<'_>, on_response: &mut dyn FnMut(MtFrameRef<'_>)) {
     let buf = [err_code, req.cmd0(), req.cmd1];
     on_response(MtFrameRef::srsp(MtSubsys::RpcError, 0x00, &buf));
 }

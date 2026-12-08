@@ -247,42 +247,6 @@ struct PendingAfConfirm {
     enqueued_at_us: u64,
 }
 
-/// Authoritative live NV `SYS_NV_READ` / `SYS_OSAL_NV_READ*` overlay result when `self.host.is_some()`.
-enum LiveNvReadOverlay {
-    AddrMgr {
-        offset: u16,
-        max_len: u8,
-        rec: [u8; 11],
-    },
-    DeviceList {
-        offset: u16,
-        max_len: u8,
-        rec: [u8; UtilAssocFindDeviceRsp::WIRE_LEN],
-    },
-    TclkEntry {
-        offset: u16,
-        max_len: u8,
-    },
-    ApsKeyData {
-        offset: u16,
-        max_len: u8,
-        rec: Zeroizing<[u8; 24]>,
-    },
-    ApsLinkKeyTable {
-        offset: u16,
-        max_len: Option<u8>,
-        table: Vec<u8>,
-    },
-    NotFound,
-}
-
-/// Authoritative live NV length overlay (`SYS_NV_LENGTH` -> `u32`, `SYS_OSAL_NV_LENGTH` -> `u16`).
-#[derive(Clone, Copy)]
-enum LiveNvLenOverlay {
-    U32(u32),
-    U16(u16),
-}
-
 /// Complete onboard Zigbee 3.0 Network Co-Processor bridging Z-Stack 3.x.0 ZNP
 /// serial MT frames to OpenThread Multi-IID Spinel (`IID 1`) radio frames.
 pub struct ZigbeeNcp<N: NvStore> {
@@ -465,6 +429,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
     pub fn feed_znp_bytes(&mut self, bytes: &[u8], now_us: u64) {
         self.last_tick_us = self.last_tick_us.max(now_us);
         let mut decoder = core::mem::take(&mut self.decoder);
+        let mut deferred_all: Vec<DeferredServerAction> = Vec::new();
         decoder.feed_with(bytes, |frame| {
             // Live TCLK/join diagnostic ring query: SYS SREQ cmd1=0xFE -> SRSP cmd1=0xFE.
             if frame.cmd_type == MtCmdType::Sreq
@@ -567,212 +532,11 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 None
             };
 
-            // Authoritative deterministic live NV overlays when `self.host.is_some()`:
-            // - `EX_ADDRMGR` (11 B: user, short, ieee)
-            // - `EX_TCLK_TABLE` (19 B zeroed so stale raw seed-derived TCLKs never conflict with live link keys)
-            // - `NV_APS_LINK_KEY_TABLE` (2 + cap * 5 B: header + cap × (ami, key_nv_id, auth_opt))
-            // - `EX_APS_KEY_DATA_TABLE` (24 B: link_key(16), tx_fc(4), rx_fc(4))
-            let nv_live_read_overlay: Option<LiveNvReadOverlay> = if frame.subsys == MtSubsys::Sys {
-                self.host.as_mut().and_then(|host| match frame.cmd1 {
-                    sys_cmd::NV_READ => {
-                        let req = SysNvReadReq::decode(frame.payload).ok()?;
-                        if req.sys_id == NV_SYS_ID_ZSTACK && req.item_id == EX_ADDRMGR {
-                            if let Some((short_addr, ext_addr, _)) =
-                                host.export_device_entry_at(usize::from(req.sub_id))
-                            {
-                                let mut rec = [0u8; 11];
-                                rec[0] = if short_addr != 0 && short_addr < 0xFFF8 {
-                                    0x01 // ADDRMGR_USER_ASSOC
-                                } else {
-                                    0x02 // ADDRMGR_USER_SECURITY
-                                };
-                                rec[1..3].copy_from_slice(&short_addr.to_le_bytes());
-                                rec[3..11].copy_from_slice(&ext_addr.to_le_bytes());
-                                return Some(LiveNvReadOverlay::AddrMgr {
-                                    offset: req.offset,
-                                    max_len: req.len,
-                                    rec,
-                                });
-                            } else if req.sub_id < 64 {
-                                return Some(LiveNvReadOverlay::AddrMgr {
-                                    offset: req.offset,
-                                    max_len: req.len,
-                                    rec: [0u8; 11],
-                                });
-                            } else {
-                                return Some(LiveNvReadOverlay::NotFound);
-                            }
-                        }
-                        if req.sys_id == NV_SYS_ID_ZSTACK && req.item_id == EX_DEVICE_LIST {
-                            if let Some((short_addr, addr_idx, rx_on_when_idle)) =
-                                host.export_direct_end_device_entry(usize::from(req.sub_id))
-                            {
-                                let rx_lqi =
-                                    host.neighbors().get(short_addr).map_or(255, |n| n.lqi);
-                                let rec = UtilAssocFindDeviceRsp {
-                                    short_addr,
-                                    addr_idx,
-                                    node_relation: if rx_on_when_idle { 0x02 } else { 0x01 },
-                                    dev_status: 0,
-                                    assoc_cnt: 0,
-                                    age: 0,
-                                    tx_counter: 0,
-                                    tx_cost: 1,
-                                    rx_lqi,
-                                    in_key_seq_num: host.config().network_key_seq_num,
-                                    in_frm_cntr: 0,
-                                    tx_failure: 0,
-                                    end_dev_cfg: 0,
-                                    device_timeout: 0,
-                                    timeout_counter: 0,
-                                    keepalive_rcv: 0,
-                                }
-                                .to_payload();
-                                return Some(LiveNvReadOverlay::DeviceList {
-                                    offset: req.offset,
-                                    max_len: req.len,
-                                    rec,
-                                });
-                            } else {
-                                return Some(LiveNvReadOverlay::NotFound);
-                            }
-                        }
-                        if req.sys_id == NV_SYS_ID_ZSTACK && req.item_id == EX_TCLK_TABLE {
-                            if req.sub_id < 64 {
-                                return Some(LiveNvReadOverlay::TclkEntry {
-                                    offset: req.offset,
-                                    max_len: req.len,
-                                });
-                            } else {
-                                return Some(LiveNvReadOverlay::NotFound);
-                            }
-                        }
-                        if req.sys_id == NV_SYS_ID_ZSTACK && req.item_id == EX_APS_KEY_DATA_TABLE {
-                            let cap = live_aps_link_key_cap(host);
-                            if usize::from(req.sub_id) < cap {
-                                let mut rec = Zeroizing::new([0u8; 24]);
-                                let aps_fc = host.aps_frame_counter();
-                                if let Some(lk) = host.export_link_key_at(usize::from(req.sub_id)) {
-                                    rec[0..16].copy_from_slice(lk);
-                                    rec[16..20].copy_from_slice(&aps_fc.to_le_bytes());
-                                }
-                                return Some(LiveNvReadOverlay::ApsKeyData {
-                                    offset: req.offset,
-                                    max_len: req.len,
-                                    rec,
-                                });
-                            } else {
-                                return Some(LiveNvReadOverlay::NotFound);
-                            }
-                        }
-                        if (req.sys_id == NV_SYS_ID_OSAL
-                            && req.item_id == NV_APS_LINK_KEY_TABLE
-                            && req.sub_id == NV_OSAL_SUB_ID)
-                            || (req.sys_id == NV_SYS_ID_ZSTACK
-                                && req.item_id == EX_LEGACY_ZNP
-                                && req.sub_id == NV_APS_LINK_KEY_TABLE)
-                        {
-                            return Some(LiveNvReadOverlay::ApsLinkKeyTable {
-                                offset: req.offset,
-                                max_len: Some(req.len),
-                                table: build_live_aps_link_key_table(host),
-                            });
-                        }
-                        None
-                    }
-                    sys_cmd::OSAL_NV_READ => {
-                        let req = SysOsalNvReadReq::decode(frame.payload).ok()?;
-                        if req.id == NV_APS_LINK_KEY_TABLE {
-                            Some(LiveNvReadOverlay::ApsLinkKeyTable {
-                                offset: u16::from(req.offset),
-                                max_len: None,
-                                table: build_live_aps_link_key_table(host),
-                            })
-                        } else {
-                            None
-                        }
-                    }
-                    sys_cmd::OSAL_NV_READ_EXT => {
-                        let req = SysOsalNvReadExtReq::decode(frame.payload).ok()?;
-                        if req.id == NV_APS_LINK_KEY_TABLE {
-                            Some(LiveNvReadOverlay::ApsLinkKeyTable {
-                                offset: req.offset,
-                                max_len: None,
-                                table: build_live_aps_link_key_table(host),
-                            })
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                })
-            } else {
-                None
-            };
-
-            let nv_live_len_overlay: Option<LiveNvLenOverlay> = if frame.subsys == MtSubsys::Sys {
-                self.host.as_mut().and_then(|host| match frame.cmd1 {
-                    sys_cmd::NV_LENGTH => {
-                        let req = SysNvKeyReq::decode(frame.payload).ok()?;
-                        if req.sys_id == NV_SYS_ID_ZSTACK && req.item_id == EX_ADDRMGR {
-                            let len = if req.sub_id < 64
-                                || usize::from(req.sub_id) < host.export_device_count()
-                            {
-                                11
-                            } else {
-                                0
-                            };
-                            Some(LiveNvLenOverlay::U32(len))
-                        } else if req.sys_id == NV_SYS_ID_ZSTACK && req.item_id == EX_DEVICE_LIST {
-                            let len = if host
-                                .export_direct_end_device_entry(usize::from(req.sub_id))
-                                .is_some()
-                            {
-                                UtilAssocFindDeviceRsp::WIRE_LEN as u32
-                            } else {
-                                0
-                            };
-                            Some(LiveNvLenOverlay::U32(len))
-                        } else if req.sys_id == NV_SYS_ID_ZSTACK && req.item_id == EX_TCLK_TABLE {
-                            Some(LiveNvLenOverlay::U32(if req.sub_id < 64 { 19 } else { 0 }))
-                        } else if req.sys_id == NV_SYS_ID_ZSTACK
-                            && req.item_id == EX_APS_KEY_DATA_TABLE
-                        {
-                            let cap = live_aps_link_key_cap(host);
-                            Some(LiveNvLenOverlay::U32(if usize::from(req.sub_id) < cap {
-                                24
-                            } else {
-                                0
-                            }))
-                        } else if (req.sys_id == NV_SYS_ID_OSAL
-                            && req.item_id == NV_APS_LINK_KEY_TABLE
-                            && req.sub_id == NV_OSAL_SUB_ID)
-                            || (req.sys_id == NV_SYS_ID_ZSTACK
-                                && req.item_id == EX_LEGACY_ZNP
-                                && req.sub_id == NV_APS_LINK_KEY_TABLE)
-                        {
-                            let len = (2 + live_aps_link_key_cap(host) * 5) as u32;
-                            Some(LiveNvLenOverlay::U32(len))
-                        } else {
-                            None
-                        }
-                    }
-                    sys_cmd::OSAL_NV_LENGTH => {
-                        let req = SysOsalNvLengthReq::decode(frame.payload).ok()?;
-                        if req.id == NV_APS_LINK_KEY_TABLE {
-                            let len = (2 + live_aps_link_key_cap(host) * 5)
-                                .min(usize::from(u16::MAX))
-                                as u16;
-                            Some(LiveNvLenOverlay::U16(len))
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                })
-            } else {
-                None
-            };
+            // Authoritative deterministic live NV overlays when `self.host.is_some()` (extracted
+            // into a cold non-inlined helper to keep the hot `feed_znp_bytes` stack frame small).
+            if frame.subsys == MtSubsys::Sys && self.try_handle_live_nv_overlay(frame) {
+                return;
+            }
 
             let interpan_channel = self.server.interpan_channel();
             let interpan_active = interpan_channel.is_some();
@@ -786,8 +550,6 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 None
             };
 
-            let mut deferred: [Option<DeferredServerAction>; 2] = [const { None }; 2];
-            let mut deferred_len = 0usize;
             let mut pending_af_confirm: Option<(u8, u8, u8)> = None;
             let mut async_af_confirm: Option<PendingAfConfirm> = None;
             let mut local_zdo_rsp: Option<(u8, Vec<u8>)> = None;
@@ -812,161 +574,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 let use_ot_meta = self.use_ot_stream_raw_meta;
                 let last_tick_us = self.last_tick_us;
 
-                if let Some(ref overlay) = nv_live_read_overlay {
-                    match overlay {
-                        LiveNvReadOverlay::AddrMgr {
-                            offset,
-                            max_len,
-                            rec,
-                        } => {
-                            let off = usize::from(*offset);
-                            if off <= rec.len() {
-                                let avail = rec.len() - off;
-                                let take = usize::from(*max_len).min(avail);
-                                let mut out = [0u8; 2 + 11];
-                                out[0] = ZnpStatus::Success.as_u8();
-                                out[1] = take as u8;
-                                out[2..2 + take].copy_from_slice(&rec[off..off + take]);
-                                push_znp_frame_ref_into(
-                                    znp_tx,
-                                    MtFrameRef::srsp(MtSubsys::Sys, frame.cmd1, &out[..2 + take]),
-                                );
-                            } else {
-                                let out = [ZnpStatus::InvalidParam.as_u8(), 0];
-                                push_znp_frame_ref_into(
-                                    znp_tx,
-                                    MtFrameRef::srsp(MtSubsys::Sys, frame.cmd1, &out),
-                                );
-                            }
-                        }
-                        LiveNvReadOverlay::DeviceList {
-                            offset,
-                            max_len,
-                            rec,
-                        } => {
-                            let off = usize::from(*offset);
-                            if off <= rec.len() {
-                                let avail = rec.len() - off;
-                                let take = usize::from(*max_len).min(avail);
-                                let mut out = [0u8; 2 + UtilAssocFindDeviceRsp::WIRE_LEN];
-                                out[0] = ZnpStatus::Success.as_u8();
-                                out[1] = take as u8;
-                                out[2..2 + take].copy_from_slice(&rec[off..off + take]);
-                                push_znp_frame_ref_into(
-                                    znp_tx,
-                                    MtFrameRef::srsp(MtSubsys::Sys, frame.cmd1, &out[..2 + take]),
-                                );
-                            } else {
-                                let out = [ZnpStatus::InvalidParam.as_u8(), 0];
-                                push_znp_frame_ref_into(
-                                    znp_tx,
-                                    MtFrameRef::srsp(MtSubsys::Sys, frame.cmd1, &out),
-                                );
-                            }
-                        }
-                        LiveNvReadOverlay::TclkEntry { offset, max_len } => {
-                            const TCLK_REC_LEN: usize = 19;
-                            let off = usize::from(*offset);
-                            if off <= TCLK_REC_LEN {
-                                let avail = TCLK_REC_LEN - off;
-                                let take = usize::from(*max_len).min(avail);
-                                let mut out = [0u8; 2 + TCLK_REC_LEN];
-                                out[0] = ZnpStatus::Success.as_u8();
-                                out[1] = take as u8;
-                                push_znp_frame_ref_into(
-                                    znp_tx,
-                                    MtFrameRef::srsp(MtSubsys::Sys, frame.cmd1, &out[..2 + take]),
-                                );
-                            } else {
-                                let out = [ZnpStatus::InvalidParam.as_u8(), 0];
-                                push_znp_frame_ref_into(
-                                    znp_tx,
-                                    MtFrameRef::srsp(MtSubsys::Sys, frame.cmd1, &out),
-                                );
-                            }
-                        }
-                        LiveNvReadOverlay::ApsKeyData {
-                            offset,
-                            max_len,
-                            rec,
-                        } => {
-                            let off = usize::from(*offset);
-                            if off <= rec.len() {
-                                let avail = rec.len() - off;
-                                let take = usize::from(*max_len).min(avail);
-                                let mut out = Zeroizing::new([0u8; 2 + 24]);
-                                out[0] = ZnpStatus::Success.as_u8();
-                                out[1] = take as u8;
-                                out[2..2 + take].copy_from_slice(&rec[off..off + take]);
-                                push_znp_frame_ref_into(
-                                    znp_tx,
-                                    MtFrameRef::srsp(MtSubsys::Sys, frame.cmd1, &out[..2 + take]),
-                                );
-                            } else {
-                                let out = [ZnpStatus::InvalidParam.as_u8(), 0];
-                                push_znp_frame_ref_into(
-                                    znp_tx,
-                                    MtFrameRef::srsp(MtSubsys::Sys, frame.cmd1, &out),
-                                );
-                            }
-                        }
-                        LiveNvReadOverlay::ApsLinkKeyTable {
-                            offset,
-                            max_len,
-                            table,
-                        } => {
-                            let off = usize::from(*offset);
-                            if off <= table.len() {
-                                let avail = table.len() - off;
-                                let take = max_len
-                                    .map_or(avail, |m| usize::from(m).min(avail))
-                                    .min(248);
-                                let mut out = [0u8; 2 + 248];
-                                out[0] = ZnpStatus::Success.as_u8();
-                                out[1] = take as u8;
-                                out[2..2 + take].copy_from_slice(&table[off..off + take]);
-                                push_znp_frame_ref_into(
-                                    znp_tx,
-                                    MtFrameRef::srsp(MtSubsys::Sys, frame.cmd1, &out[..2 + take]),
-                                );
-                            } else {
-                                let out = [ZnpStatus::InvalidParam.as_u8(), 0];
-                                push_znp_frame_ref_into(
-                                    znp_tx,
-                                    MtFrameRef::srsp(MtSubsys::Sys, frame.cmd1, &out),
-                                );
-                            }
-                        }
-                        LiveNvReadOverlay::NotFound => {
-                            let out = [ZnpStatus::NvOperFailed.as_u8(), 0];
-                            push_znp_frame_ref_into(
-                                znp_tx,
-                                MtFrameRef::srsp(MtSubsys::Sys, frame.cmd1, &out),
-                            );
-                        }
-                    }
-                } else if let Some(len_overlay) = nv_live_len_overlay {
-                    match len_overlay {
-                        LiveNvLenOverlay::U32(len) => {
-                            let len_bytes = len.to_le_bytes();
-                            push_znp_frame_ref_into(
-                                znp_tx,
-                                MtFrameRef::srsp(MtSubsys::Sys, sys_cmd::NV_LENGTH, &len_bytes),
-                            );
-                        }
-                        LiveNvLenOverlay::U16(len) => {
-                            let len_bytes = len.to_le_bytes();
-                            push_znp_frame_ref_into(
-                                znp_tx,
-                                MtFrameRef::srsp(
-                                    MtSubsys::Sys,
-                                    sys_cmd::OSAL_NV_LENGTH,
-                                    &len_bytes,
-                                ),
-                            );
-                        }
-                    }
-                } else if frame.subsys == MtSubsys::Zdo
+                if frame.subsys == MtSubsys::Zdo
                     && matches!(
                         frame.cmd1,
                         zdo_cmd::EXT_ROUTE_DISC | zdo_cmd::EXT_ROUTE_CHECK
@@ -1035,23 +643,15 @@ impl<N: NvStore> ZigbeeNcp<N> {
                                 extended_pan_id,
                                 network_key,
                             } => {
-                                if deferred_len < deferred.len() {
-                                    deferred[deferred_len] =
-                                        Some(DeferredServerAction::FormNetwork {
-                                            channel_mask,
-                                            pan_id,
-                                            extended_pan_id,
-                                            network_key,
-                                        });
-                                    deferred_len += 1;
-                                }
+                                deferred_all.push(DeferredServerAction::FormNetwork {
+                                    channel_mask,
+                                    pan_id,
+                                    extended_pan_id,
+                                    network_key,
+                                });
                             }
                             ZnpActionRef::StartNetworkSteering => {
-                                if deferred_len < deferred.len() {
-                                    deferred[deferred_len] =
-                                        Some(DeferredServerAction::StartNetworkSteering);
-                                    deferred_len += 1;
-                                }
+                                deferred_all.push(DeferredServerAction::StartNetworkSteering);
                             }
                             ZnpActionRef::PermitJoin {
                                 addr_mode: _,
@@ -1059,36 +659,24 @@ impl<N: NvStore> ZigbeeNcp<N> {
                                 duration,
                                 tc_significance,
                             } => {
-                                if deferred_len < deferred.len() {
-                                    deferred[deferred_len] =
-                                        Some(DeferredServerAction::PermitJoin {
-                                            dst_addr,
-                                            duration,
-                                            tc_significance,
-                                        });
-                                    deferred_len += 1;
-                                }
+                                deferred_all.push(DeferredServerAction::PermitJoin {
+                                    dst_addr,
+                                    duration,
+                                    tc_significance,
+                                });
                             }
                             ZnpActionRef::SetTxPower { dbm } => {
-                                if deferred_len < deferred.len() {
-                                    deferred[deferred_len] =
-                                        Some(DeferredServerAction::SetTxPower { dbm });
-                                    deferred_len += 1;
-                                }
+                                deferred_all.push(DeferredServerAction::SetTxPower { dbm });
                             }
                             ZnpActionRef::SoftReset {
                                 reset_type: _,
                                 clear_config,
                                 clear_state,
                             } => {
-                                if deferred_len < deferred.len() {
-                                    deferred[deferred_len] =
-                                        Some(DeferredServerAction::SoftReset {
-                                            clear_config,
-                                            clear_state,
-                                        });
-                                    deferred_len += 1;
-                                }
+                                deferred_all.push(DeferredServerAction::SoftReset {
+                                    clear_config,
+                                    clear_state,
+                                });
                             }
                             ZnpActionRef::AddInstallCode {
                                 format,
@@ -1202,11 +790,8 @@ impl<N: NvStore> ZigbeeNcp<N> {
                                 channel,
                                 endpoint: _,
                             } => {
-                                if deferred_len < deferred.len() {
-                                    deferred[deferred_len] =
-                                        Some(DeferredServerAction::InterPanCtl { cmd, channel });
-                                    deferred_len += 1;
-                                }
+                                deferred_all
+                                    .push(DeferredServerAction::InterPanCtl { cmd, channel });
                             }
                             ZnpActionRef::SetJoinUsesInstallCodeKey(enabled) => {
                                 if let Some(h) = host.as_mut() {
@@ -1216,6 +801,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                             ZnpActionRef::SetTcRequireKeyExchange(require) => {
                                 if let Some(h) = host.as_mut() {
                                     h.set_tc_require_key_exchange(require);
+                                    h.set_allow_rejoins_with_well_known_key(!require);
                                 }
                             }
                         },
@@ -1304,15 +890,252 @@ impl<N: NvStore> ZigbeeNcp<N> {
 
             self.drain_aps_tx_failures_to_af_confirms();
 
-            for act in deferred.into_iter().take(deferred_len).flatten() {
-                self.execute_deferred_action(act, now_us);
-            }
-
             if sent_spinel {
                 self.maybe_persist_host_fc(now_us);
             }
         });
         self.decoder = decoder;
+        for act in deferred_all {
+            self.execute_deferred_action(act, now_us);
+        }
+    }
+
+    /// Cold non-inlined handler for live `SYS_NV_*` / `SYS_OSAL_NV_*` overlays when
+    /// `self.host.is_some()`, keeping the hot `feed_znp_bytes` stack frame minimal.
+    #[cold]
+    #[inline(never)]
+    fn try_handle_live_nv_overlay(&mut self, frame: MtFrameRef<'_>) -> bool {
+        let Some(host) = self.host.as_mut() else {
+            return false;
+        };
+        let znp_tx = &mut self.znp_tx;
+        let emit_slice =
+            |znp_tx: &mut FrameQueue, cmd1: u8, rec: &[u8], offset: u16, max_len: u8| {
+                let off = usize::from(offset);
+                if off <= rec.len() {
+                    let avail = rec.len() - off;
+                    let take = usize::from(max_len).min(avail);
+                    let mut out = Zeroizing::new([0u8; 2 + UtilAssocFindDeviceRsp::WIRE_LEN]);
+                    out[0] = ZnpStatus::Success.as_u8();
+                    out[1] = take as u8;
+                    out[2..2 + take].copy_from_slice(&rec[off..off + take]);
+                    push_znp_frame_ref_into(
+                        znp_tx,
+                        MtFrameRef::srsp(MtSubsys::Sys, cmd1, &out[..2 + take]),
+                    );
+                } else {
+                    let out = [ZnpStatus::InvalidParam.as_u8(), 0];
+                    push_znp_frame_ref_into(znp_tx, MtFrameRef::srsp(MtSubsys::Sys, cmd1, &out));
+                }
+            };
+        let emit_aps_link_key_table = |host: &mut ZigbeeHost,
+                                       znp_tx: &mut FrameQueue,
+                                       cmd1: u8,
+                                       offset: u16,
+                                       max_len: Option<u8>| {
+            let cap = live_aps_link_key_cap(host);
+            let max_take = max_len.map_or(248, |m| usize::from(m).min(248));
+            let mut out = [0u8; 2 + 248];
+            if let Some(take) = host.export_aps_link_key_table_slice(
+                usize::from(offset),
+                cap,
+                &mut out[2..2 + max_take],
+            ) {
+                out[0] = ZnpStatus::Success.as_u8();
+                out[1] = take as u8;
+                push_znp_frame_ref_into(
+                    znp_tx,
+                    MtFrameRef::srsp(MtSubsys::Sys, cmd1, &out[..2 + take]),
+                );
+            } else {
+                let err_out = [ZnpStatus::InvalidParam.as_u8(), 0];
+                push_znp_frame_ref_into(znp_tx, MtFrameRef::srsp(MtSubsys::Sys, cmd1, &err_out));
+            }
+        };
+        let emit_not_found = |znp_tx: &mut FrameQueue, cmd1: u8| {
+            let out = [ZnpStatus::NvOperFailed.as_u8(), 0];
+            push_znp_frame_ref_into(znp_tx, MtFrameRef::srsp(MtSubsys::Sys, cmd1, &out));
+        };
+
+        match frame.cmd1 {
+            sys_cmd::NV_READ => {
+                let Ok(req) = SysNvReadReq::decode(frame.payload) else {
+                    return false;
+                };
+                if req.sys_id == NV_SYS_ID_ZSTACK && req.item_id == EX_ADDRMGR {
+                    if let Some((short_addr, ext_addr, _)) =
+                        host.export_device_entry_at(usize::from(req.sub_id))
+                    {
+                        let mut rec = [0u8; 11];
+                        rec[0] = if short_addr != 0 && short_addr < 0xFFF8 {
+                            0x01 // ADDRMGR_USER_ASSOC
+                        } else {
+                            0x02 // ADDRMGR_USER_SECURITY
+                        };
+                        rec[1..3].copy_from_slice(&short_addr.to_le_bytes());
+                        rec[3..11].copy_from_slice(&ext_addr.to_le_bytes());
+                        emit_slice(znp_tx, frame.cmd1, &rec, req.offset, req.len);
+                    } else if req.sub_id < 64 {
+                        emit_slice(znp_tx, frame.cmd1, &[0u8; 11], req.offset, req.len);
+                    } else {
+                        emit_not_found(znp_tx, frame.cmd1);
+                    }
+                    return true;
+                }
+                if req.sys_id == NV_SYS_ID_ZSTACK && req.item_id == EX_DEVICE_LIST {
+                    if let Some((short_addr, addr_idx, rx_on_when_idle)) =
+                        host.export_direct_end_device_entry(usize::from(req.sub_id))
+                    {
+                        let rx_lqi = host.neighbors().get(short_addr).map_or(255, |n| n.lqi);
+                        let rec = UtilAssocFindDeviceRsp {
+                            short_addr,
+                            addr_idx,
+                            node_relation: if rx_on_when_idle { 0x02 } else { 0x01 },
+                            dev_status: 0,
+                            assoc_cnt: 0,
+                            age: 0,
+                            tx_counter: 0,
+                            tx_cost: 1,
+                            rx_lqi,
+                            in_key_seq_num: host.config().network_key_seq_num,
+                            in_frm_cntr: 0,
+                            tx_failure: 0,
+                            end_dev_cfg: 0,
+                            device_timeout: 0,
+                            timeout_counter: 0,
+                            keepalive_rcv: 0,
+                        }
+                        .to_payload();
+                        emit_slice(znp_tx, frame.cmd1, &rec, req.offset, req.len);
+                    } else {
+                        emit_not_found(znp_tx, frame.cmd1);
+                    }
+                    return true;
+                }
+                if req.sys_id == NV_SYS_ID_ZSTACK && req.item_id == EX_TCLK_TABLE {
+                    if req.sub_id < 64 {
+                        emit_slice(znp_tx, frame.cmd1, &[0u8; 19], req.offset, req.len);
+                    } else {
+                        emit_not_found(znp_tx, frame.cmd1);
+                    }
+                    return true;
+                }
+                if req.sys_id == NV_SYS_ID_ZSTACK && req.item_id == EX_APS_KEY_DATA_TABLE {
+                    let cap = live_aps_link_key_cap(host);
+                    if usize::from(req.sub_id) < cap {
+                        let mut rec = Zeroizing::new([0u8; 24]);
+                        let aps_fc = host.aps_frame_counter();
+                        if let Some(lk) = host.export_link_key_at(usize::from(req.sub_id)) {
+                            rec[0..16].copy_from_slice(lk);
+                            rec[16..20].copy_from_slice(&aps_fc.to_le_bytes());
+                        }
+                        emit_slice(znp_tx, frame.cmd1, &rec[..], req.offset, req.len);
+                    } else {
+                        emit_not_found(znp_tx, frame.cmd1);
+                    }
+                    return true;
+                }
+                if (req.sys_id == NV_SYS_ID_OSAL
+                    && req.item_id == NV_APS_LINK_KEY_TABLE
+                    && req.sub_id == NV_OSAL_SUB_ID)
+                    || (req.sys_id == NV_SYS_ID_ZSTACK
+                        && req.item_id == EX_LEGACY_ZNP
+                        && req.sub_id == NV_APS_LINK_KEY_TABLE)
+                {
+                    emit_aps_link_key_table(host, znp_tx, frame.cmd1, req.offset, Some(req.len));
+                    return true;
+                }
+                false
+            }
+            sys_cmd::OSAL_NV_READ => {
+                let Ok(req) = SysOsalNvReadReq::decode(frame.payload) else {
+                    return false;
+                };
+                if req.id == NV_APS_LINK_KEY_TABLE {
+                    emit_aps_link_key_table(host, znp_tx, frame.cmd1, u16::from(req.offset), None);
+                    true
+                } else {
+                    false
+                }
+            }
+            sys_cmd::OSAL_NV_READ_EXT => {
+                let Ok(req) = SysOsalNvReadExtReq::decode(frame.payload) else {
+                    return false;
+                };
+                if req.id == NV_APS_LINK_KEY_TABLE {
+                    emit_aps_link_key_table(host, znp_tx, frame.cmd1, req.offset, None);
+                    true
+                } else {
+                    false
+                }
+            }
+            sys_cmd::NV_LENGTH => {
+                let Ok(req) = SysNvKeyReq::decode(frame.payload) else {
+                    return false;
+                };
+                let len = if req.sys_id == NV_SYS_ID_ZSTACK && req.item_id == EX_ADDRMGR {
+                    if req.sub_id < 64 || usize::from(req.sub_id) < host.export_device_count() {
+                        Some(11u32)
+                    } else {
+                        Some(0u32)
+                    }
+                } else if req.sys_id == NV_SYS_ID_ZSTACK && req.item_id == EX_DEVICE_LIST {
+                    Some(
+                        if host
+                            .export_direct_end_device_entry(usize::from(req.sub_id))
+                            .is_some()
+                        {
+                            UtilAssocFindDeviceRsp::WIRE_LEN as u32
+                        } else {
+                            0
+                        },
+                    )
+                } else if req.sys_id == NV_SYS_ID_ZSTACK && req.item_id == EX_TCLK_TABLE {
+                    Some(if req.sub_id < 64 { 19 } else { 0 })
+                } else if req.sys_id == NV_SYS_ID_ZSTACK && req.item_id == EX_APS_KEY_DATA_TABLE {
+                    let cap = live_aps_link_key_cap(host);
+                    Some(if usize::from(req.sub_id) < cap { 24 } else { 0 })
+                } else if (req.sys_id == NV_SYS_ID_OSAL
+                    && req.item_id == NV_APS_LINK_KEY_TABLE
+                    && req.sub_id == NV_OSAL_SUB_ID)
+                    || (req.sys_id == NV_SYS_ID_ZSTACK
+                        && req.item_id == EX_LEGACY_ZNP
+                        && req.sub_id == NV_APS_LINK_KEY_TABLE)
+                {
+                    Some((2 + live_aps_link_key_cap(host) * 5) as u32)
+                } else {
+                    None
+                };
+                if let Some(len) = len {
+                    let len_bytes = len.to_le_bytes();
+                    push_znp_frame_ref_into(
+                        znp_tx,
+                        MtFrameRef::srsp(MtSubsys::Sys, sys_cmd::NV_LENGTH, &len_bytes),
+                    );
+                    true
+                } else {
+                    false
+                }
+            }
+            sys_cmd::OSAL_NV_LENGTH => {
+                let Ok(req) = SysOsalNvLengthReq::decode(frame.payload) else {
+                    return false;
+                };
+                if req.id == NV_APS_LINK_KEY_TABLE {
+                    let len =
+                        (2 + live_aps_link_key_cap(host) * 5).min(usize::from(u16::MAX)) as u16;
+                    let len_bytes = len.to_le_bytes();
+                    push_znp_frame_ref_into(
+                        znp_tx,
+                        MtFrameRef::srsp(MtSubsys::Sys, sys_cmd::OSAL_NV_LENGTH, &len_bytes),
+                    );
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
     }
 
     /// Feed one decoded Spinel `IID 1` frame received from the MultiPAN RCP (MG24).
@@ -1724,6 +1547,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
         }
     }
 
+    #[cold]
     #[inline(never)]
     fn handle_form_network(
         &mut self,
@@ -1887,6 +1711,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
         cfg.initial_nwk_frame_counter = self.init_nwk_fc.max(safe_persisted_nwk_fc).max(1);
         cfg.initial_aps_frame_counter = self.init_aps_fc.max(safe_persisted_aps_fc).max(1);
         cfg.tc_require_key_exchange = self.server.tc_require_key_exchange();
+        cfg.allow_rejoins_with_well_known_key = !self.server.tc_require_key_exchange();
         cfg.mtorr_period_us = Some(120_000_000);
         cfg.passive_ack_retries = 2;
 
@@ -2480,7 +2305,12 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 if *src_ep == 0 {
                     self.emit_zdo_incoming_rsp(*src_addr, *cluster_id, payload, aps_meta.as_ref());
                 } else {
-                    if *cluster_id == zigbee_host::CLUSTER_GREEN_POWER {
+                    if *cluster_id == zigbee_host::CLUSTER_GREEN_POWER
+                        && *src_ep == zigbee_host::ENDPOINT_GREEN_POWER
+                        && aps_meta
+                            .as_ref()
+                            .is_some_and(|m| m.dst_endpoint == zigbee_host::ENDPOINT_GREEN_POWER)
+                    {
                         sniff_zcl_gp_commissioning_mode(
                             &mut self.gp_commissioning_until_us,
                             &mut self.gp_commissioning_exit_on_pairing,
@@ -3110,32 +2940,6 @@ fn live_aps_link_key_cap(host: &ZigbeeHost) -> usize {
     64usize
         .max(host.verified_link_key_count())
         .min(usize::from(u16::MAX))
-}
-
-/// Build the live Z-Stack `NV_APS_LINK_KEY_TABLE` (`OSAL 0x004C`) overlay
-/// linking each live device with a custom APS link key at its `EX_ADDRMGR` index `ami`
-/// to `EX_APS_KEY_DATA_TABLE[slot_idx]`.
-fn build_live_aps_link_key_table(host: &ZigbeeHost) -> Vec<u8> {
-    let cap = live_aps_link_key_cap(host);
-    let mut table = alloc::vec![0u8; 2 + cap * 5];
-    table[0..2].copy_from_slice(&(cap as u16).to_le_bytes());
-    for slot in 0..cap {
-        let base = 2 + slot * 5;
-        table[base..base + 2].copy_from_slice(&0xFFFEu16.to_le_bytes());
-        table[base + 2..base + 4].copy_from_slice(&0xFFFFu16.to_le_bytes());
-        table[base + 4] = 0x00;
-    }
-    let mut slot_idx = 0usize;
-    for (ami_idx, (_short, _ext, link_key)) in host.export_device_entries().enumerate() {
-        if link_key.is_some() && slot_idx < cap && ami_idx <= usize::from(u16::MAX) {
-            let base = 2 + slot_idx * 5;
-            table[base..base + 2].copy_from_slice(&(ami_idx as u16).to_le_bytes());
-            table[base + 2..base + 4].copy_from_slice(&(slot_idx as u16).to_le_bytes());
-            table[base + 4] = 0x00;
-            slot_idx += 1;
-        }
-    }
-    table
 }
 
 /// Extract the lowest IEEE 802.15.4 channel (11..=26) set in `mask`.

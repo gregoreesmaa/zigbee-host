@@ -132,7 +132,8 @@ impl<N: NvStore> ZigbeeNcp<N> {
             .as_deref_mut()
             .is_some_and(ZigbeeHost::take_addr_table_dirty)
         {
-            self.save_snapshot_ota(now_us);
+            let _ = now_us;
+            self.snapshot_dirty = true;
         }
     }
 

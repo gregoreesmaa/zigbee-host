@@ -607,7 +607,7 @@ fn passive_ack_skips_link_status_mtorr_and_verifies_mic_on_cancel() {
         false,
         0,
         1,
-        &[0x08, 0x60],
+        &[0x08, 0x61, 0x00, 0x00, 0x11],
     );
     host.handle_spinel_rx(&ls_rx, 100_000).unwrap();
 

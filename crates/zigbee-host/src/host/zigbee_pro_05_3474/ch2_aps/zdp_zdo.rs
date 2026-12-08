@@ -109,6 +109,7 @@ impl ZigbeeHost {
         &mut self,
         nwk_header: &NwkHeader,
         mac_src: Addr,
+        auth_src_ieee: u64,
         aps: &ApsHeader,
         aps_payload: &[u8],
         now_us: u64,
@@ -128,6 +129,32 @@ impl ZigbeeHost {
                     || annce.ieee_addr == u64::MAX
                 {
                     return Ok(Some((HostEvent::IgnoredMacFrame(FrameType::Data), None)));
+                }
+                let is_direct_hop = mac_src == Addr::Short(annce.nwk_addr)
+                    || mac_src == Addr::Extended(annce.ieee_addr);
+                // S11-2: Verify Device_annce origin matches NWK header and (when 1-hop)
+                // authenticated MAC/NWK source IEEE, and never displace an existing bound
+                // device that holds a verified TCLK (or any existing bound device while
+                // permit-join is closed).
+                if annce.nwk_addr != nwk_header.src_addr
+                    || (is_direct_hop && annce.ieee_addr != auth_src_ieee)
+                    || nwk_header
+                        .src_ieee
+                        .is_some_and(|hdr_ieee| hdr_ieee != annce.ieee_addr)
+                {
+                    return Ok(Some((HostEvent::IgnoredMacFrame(FrameType::Data), None)));
+                }
+                if let Some(&existing_ieee) = self.short_to_ieee.get(&annce.nwk_addr) {
+                    if existing_ieee != annce.ieee_addr {
+                        let existing_has_tclk = self
+                            .devices
+                            .get(&existing_ieee)
+                            .and_then(|r| r.link_key.as_ref())
+                            .is_some();
+                        if existing_has_tclk || !self.is_permit_join_open(now_us) {
+                            return Ok(Some((HostEvent::IgnoredMacFrame(FrameType::Data), None)));
+                        }
+                    }
                 }
                 let mut child_state_changed = false;
                 let mut cleared_sleepy = false;
@@ -164,8 +191,6 @@ impl ZigbeeHost {
                 };
                 // Only populate 1-hop neighbor table when the Device_annce arrived
                 // directly from the announcing device (not relayed by a router).
-                let is_direct_hop = mac_src == Addr::Short(annce.nwk_addr)
-                    || mac_src == Addr::Extended(annce.ieee_addr);
                 if is_direct_hop {
                     if dev_type == DeviceType::EndDevice
                         && !self.end_device_children.contains(&annce.ieee_addr)
@@ -595,12 +620,12 @@ impl ZigbeeHost {
                             src_addr,
                             ZDO_IEEE_ADDR_RSP,
                             now_us,
-                            |host, buf| {
+                            |_host, buf| {
                                 AddrRsp::encode_basic_into(
                                     req.tsn,
                                     ZDO_STATUS_INV_REQUESTTYPE,
-                                    host.config.ext_addr,
-                                    COORDINATOR_SHORT_ADDR,
+                                    ieee_addr,
+                                    req.nwk_addr_of_interest,
                                     buf,
                                 )
                             },

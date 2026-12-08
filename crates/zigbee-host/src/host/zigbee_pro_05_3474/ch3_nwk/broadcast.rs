@@ -162,6 +162,7 @@ impl ZigbeeHost {
             .iter()
             .filter(|n| {
                 n.device_type == DeviceType::Router
+                    && n.outgoing_cost > 0
                     && n.short_addr != COORDINATOR_SHORT_ADDR
                     && n.short_addr < 0xFFF8
                     && Some(n.short_addr) != exclude_short
@@ -225,6 +226,12 @@ impl ZigbeeHost {
                     Addr::Extended(e) => self.ieee_to_short(e),
                     Addr::None => None,
                 };
+                let passive_ack = relay_hdr.radius > 1;
+                let expected_relayers = if passive_ack && self.config.passive_ack_retries > 0 {
+                    self.collect_expected_passive_ack_relayers(exclude_mac_src)
+                } else {
+                    Vec::new()
+                };
                 if self.delayed_broadcast_relays.len() >= crate::storm_shaper::BTT_MAX_ACTIVE {
                     self.delayed_broadcast_relays.remove(0);
                 }
@@ -234,8 +241,8 @@ impl ZigbeeHost {
                         nwk_seq: nwk_header.seq_num,
                         frame,
                         due_us: now_us.saturating_add(jitter_us),
-                        passive_ack: relay_hdr.radius > 1,
-                        exclude_mac_src,
+                        passive_ack,
+                        expected_relayers,
                     });
             }
             if nwk_header.dst_addr == NWK_BROADCAST_ALL {
@@ -347,5 +354,10 @@ impl ZigbeeHost {
                 true
             }
         });
+        for d in &mut self.delayed_broadcast_relays {
+            if d.src_addr == src_addr && d.nwk_seq == nwk_seq {
+                d.expected_relayers.retain(|&s| s != relayer_short);
+            }
+        }
     }
 }

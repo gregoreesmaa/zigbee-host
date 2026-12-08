@@ -849,9 +849,9 @@ fn coordinator_zdo_auto_responses_nwk_ieee_power_simple_and_mgmt_lqi_clamp() {
     let mut host = ZigbeeHost::new(cfg);
 
     // Seed 260 neighbors (> 255) to verify Mgmt_Lqi_rsp clamping to 0xFF while respecting
-    // MAX_DEVICES (128) fail-closed NWK anti-replay. First 128 use distinct NWK aux IEEE
-    // senders; remaining 132 reuse bound router 0x1001's NWK security context with direct MAC src.
-    let helper_router_short = 0x1001u16;
+    // MAX_DEVICES (128) fail-closed NWK anti-replay. First 128 use distinct Device_annce
+    // senders; remaining 132 register via 1-hop Link Status reusing bound router 0x1001's
+    // NWK security context.
     let helper_router_ieee = 0x0015_8D00_6000_0001u64;
     for i in 0..260u16 {
         let short = 0x1000 + i;
@@ -874,10 +874,10 @@ fn coordinator_zdo_auto_responses_nwk_ieee_power_simple_and_mgmt_lqi_clamp() {
             build_device_nwk_data_spinel(short, ieee, COORD_SHORT, COORD_SHORT, 1, &zdo_aps)
         } else {
             let nwk_hdr = NwkHeader {
-                frame_ctrl: NwkFrameControl::data_secured(),
-                dst_addr: COORD_SHORT,
-                src_addr: helper_router_short,
-                radius: 10,
+                frame_ctrl: NwkFrameControl::command_secured(),
+                dst_addr: 0xFFFC,
+                src_addr: short,
+                radius: 1,
                 seq_num: (i & 0xFF) as u8,
                 dst_ieee: None,
                 src_ieee: None,
@@ -885,7 +885,7 @@ fn coordinator_zdo_auto_responses_nwk_ieee_power_simple_and_mgmt_lqi_clamp() {
                 source_route: None,
             };
             let aux = NwkAuxSecHeader::network_key(u32::from(i) + 10, helper_router_ieee, 0);
-            let enc_nwk = encrypt_nwk_frame(&nwk_hdr, &aux, &zdo_aps, &TEST_NWK_KEY).unwrap();
+            let enc_nwk = encrypt_nwk_frame(&nwk_hdr, &aux, &[0x08, 0x60], &TEST_NWK_KEY).unwrap();
             let mut psdu = [0u8; MAX_PSDU_LEN];
             let psdu_len = build_frame(
                 &FrameBuilder {

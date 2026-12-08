@@ -5070,6 +5070,9 @@ mod tests {
             2,
             "cached-FC Request-Key retry must emit APS ACK and re-send Transport-Key(TCLK)"
         );
+        // Drain bounded S12-1 Transport-Key(TCLK) APS retries before step 4b.
+        let _ = host.tick(4_000 + 800_000);
+        let _ = host.tick(4_000 + 1_600_000);
         // 4b. True replay after dup TTL expires (same aps_fc=20) -> Err(ReplayDetected) and NO APS ACK.
         let replayed_frame = wrap_device_spinel_data(
             pan_id,
@@ -5463,7 +5466,9 @@ mod tests {
         //    they were freshly known to be in the target state) without touching other clusters.
         let mut shaper3 = StormShaper::new(StormShaperConfig::default());
         shaper3.register_group(0x1010, [0x6001, 0x6002, 0x6003]);
-        // Member 0x6001 has a stale in-flight OnOff unicast AND an unrelated LevelControl unicast.
+        // Member 0x6001 has a stale in-flight OnOff unicast AND an unrelated LevelControl
+        // ReadAttributes unicast.
+        let lvl_read_attr = vec![0x00, 2, 0x00, 0x00, 0x00];
         shaper3.enqueue_unicast(
             0x6001,
             1,
@@ -5478,15 +5483,15 @@ mod tests {
             1,
             CLUSTER_LEVEL_CONTROL,
             PROFILE_HA,
-            lvl_90.clone(),
+            lvl_read_attr,
         );
         assert_eq!(shaper3.tick(0).len(), 1); // 0x6001 OnOff now in-flight
         assert_eq!(shaper3.tick(20_000).len(), 1); // 0x6001 LevelControl now in-flight
         assert_eq!(shaper3.in_flight_count(), 2);
 
-        // Mark 0x6001 as freshly known Off (so 0x6002 + 0x6003 coalesce safely into Group 0x1010 Off
-        // without enqueue_light_on_off ever being called for 0x6001).
-        shaper3.update_light_state_at(0x6001, false, 50_000);
+        // Enqueue Off for all 3 members so Group 0x1010 Off supersedes 0x6001's stale in-flight
+        // OnOff unicast while preserving its unrelated LevelControl transaction.
+        assert!(shaper3.enqueue_light_on_off(0x6001, false, 50_000));
         assert!(shaper3.enqueue_light_on_off(0x6002, false, 50_000));
         assert!(shaper3.enqueue_light_on_off(0x6003, false, 52_000));
 
@@ -5732,12 +5737,12 @@ mod tests {
         assert_eq!(shaper.tick(0).len(), 1);
         assert_eq!(shaper.in_flight_count(), 1);
 
-        // Mark 0x7101 freshly Off so 0x7102 + 0x7103 coalesce into Group 0x1021 Off
-        // with coalesce_window_start_us = 1_400_000 -> flush due at exact same tick 1_500_000!
-        shaper.update_light_state_at(0x7101, false, 1_400_000);
+        // Enqueue Off for all 3 members with coalesce_window_start_us = 1_400_000 -> flush due at
+        // exact same tick 1_500_000 as 0x7101's in-flight On retry!
+        assert!(shaper.enqueue_light_on_off(0x7101, false, 1_400_000));
         assert!(shaper.enqueue_light_on_off(0x7102, false, 1_400_000));
         assert!(shaper.enqueue_light_on_off(0x7103, false, 1_405_000));
-        assert_eq!(shaper.in_flight_count(), 1);
+        assert_eq!(shaper.in_flight_count(), 0);
 
         // At t = 1_500_000, flush_coalescer runs BEFORE retry timeout evaluation:
         // only the superseding Groupcast is emitted, 0x7101's stale retry is cancelled,
@@ -9067,16 +9072,7 @@ mod tests {
         let frames1 = host.tick(500_000);
         assert_eq!(frames1.len(), 1);
 
-        let sp_ls = decode_spinel_frame(&frames0[0]).unwrap();
-        let mac_ls = parse_frame(sp_ls.payload).unwrap();
-        let dec_ls = decrypt_nwk_frame(mac_ls.payload, &TEST_NWK_KEY, Some(COORD_IEEE)).unwrap();
-        assert_eq!(dec_ls.payload[0], NWK_CMD_LINK_STATUS);
-        assert_eq!(
-            dec_ls.header.radius, 1,
-            "Zigbee PRO Link Status (0x08) must use radius=1"
-        );
-
-        let sp_mtorr = decode_spinel_frame(&frames1[0]).unwrap();
+        let sp_mtorr = decode_spinel_frame(&frames0[0]).unwrap();
         let mac_mtorr = parse_frame(sp_mtorr.payload).unwrap();
         let dec_mtorr =
             decrypt_nwk_frame(mac_mtorr.payload, &TEST_NWK_KEY, Some(COORD_IEEE)).unwrap();
@@ -9084,6 +9080,15 @@ mod tests {
         assert_eq!(
             dec_mtorr.header.radius, 30,
             "MTORR broadcast must retain radius=30"
+        );
+
+        let sp_ls = decode_spinel_frame(&frames1[0]).unwrap();
+        let mac_ls = parse_frame(sp_ls.payload).unwrap();
+        let dec_ls = decrypt_nwk_frame(mac_ls.payload, &TEST_NWK_KEY, Some(COORD_IEEE)).unwrap();
+        assert_eq!(dec_ls.payload[0], NWK_CMD_LINK_STATUS);
+        assert_eq!(
+            dec_ls.header.radius, 1,
+            "Zigbee PRO Link Status (0x08) must use radius=1"
         );
 
         // 2. Ungrouped light bypasses the 100 ms coalesce window and emits immediately on tick(0).
@@ -11458,16 +11463,16 @@ mod tests {
             payload: rreq2,
         }));
 
-        // Verify queue order preserved: [ls2, mtorr2, rreq1].
+        // Verify priority order (G4-3: General [mtorr2, rreq1] before LinkStatus1Hop [ls2]).
         let b0 = shaper.tick(0);
         assert_eq!(b0.len(), 1);
-        assert!(matches!(&b0[0], ScheduledTx::Broadcast(b) if b.payload == ls2));
-        let b1 = shaper.tick(500_000);
+        assert!(matches!(&b0[0], ScheduledTx::Broadcast(b) if b.payload == mtorr2));
+        let b1 = shaper.tick(1_500_000);
         assert_eq!(b1.len(), 1);
-        assert!(matches!(&b1[0], ScheduledTx::Broadcast(b) if b.payload == mtorr2));
+        assert!(matches!(&b1[0], ScheduledTx::Broadcast(b) if b.payload == rreq1));
         let b2 = shaper.tick(2_000_000);
         assert_eq!(b2.len(), 1);
-        assert!(matches!(&b2[0], ScheduledTx::Broadcast(b) if b.payload == rreq1));
+        assert!(matches!(&b2[0], ScheduledTx::Broadcast(b) if b.payload == ls2));
     }
 
     #[test]
@@ -19187,15 +19192,58 @@ mod tests {
         let mut relayed_aps =
             ApsHeader::zdo(ApsDeliveryMode::Broadcast, ZDO_DEVICE_ANNCE, 2, false).encode();
         relayed_aps.extend_from_slice(&relayed_annce.encode());
-        let relayed_rx = wrap_device_spinel_data(
-            0x1A62,
-            relay_short,
-            relay_ieee,
-            &TEST_NWK_KEY,
-            1,
-            NwkFrameType::Data,
-            &relayed_aps,
-        );
+        let relayed_rx = {
+            let nwk_hdr = NwkHeader {
+                frame_ctrl: NwkFrameControl::data_secured(),
+                dst_addr: crate::nwk::NWK_BROADCAST_RX_ON_IDLE,
+                src_addr: rtr_relayed_short,
+                radius: 10,
+                seq_num: 1,
+                dst_ieee: None,
+                src_ieee: None,
+                multicast_ctrl: None,
+                source_route: None,
+            };
+            let aux = NwkAuxSecHeader::network_key(1, relay_ieee, 0);
+            let enc = encrypt_nwk_frame(&nwk_hdr, &aux, &relayed_aps, &TEST_NWK_KEY).unwrap();
+            let mut psdu = [0u8; MAX_PSDU_LEN];
+            let psdu_len = build_frame(
+                &FrameBuilder {
+                    fcf: FrameControl {
+                        frame_type: FrameType::Data,
+                        security_enabled: false,
+                        frame_pending: false,
+                        ack_request: false,
+                        pan_id_compression: true,
+                        seq_num_suppression: false,
+                        ie_present: false,
+                        dst_addr_mode: AddrMode::Short,
+                        frame_version: FrameVersion::Ieee2003,
+                        src_addr_mode: AddrMode::Short,
+                    },
+                    seq_num: Some(1),
+                    dst_pan_id: Some(0x1A62),
+                    dst_addr: Addr::Short(0xFFFF),
+                    src_pan_id: None,
+                    src_addr: Addr::Short(relay_short),
+                    aux_security: None,
+                    header_ies: &[],
+                    payload: &enc,
+                },
+                &mut psdu,
+            )
+            .unwrap();
+            let sp = SpinelFrame {
+                header: SpinelHeader::new(Iid::Zigbee, 0),
+                cmd: SpinelCmd::PropValueIs,
+                prop: Some(SpinelProp::StreamRaw),
+                payload: &psdu[..psdu_len],
+            };
+            let mut raw = vec![0u8; psdu_len + 16];
+            let len = encode_spinel_frame(&sp, &mut raw).unwrap();
+            raw.truncate(len);
+            raw
+        };
         host.handle_spinel_rx(&relayed_rx, 20_000).unwrap();
 
         assert!(!host.is_sleepy_direct_neighbor(rtr_relayed_short));
@@ -19472,15 +19520,58 @@ mod tests {
         let mut ffd_aps =
             ApsHeader::zdo(ApsDeliveryMode::Broadcast, ZDO_DEVICE_ANNCE, 2, false).encode();
         ffd_aps.extend_from_slice(&ffd_annce.encode());
-        let ffd_rx = wrap_device_spinel_data(
-            0x1A62,
-            relay_short,
-            relay_ieee,
-            &TEST_NWK_KEY,
-            1,
-            NwkFrameType::Data,
-            &ffd_aps,
-        );
+        let ffd_rx = {
+            let nwk_hdr = NwkHeader {
+                frame_ctrl: NwkFrameControl::data_secured(),
+                dst_addr: crate::nwk::NWK_BROADCAST_RX_ON_IDLE,
+                src_addr: ffd_short,
+                radius: 10,
+                seq_num: 1,
+                dst_ieee: None,
+                src_ieee: None,
+                multicast_ctrl: None,
+                source_route: None,
+            };
+            let aux = NwkAuxSecHeader::network_key(1, relay_ieee, 0);
+            let enc = encrypt_nwk_frame(&nwk_hdr, &aux, &ffd_aps, &TEST_NWK_KEY).unwrap();
+            let mut psdu = [0u8; MAX_PSDU_LEN];
+            let psdu_len = build_frame(
+                &FrameBuilder {
+                    fcf: FrameControl {
+                        frame_type: FrameType::Data,
+                        security_enabled: false,
+                        frame_pending: false,
+                        ack_request: false,
+                        pan_id_compression: true,
+                        seq_num_suppression: false,
+                        ie_present: false,
+                        dst_addr_mode: AddrMode::Short,
+                        frame_version: FrameVersion::Ieee2003,
+                        src_addr_mode: AddrMode::Short,
+                    },
+                    seq_num: Some(1),
+                    dst_pan_id: Some(0x1A62),
+                    dst_addr: Addr::Short(0xFFFF),
+                    src_pan_id: None,
+                    src_addr: Addr::Short(relay_short),
+                    aux_security: None,
+                    header_ies: &[],
+                    payload: &enc,
+                },
+                &mut psdu,
+            )
+            .unwrap();
+            let sp = SpinelFrame {
+                header: SpinelHeader::new(Iid::Zigbee, 0),
+                cmd: SpinelCmd::PropValueIs,
+                prop: Some(SpinelProp::StreamRaw),
+                payload: &psdu[..psdu_len],
+            };
+            let mut raw = vec![0u8; psdu_len + 16];
+            let len = encode_spinel_frame(&sp, &mut raw).unwrap();
+            raw.truncate(len);
+            raw
+        };
         host.handle_spinel_rx(&ffd_rx, 20_000).unwrap();
 
         assert!(!host.is_sleepy_direct_neighbor(ffd_short));
