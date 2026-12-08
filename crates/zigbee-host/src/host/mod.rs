@@ -95,6 +95,11 @@ pub const MAX_INDIRECT_TX_DEVICES: usize = 32;
 /// `indirect_tx_queue` (`8`), reserving at least `24` slots for already-paired children.
 pub const MAX_PENDING_JOIN_INDIRECT_DEVICES: usize = 8;
 
+/// Maximum concurrent direct-to-coordinator (`parent_short == 0x0000`) pending-join timeout
+/// entries (`8`), preventing unauthenticated MAC Association / unsecured NWK Rejoin floods from
+/// starving router-mediated `Update-Device` joins or triggering 64-frame `NWK Leave` bursts.
+pub const MAX_DIRECT_MAC_PENDING_JOINS: usize = 8;
+
 /// Maximum distinct unknown/denied association IEEE entries allowed simultaneously in
 /// `indirect_tx_queue` (`4`), preventing unauthenticated `AssociationRequest` floods from
 /// exhausting heap or RCP `MacSrcMatch` slots.
@@ -662,6 +667,9 @@ pub(in crate::host) struct PendingTcRejoinEntry {
     /// Verified-TCLK router `Update-Device(TrustCenterRejoin)` new `(device_short, parent_short)`
     /// allowed to rebind on the matching `Device_annce`.
     pub(in crate::host) tc_rejoin_new_short: Option<(u16, u16)>,
+    /// `true` iff this entry was armed by a direct-to-coordinator join/rejoin path
+    /// (`parent_short == COORDINATOR_SHORT_ADDR`), rather than a remote router `Update-Device`.
+    pub(in crate::host) is_direct_rejoin: bool,
 }
 
 /// Relayed NWK broadcast queued for pseudo-random `0..=64_000` us jitter (`05-3474-23` §3.6.6).
@@ -1781,7 +1789,7 @@ impl ZigbeeHost {
                                         Some(aps_counter),
                                     ) && was_empty
                                     {
-                                        self.emit_src_match_insert(dst_ieee, &mut emit);
+                                        self.push_src_match_insert_immediate(dst_ieee);
                                     }
                                     continue;
                                 }
@@ -1825,7 +1833,7 @@ impl ZigbeeHost {
                                     Some(aps_counter),
                                 ) && was_empty
                                 {
-                                    self.emit_src_match_insert(dst_ieee, &mut emit);
+                                    self.push_src_match_insert_immediate(dst_ieee);
                                 }
                                 continue;
                             }

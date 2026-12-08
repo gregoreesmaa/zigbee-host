@@ -303,10 +303,11 @@ fn r21_z6_2_and_z7_1_inbound_gp_pairing_and_snapshot_dirty() {
     }
     .encode();
     gp_aps.extend_from_slice(&zcl_gp_pairing);
+    // AA11-1 (supersedes Z6-2 OTA sniffing): Inbound OTA GP Pairing on EP 242 from a remote
+    // NWK-key holder MUST be ignored (cannot inject/overwrite GPD keys or wipe replay state).
     let gp_rx = build_rf_nwk_spinel(rtr_short, rtr_ieee, 0x0000, 0x0000, 2, 2, &gp_aps);
     ncp.feed_spinel_frame(&gp_rx, 80_000_000).unwrap();
 
-    // Verify GP key was persisted into the snapshot!
     let snap2_bytes = ncp
         .server()
         .nv()
@@ -318,11 +319,46 @@ fn r21_z6_2_and_z7_1_inbound_gp_pairing_and_snapshot_dirty() {
         .unwrap();
     let snap2 = decode_snapshot(&snap2_bytes).unwrap();
     assert!(
-        snap2
+        !snap2
+            .gp_keys
+            .iter()
+            .any(|k| k.device_id == 0x1122_3344),
+        "AA11-1: inbound OTA GP Pairing on EP 242 must NOT mutate gp_keys"
+    );
+
+    // Local host outbound AF_DATA_REQUEST GP Pairing on EP 242 MUST still update gp_keys and
+    // persist via save_snapshot_ota.
+    let mut af_req = Vec::new();
+    af_req.extend_from_slice(&0xFFFDu16.to_le_bytes()); // DstAddr (broadcast)
+    af_req.push(ENDPOINT_GREEN_POWER); // DstEndpoint
+    af_req.push(ENDPOINT_GREEN_POWER); // SrcEndpoint
+    af_req.extend_from_slice(&CLUSTER_GREEN_POWER.to_le_bytes()); // ClusterId
+    af_req.push(0x07); // TransId
+    af_req.push(0x00); // Options
+    af_req.push(0x1E); // Radius
+    af_req.push(zcl_gp_pairing.len() as u8);
+    af_req.extend_from_slice(&zcl_gp_pairing);
+    let _ = send_znp(
+        &mut ncp,
+        &MtFrame::sreq(MtSubsys::Af, zigbee_znp::af_cmd::DATA_REQUEST, af_req),
+        90_000_000,
+    );
+    let snap3_bytes = ncp
+        .server()
+        .nv()
+        .get(
+            NV_SYS_ID_INTERNAL,
+            NV_ITEM_HOST_SNAPSHOT,
+            NV_SUB_HOST_SNAPSHOT,
+        )
+        .unwrap();
+    let snap3 = decode_snapshot(&snap3_bytes).unwrap();
+    assert!(
+        snap3
             .gp_keys
             .iter()
             .any(|k| k.device_id == 0x1122_3344 && k.key == gpd_key),
-        "Z6-2: inbound GP Pairing on EP 242 must update gp_keys and persist snapshot"
+        "AA11-1: local outbound AF_DATA_REQUEST GP Pairing on EP 242 must update gp_keys and persist snapshot"
     );
 }
 

@@ -160,13 +160,29 @@ impl ZigbeeHost {
         self.join_uses_install_code_key
     }
 
-    pub(in crate::host) fn has_pending_join_capacity(
+    pub(in crate::host) fn has_pending_join_capacity_for_parent(
         &self,
         device_ieee: u64,
-        _now_us: u64,
+        parent_short: u16,
+        now_us: u64,
     ) -> bool {
-        self.pending_join_timeouts.contains_key(&device_ieee)
-            || self.pending_join_timeouts.len() < MAX_PENDING_TCLK
+        if self.pending_join_timeouts.contains_key(&device_ieee) {
+            return true;
+        }
+        if self.pending_join_timeouts.len() >= MAX_PENDING_TCLK {
+            return false;
+        }
+        if parent_short == COORDINATOR_SHORT_ADDR {
+            let direct_count = self
+                .pending_join_timeouts
+                .values()
+                .filter(|p| p.parent_short == COORDINATOR_SHORT_ADDR && now_us < p.deadline_us)
+                .count();
+            if direct_count >= crate::host::MAX_DIRECT_MAC_PENDING_JOINS {
+                return false;
+            }
+        }
+        true
     }
 
     pub(in crate::host) fn record_pending_join_timeout(
@@ -595,7 +611,7 @@ impl ZigbeeHost {
     ) -> Result<(bool, Vec<u8>), HostError> {
         let now_us = self.last_tick_us;
         let (verified, _, _, frame) =
-            self.handle_tclk_verify_key_inner(src_short, cmd, true, now_us)?;
+            self.handle_tclk_verify_key_inner(src_short, cmd, true, false, now_us)?;
         Ok((verified, frame))
     }
 
@@ -605,6 +621,7 @@ impl ZigbeeHost {
         src_short: u16,
         cmd: &VerifyKeyCommand,
         aps_secured: bool,
+        was_relayed: bool,
         now_us: u64,
     ) -> Result<(bool, u8, Vec<u8>, Vec<u8>), HostError> {
         // 05-3474-23 §4.4.7.2.3 steps 2–3 (p. 448) & Table 4-9 (p. 431):
@@ -685,7 +702,9 @@ impl ZigbeeHost {
                         self.handle_direct_child_roamed(pjt.parent_short, src_short, cmd.src_ieee);
                         self.bind_short_to_ieee(src_short, cmd.src_ieee);
                         if pjt.parent_short == COORDINATOR_SHORT_ADDR {
-                            self.source_routes.remove(src_short);
+                            if !was_relayed {
+                                self.source_routes.remove(src_short);
+                            }
                         } else {
                             self.seed_fallback_source_route_from_parent(
                                 pjt.parent_short,
@@ -696,8 +715,14 @@ impl ZigbeeHost {
                     }
                 }
             }
+            let is_known_router = self
+                .neighbors
+                .get(src_short)
+                .is_some_and(|n| n.device_type == DeviceType::Router);
             if let Some(hint_us) = self.pending_rejoin_sleepy.remove(&cmd.src_ieee) {
-                if now_us.saturating_sub(hint_us) <= PENDING_REJOIN_SLEEPY_TTL_US
+                if !was_relayed
+                    && !is_known_router
+                    && now_us.saturating_sub(hint_us) <= PENDING_REJOIN_SLEEPY_TTL_US
                     && pending_join.is_none_or(|pjt| pjt.parent_short == COORDINATOR_SHORT_ADDR)
                     && src_short != COORDINATOR_SHORT_ADDR
                     && src_short < 0xFFF8
@@ -732,7 +757,9 @@ impl ZigbeeHost {
                     }
                 }
             } else if let Some(pjt) = pending_join {
-                if pjt.parent_short == COORDINATOR_SHORT_ADDR
+                if !was_relayed
+                    && !is_known_router
+                    && pjt.parent_short == COORDINATOR_SHORT_ADDR
                     && pjt.is_direct_end_device
                     && pjt.rx_on_when_idle
                     && src_short != COORDINATOR_SHORT_ADDR
@@ -962,6 +989,7 @@ impl ZigbeeHost {
         aps_originator_ieee: u64,
         verified_pending_aps_fc: Option<u32>,
         deferred_nwk_fc: Option<(u64, u32)>,
+        was_relayed: bool,
         now_us: u64,
     ) -> Result<(HostEvent, Option<RxApsMeta>), HostError> {
         let src_addr = nwk_header.src_addr;
@@ -1027,8 +1055,13 @@ impl ZigbeeHost {
                 None,
             ));
         }
-        let (verified, aps_counter, aps_bytes, confirm_frame) =
-            self.handle_tclk_verify_key_inner(src_addr, &verify, aps.security, now_us)?;
+        let (verified, aps_counter, aps_bytes, confirm_frame) = self.handle_tclk_verify_key_inner(
+            src_addr,
+            &verify,
+            aps.security,
+            was_relayed,
+            now_us,
+        )?;
         if verified {
             self.record_tclk_diag(
                 DIAG_VERIFY_KEY_OK,

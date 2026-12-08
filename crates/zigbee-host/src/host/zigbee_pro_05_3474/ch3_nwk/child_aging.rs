@@ -64,6 +64,44 @@ impl ZigbeeHost {
         self.aged_out_children.contains(&device_ieee)
     }
 
+    pub(in crate::host) fn can_send_orphan_leave(&mut self, device_ieee: u64, now_us: u64) -> bool {
+        // S11-1 / AA11-4: Per-IEEE 30 s cooldown prevents NVS flash-wear and Leave TX amplification.
+        if self
+            .aged_out_leave_last_us
+            .get(&device_ieee)
+            .is_some_and(|&ts| now_us.saturating_sub(ts) < AGED_OUT_LEAVE_COOLDOWN_US)
+        {
+            return false;
+        }
+        // S11-1 / AA11-4: Global 2/s rate limit.
+        if now_us.saturating_sub(self.aged_out_leave_window_start_us) >= 1_000_000 {
+            self.aged_out_leave_window_start_us = now_us;
+            self.aged_out_leave_window_count = 0;
+        }
+        self.aged_out_leave_window_count < AGED_OUT_LEAVE_MAX_PER_SEC
+    }
+
+    pub(in crate::host) fn record_orphan_leave_sent(&mut self, device_ieee: u64, now_us: u64) {
+        if !self.aged_out_leave_last_us.contains_key(&device_ieee)
+            && self.aged_out_leave_last_us.len() >= MAX_AGED_OUT_CHILDREN
+        {
+            self.aged_out_leave_last_us
+                .retain(|_, &mut ts| now_us.saturating_sub(ts) < AGED_OUT_LEAVE_COOLDOWN_US);
+            if self.aged_out_leave_last_us.len() >= MAX_AGED_OUT_CHILDREN {
+                if let Some(oldest) = self
+                    .aged_out_leave_last_us
+                    .iter()
+                    .min_by_key(|(_, &ts)| ts)
+                    .map(|(&k, _)| k)
+                {
+                    self.aged_out_leave_last_us.remove(&oldest);
+                }
+            }
+        }
+        self.aged_out_leave_last_us.insert(device_ieee, now_us);
+        self.aged_out_leave_window_count = self.aged_out_leave_window_count.saturating_add(1);
+    }
+
     /// Enqueue an encrypted NWK `Leave(request=1, rejoin=1, remove_children=0, dst_ieee=None)`
     /// into `indirect_tx_queue` when an aged-out direct SED polls via MAC `Data Request`
     /// (`05-3474-23` R23.1 §3.6.10.4 & §3.6.10.4.1, p. 402; R21/R22 §3.6.11.2).
@@ -76,20 +114,7 @@ impl ZigbeeHost {
         if short_addr == COORDINATOR_SHORT_ADDR || short_addr >= 0xFFF8 {
             return;
         }
-        // S11-1: Per-IEEE 30 s cooldown prevents NVS flash-wear and indirect queue spam.
-        if self
-            .aged_out_leave_last_us
-            .get(&device_ieee)
-            .is_some_and(|&ts| now_us.saturating_sub(ts) < AGED_OUT_LEAVE_COOLDOWN_US)
-        {
-            return;
-        }
-        // S11-1: Global 2/s rate limit.
-        if now_us.saturating_sub(self.aged_out_leave_window_start_us) >= 1_000_000 {
-            self.aged_out_leave_window_start_us = now_us;
-            self.aged_out_leave_window_count = 0;
-        }
-        if self.aged_out_leave_window_count >= AGED_OUT_LEAVE_MAX_PER_SEC {
+        if !self.can_send_orphan_leave(device_ieee, now_us) {
             return;
         }
         // S11-1: Cap concurrent aged-out-leave indirect entries so they cannot exhaust
@@ -105,20 +130,6 @@ impl ZigbeeHost {
         {
             return;
         }
-        if self.aged_out_leave_last_us.len() >= MAX_AGED_OUT_CHILDREN {
-            self.aged_out_leave_last_us
-                .retain(|_, &mut ts| now_us.saturating_sub(ts) < AGED_OUT_LEAVE_COOLDOWN_US);
-            if self.aged_out_leave_last_us.len() >= MAX_AGED_OUT_CHILDREN {
-                if let Some(oldest) = self
-                    .aged_out_leave_last_us
-                    .iter()
-                    .min_by_key(|(_, &ts)| ts)
-                    .map(|(&k, _)| k)
-                {
-                    self.aged_out_leave_last_us.remove(&oldest);
-                }
-            }
-        }
         let leave_bytes = build_leave_cmd(&LeaveCmd {
             remove_children: false,
             request: true,
@@ -132,8 +143,7 @@ impl ZigbeeHost {
             1,
             &leave_bytes,
         ) {
-            self.aged_out_leave_last_us.insert(device_ieee, now_us);
-            self.aged_out_leave_window_count = self.aged_out_leave_window_count.saturating_add(1);
+            self.record_orphan_leave_sent(device_ieee, now_us);
             self.enqueue_indirect_spinel_for_ieee_with_denied(device_ieee, frame, now_us, true);
         }
     }
@@ -308,6 +318,7 @@ impl ZigbeeHost {
         if parent_short == COORDINATOR_SHORT_ADDR {
             return;
         }
+        let old_short = self.ieee_to_short(device_ieee);
         let was_direct_child = self.remove_end_device_child(device_ieee);
         self.clear_aged_out_child(device_ieee);
         self.pending_rejoin_sleepy.remove(&device_ieee);
@@ -323,18 +334,29 @@ impl ZigbeeHost {
         for frame in self.remove_rejoin_poll_aliases_for_ieee(device_ieee) {
             self.push_immediate_tx(frame);
         }
-        if device_short != COORDINATOR_SHORT_ADDR && device_short < 0xFFF8 {
-            self.source_routes.remove(device_short);
-            child_state_changed |= self.sleepy_neighbors.remove(&device_short);
-            child_state_changed |= self.end_device_timeouts.remove(&device_short).is_some();
-            if was_direct_child
-                || self
-                    .neighbors
-                    .get(device_short)
-                    .is_some_and(|n| n.device_type == DeviceType::EndDevice)
+        for short in old_short
+            .into_iter()
+            .chain((old_short != Some(device_short)).then_some(device_short))
+        {
+            if short != COORDINATOR_SHORT_ADDR
+                && short < 0xFFF8
+                && self
+                    .short_to_ieee
+                    .get(&short)
+                    .is_none_or(|&e| e == device_ieee)
             {
-                self.neighbors.remove(device_short);
-                self.neighbor_link_costs.remove(&device_short);
+                self.source_routes.remove(short);
+                child_state_changed |= self.sleepy_neighbors.remove(&short);
+                child_state_changed |= self.end_device_timeouts.remove(&short).is_some();
+                if was_direct_child
+                    || self
+                        .neighbors
+                        .get(short)
+                        .is_some_and(|n| n.device_type == DeviceType::EndDevice)
+                {
+                    self.neighbors.remove(short);
+                    self.neighbor_link_costs.remove(&short);
+                }
             }
         }
         if child_state_changed {

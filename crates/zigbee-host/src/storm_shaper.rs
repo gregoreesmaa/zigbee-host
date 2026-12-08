@@ -1431,17 +1431,15 @@ impl StormShaper {
                     Self::is_state_mutating_on_off_or_level(tx.cluster_id, tx.dst_ep, &tx.payload);
                 (cluster_bit(tx.cluster_id), coal, mut_ol, coal && pred(tx))
             };
-            if matches_pred {
-                if (blocked_clusters & cbit) == 0 {
-                    if let Some(removed) = unicast_queue.remove(idx) {
-                        if removed.ack_request {
-                            record_canceled_aps_confirm(
-                                canceled_aps_confirms,
-                                removed.dst_addr,
-                                removed.aps_counter,
-                                true,
-                            );
-                        }
+            if matches_pred && (blocked_clusters & cbit) == 0 {
+                if let Some(removed) = unicast_queue.remove(idx) {
+                    if removed.ack_request {
+                        record_canceled_aps_confirm(
+                            canceled_aps_confirms,
+                            removed.dst_addr,
+                            removed.aps_counter,
+                            true,
+                        );
                     }
                 }
             } else if is_mutating_onoff_level {

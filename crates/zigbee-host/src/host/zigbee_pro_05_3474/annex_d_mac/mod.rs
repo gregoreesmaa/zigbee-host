@@ -137,22 +137,18 @@ impl ZigbeeHost {
                         .ieee_to_short(device_ieee)
                         .filter(|&s| s != COORDINATOR_SHORT_ADDR && s < 0xFFF8);
                     let already_end_device_child = self.end_device_children.contains(&device_ieee);
-                    let needs_indirect_slot = !self.indirect_tx_queue.contains_key(&device_ieee)
-                        && self.indirect_tx_queue.len() >= MAX_INDIRECT_TX_DEVICES;
-                    let evict_denied_ieee = if needs_indirect_slot {
-                        self.indirect_tx_queue
-                            .iter()
-                            .find(|(_, q)| !q.is_empty() && q.iter().all(|e| e.is_denied))
-                            .map(|(&ieee, _)| ieee)
-                    } else {
-                        None
-                    };
+                    let (has_indirect_slot, evict_denied_ieee) =
+                        self.precheck_pending_join_indirect_slot(device_ieee, now_us);
                     if (!is_ffd
                         && !already_end_device_child
                         && self.end_device_children.len()
                             >= usize::from(self.config.max_end_device_children))
-                        || (needs_indirect_slot && evict_denied_ieee.is_none())
-                        || !self.has_pending_join_capacity(device_ieee, now_us)
+                        || !has_indirect_slot
+                        || !self.has_pending_join_capacity_for_parent(
+                            device_ieee,
+                            COORDINATOR_SHORT_ADDR,
+                            now_us,
+                        )
                     {
                         (MAC_BROADCAST_ADDR, MAC_ASSOC_STATUS_PAN_AT_CAPACITY)
                     } else if let Some(short_addr) =
@@ -184,7 +180,11 @@ impl ZigbeeHost {
                                 // so a legitimate factory-reset device can still complete TCLK
                                 // re-pairing after permit-join closes (S12-3).
                                 self.record_pending_tc_rejoin_fc_reset(device_ieee, now_us);
-                                if !is_ffd && (capability & (1 << 3)) == 0 {
+                                let is_known_router = self
+                                    .neighbors
+                                    .get(short_addr)
+                                    .is_some_and(|n| n.device_type == DeviceType::Router);
+                                if !is_ffd && (capability & (1 << 3)) == 0 && !is_known_router {
                                     self.record_pending_rejoin_sleepy(device_ieee, now_us);
                                 }
                             } else {
@@ -621,6 +621,48 @@ impl ZigbeeHost {
         aps_counter: Option<u8>,
     ) -> bool {
         self.enqueue_indirect_tx_with_denied(dst_ieee, psdu, now_us, aps_counter, false)
+    }
+
+    pub(in crate::host) fn precheck_pending_join_indirect_slot(
+        &self,
+        device_ieee: u64,
+        now_us: u64,
+    ) -> (bool, Option<u64>) {
+        if self.indirect_tx_queue.contains_key(&device_ieee) {
+            return (true, None);
+        }
+        let dst_is_unverified_pending = self.is_unverified_pending_join_indirect(device_ieee);
+        let needs_unverified_slot = dst_is_unverified_pending
+            && (self.is_permit_join_open(now_us)
+                || self.pending_join_timeouts.contains_key(&device_ieee))
+            && self
+                .indirect_tx_queue
+                .keys()
+                .filter(|&&ieee| self.is_unverified_pending_join_indirect(ieee))
+                .count()
+                >= crate::host::MAX_PENDING_JOIN_INDIRECT_DEVICES;
+        let needs_global_slot = self.indirect_tx_queue.len() >= MAX_INDIRECT_TX_DEVICES;
+        if !needs_unverified_slot && !needs_global_slot {
+            return (true, None);
+        }
+        let evict_ieee = if needs_unverified_slot {
+            self.indirect_tx_queue
+                .iter()
+                .filter(|(&ieee, q)| {
+                    !q.is_empty()
+                        && q.iter().all(|e| e.is_denied)
+                        && self.is_unverified_pending_join_indirect(ieee)
+                })
+                .min_by_key(|(&ieee, q)| (q.front().map_or(0, |e| e.enqueued_at_us), ieee))
+                .map(|(&ieee, _)| ieee)
+        } else {
+            self.indirect_tx_queue
+                .iter()
+                .filter(|(_, q)| !q.is_empty() && q.iter().all(|e| e.is_denied))
+                .min_by_key(|(&ieee, q)| (q.front().map_or(0, |e| e.enqueued_at_us), ieee))
+                .map(|(&ieee, _)| ieee)
+        };
+        (evict_ieee.is_some(), evict_ieee)
     }
 
     fn is_unverified_pending_join_indirect(&self, ieee: u64) -> bool {

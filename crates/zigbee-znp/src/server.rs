@@ -3014,8 +3014,8 @@ impl<N: NvStore> ZnpServer<N> {
         if end > MAX_NV_ITEM_LEN {
             return ZnpStatus::NvBadItemLen.as_u8();
         }
+        let existing_len = self.nv.len(sys_id, item_id, sub_id);
         if end <= 256 {
-            let existing_len = self.nv.len(sys_id, item_id, sub_id);
             let default_len = if existing_len.is_none() {
                 self.nv_default_len_active(sys_id, item_id, sub_id)
             } else {
@@ -3073,6 +3073,9 @@ impl<N: NvStore> ZnpServer<N> {
                     return ZnpStatus::Success.as_u8();
                 }
                 d
+            }
+            None if existing_len.is_some() => {
+                return ZnpStatus::NvOperFailed.as_u8();
             }
             None => match self.nv_default_len_active(sys_id, item_id, sub_id) {
                 Some(def_len) => {

@@ -676,6 +676,7 @@ impl ZigbeeHost {
                     aps_originator_ieee,
                     verified_pending_aps_fc,
                     deferred_nwk_fc,
+                    was_relayed,
                     now_us,
                 );
             }
@@ -814,7 +815,11 @@ impl ZigbeeHost {
                 {
                     return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
                 }
-                if !self.has_pending_join_capacity(upd.device_ieee, now_us) {
+                if !self.has_pending_join_capacity_for_parent(
+                    upd.device_ieee,
+                    parent_short,
+                    now_us,
+                ) {
                     return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
                 }
                 if upd.device_short != COORDINATOR_SHORT_ADDR && upd.device_short < 0xFFF8 {
@@ -841,7 +846,13 @@ impl ZigbeeHost {
                     // (even one with a unique link key) to wipe an existing verified TCLK
                     // or reset its frame counters before `Verify-Key` succeeds; arm pending
                     // FC reset so a legitimate factory-reset device can re-pair via S12-1.
-                    self.record_pending_tc_rejoin_fc_reset(upd.device_ieee, now_us);
+                    self.record_pending_tc_rejoin_fc_reset_full(
+                        upd.device_ieee,
+                        now_us,
+                        true,
+                        None,
+                        parent_short == COORDINATOR_SHORT_ADDR,
+                    );
                     if upd.device_short != COORDINATOR_SHORT_ADDR
                         && upd.device_short < 0xFFF8
                         && !self.short_to_ieee.contains_key(&upd.device_short)
@@ -958,7 +969,7 @@ impl ZigbeeHost {
                 // queuing a Transport-Key (Network Key) frame.
                 if !self.is_known_joined_device(upd.device_ieee)
                     && !self.install_code_keys.contains_key(&upd.device_ieee)
-                    && !self.is_permit_join_open(now_us)
+                    && (!self.is_permit_join_open(now_us) || self.join_uses_install_code_key)
                 {
                     return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
                 }
@@ -1017,7 +1028,11 @@ impl ZigbeeHost {
                 }
                 if !has_unique_key
                     && !is_known_well_known
-                    && !self.has_pending_join_capacity(upd.device_ieee, now_us)
+                    && !self.has_pending_join_capacity_for_parent(
+                        upd.device_ieee,
+                        parent_short,
+                        now_us,
+                    )
                 {
                     return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
                 }
@@ -1062,6 +1077,7 @@ impl ZigbeeHost {
                         now_us,
                         true,
                         tc_rejoin_new_short,
+                        parent_short == COORDINATOR_SHORT_ADDR,
                     );
                 } else {
                     if upd.device_short != COORDINATOR_SHORT_ADDR && upd.device_short < 0xFFF8 {

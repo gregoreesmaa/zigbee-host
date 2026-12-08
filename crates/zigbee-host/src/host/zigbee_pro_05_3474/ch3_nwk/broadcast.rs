@@ -26,6 +26,10 @@ use crate::storm_shaper::{BroadcastTx, BTT_WINDOW_US};
 /// Maximum concurrent entries in the incoming Broadcast Transaction Table (`05-3474-23` Table 3-81).
 pub(in crate::host) const MAX_INCOMING_BTT_ENTRIES: usize = 32;
 
+/// Maximum concurrent incoming BTT entries held by a single `src_addr` (`6`), preventing one
+/// noisy or compromised sender from exhausting all 32 BTT slots and blackholing other sources.
+pub(in crate::host) const MAX_INCOMING_BTT_PER_SRC: usize = 6;
+
 /// Single Broadcast Transaction Record (`05-3474-23` §3.6.6 Table 3-81, p. 394).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct IncomingBttEntry {
@@ -62,8 +66,41 @@ impl IncomingBtt {
         {
             return false;
         }
-        if self.entries.len() >= MAX_INCOMING_BTT_ENTRIES {
-            return false;
+        let src_count = self
+            .entries
+            .iter()
+            .filter(|e| e.src_addr == src_addr)
+            .count();
+        if src_count >= MAX_INCOMING_BTT_PER_SRC {
+            if let Some(oldest_idx) = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.src_addr == src_addr)
+                .min_by_key(|(idx, e)| (e.inserted_at_us, *idx))
+                .map(|(idx, _)| idx)
+            {
+                self.entries.remove(oldest_idx);
+            }
+        } else if self.entries.len() >= MAX_INCOMING_BTT_ENTRIES {
+            let mut over_quota_idx: Option<(usize, u64)> = None;
+            for (idx, e) in self.entries.iter().enumerate() {
+                let c = self
+                    .entries
+                    .iter()
+                    .filter(|other| other.src_addr == e.src_addr)
+                    .count();
+                if c > MAX_INCOMING_BTT_PER_SRC
+                    && over_quota_idx.is_none_or(|(_, ts)| e.inserted_at_us < ts)
+                {
+                    over_quota_idx = Some((idx, e.inserted_at_us));
+                }
+            }
+            if let Some((idx, _)) = over_quota_idx {
+                self.entries.remove(idx);
+            } else {
+                return false;
+            }
         }
         self.entries.push(IncomingBttEntry {
             src_addr,

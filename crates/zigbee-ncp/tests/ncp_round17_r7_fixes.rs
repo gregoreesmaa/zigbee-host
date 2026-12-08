@@ -269,7 +269,8 @@ fn ncp_r7_s11_4_gp_commissioning_requires_ep242_and_clamps_window_to_180s() {
         "S11-4: non-EP242 frame must not activate GP commissioning mode"
     );
 
-    // 2. Same command on EP 242 -> accepted, but window is clamped to 180 s (GP_DEFAULT_COMMISSIONING_WINDOW_SECS)!
+    // 2. Same command inbound OTA on EP 242 -> ignored (AA11-1: remote NWK-key holder cannot
+    //    open GP commissioning mode over the air).
     let mut gp_ep_aps = ApsHeader {
         frame_type: zigbee_host::aps_zcl::ApsFrameType::Data,
         delivery_mode: ApsDeliveryMode::Unicast,
@@ -289,9 +290,31 @@ fn ncp_r7_s11_4_gp_commissioning_requires_ep242_and_clamps_window_to_180s() {
     gp_ep_aps.extend_from_slice(&[0x09, 2, 0x02, 0x03, 0x60, 0xEA]); // window=60000s
     ncp.feed_spinel_frame(
         &build_nwk_rx(rtr_short, COORD_SHORT, rtr_ieee, 2, 2, &gp_ep_aps),
-        3_000_000,
+        2_500_000,
     )
     .unwrap();
+    let _ = ncp.drain_znp_tx();
+    ncp.feed_spinel_frame(&make_comm_gpdf(0x1122_3344, 1), 2_600_000)
+        .unwrap();
+    assert!(
+        !has_gp_comm_notif(&mut ncp),
+        "AA11-1: inbound OTA GP commissioning mode on EP 242 must be ignored"
+    );
+
+    // 3. Same command via local outbound AF_DATA_REQUEST on EP 242 -> accepted, window clamped to 180 s!
+    let zcl_comm = [0x09u8, 2, 0x02, 0x03, 0x60, 0xEA]; // window=60000s
+    let mut af_req = Vec::new();
+    af_req.extend_from_slice(&0xFFFDu16.to_le_bytes()); // DstAddr (broadcast)
+    af_req.push(ENDPOINT_GREEN_POWER); // DstEndpoint
+    af_req.push(ENDPOINT_GREEN_POWER); // SrcEndpoint
+    af_req.extend_from_slice(&CLUSTER_GREEN_POWER.to_le_bytes()); // ClusterId
+    af_req.push(0x02); // TransId
+    af_req.push(0x00); // Options
+    af_req.push(0x1E); // Radius
+    af_req.push(zcl_comm.len() as u8);
+    af_req.extend_from_slice(&zcl_comm);
+    let af_frame = MtFrame::new(MtCmdType::Sreq, MtSubsys::Af, af_cmd::DATA_REQUEST, af_req);
+    ncp.feed_znp_bytes(&af_frame.encode(), 3_000_000);
     let _ = ncp.drain_znp_tx();
 
     // At +179 s -> still active, commissioning notification forwarded.

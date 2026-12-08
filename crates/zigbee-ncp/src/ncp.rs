@@ -40,9 +40,7 @@ use zigbee_znp::{
 };
 
 use crate::zstack_mt_swra198::mt_af::handle_send_af_data;
-use crate::zstack_mt_swra198::mt_gp::{
-    sniff_zcl_gp_commissioning_mode, sniff_zcl_gp_pairing, GpKeyEntry, GpKeyId, MAX_GP_KEYS,
-};
+use crate::zstack_mt_swra198::mt_gp::{GpKeyEntry, GpKeyId, MAX_GP_KEYS};
 use crate::zstack_mt_swra198::mt_zdo::{handle_send_zdo, SendZdoOutcome};
 
 /// Default fallback 128-bit Zigbee network key when the host forms a network
@@ -2335,6 +2333,9 @@ impl<N: NvStore> ZigbeeNcp<N> {
                     {
                         self.save_snapshot_ota(now_us);
                     }
+                } else {
+                    self.server.remove_assoc_short_addr(cmd.device_short);
+                    self.remove_from_all_groups(cmd.device_short);
                 }
             }
             HostEvent::ApsAck {
@@ -2408,30 +2409,6 @@ impl<N: NvStore> ZigbeeNcp<N> {
                         aps_meta.as_ref(),
                     );
                 } else {
-                    if *cluster_id == zigbee_host::CLUSTER_GREEN_POWER
-                        && *src_ep == zigbee_host::ENDPOINT_GREEN_POWER
-                        && aps_meta
-                            .as_ref()
-                            .is_some_and(|m| m.dst_endpoint == zigbee_host::ENDPOINT_GREEN_POWER)
-                    {
-                        sniff_zcl_gp_commissioning_mode(
-                            &mut self.gp_commissioning_until_us,
-                            &mut self.gp_commissioning_exit_on_pairing,
-                            payload_slice,
-                            now_us,
-                        );
-                        if sniff_zcl_gp_pairing(
-                            &mut self.gp_keys,
-                            &mut self.gp_replay,
-                            &mut self.gp_commissioning_until_us,
-                            &mut self.gp_commissioning_exit_on_pairing,
-                            payload_slice,
-                        ) {
-                            self.gp_unverified_dedup.clear();
-                            self.snapshot_dirty = true;
-                            self.save_snapshot_ota(now_us);
-                        }
-                    }
                     self.emit_af_incoming(
                         *src_addr,
                         *src_ep,
@@ -2485,6 +2462,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
             HostEvent::Disassociated { short_addr, .. } => {
                 if let Some(short) = *short_addr {
                     self.server.remove_assoc_short_addr(short);
+                    self.remove_from_all_groups(short);
                 }
             }
             HostEvent::SpinelControl { .. } | HostEvent::IgnoredMacFrame(_) => {}

@@ -14,7 +14,7 @@ use zeroize::Zeroizing;
 use crate::aps_zcl::{
     build_aps_ack_into, build_aps_frag_ack_into, scan_zcl_read_attr_rsp_on_off,
     scan_zcl_report_on_off, ApsDeliveryMode, ApsFrameType, ApsHeader, ApsZclError, OnOffCmd,
-    ZclFrameType, ZclHeader, CLUSTER_ON_OFF, PROFILE_HA, PROFILE_ZDO,
+    ZclFrameType, ZclHeader, APS_CMD_VERIFY_KEY, CLUSTER_ON_OFF, PROFILE_HA, PROFILE_ZDO,
     ZCL_CMD_READ_ATTRIBUTES_RESPONSE, ZCL_CMD_REPORT_ATTRIBUTES, ZDO_DEVICE_ANNCE,
 };
 #[cfg(feature = "zcl-attr-parse")]
@@ -152,10 +152,24 @@ impl ZigbeeHost {
             && aps.profile_id == Some(PROFILE_ZDO)
             && aps.dst_endpoint == Some(0)
             && aps.cluster_id == Some(ZDO_DEVICE_ANNCE);
+        let verify_key_cmd_ieee = if aps.frame_type == ApsFrameType::Command
+            && !aps.security
+            && nwk_header.src_ieee.is_none()
+        {
+            let cmd = nwk_payload.get(aps_len..).unwrap_or(&[]);
+            if cmd.len() >= 10 && cmd[0] == APS_CMD_VERIFY_KEY {
+                cmd[2..10].try_into().ok().map(u64::from_le_bytes)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let pending_cmd_joiner_ieee = if aps.frame_type == ApsFrameType::Command {
             nwk_header
                 .src_ieee
                 .or(aps_aux_source_ieee)
+                .or(verify_key_cmd_ieee)
                 .filter(|ieee| {
                     self.pending_join_timeouts
                         .get(ieee)

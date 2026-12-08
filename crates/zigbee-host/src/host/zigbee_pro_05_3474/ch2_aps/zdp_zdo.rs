@@ -188,6 +188,12 @@ impl ZigbeeHost {
                         }
                     }
                 }
+                if !is_direct_hop
+                    && annce.is_ffd()
+                    && self.end_device_children.contains(&annce.ieee_addr)
+                {
+                    return Ok(Some((HostEvent::IgnoredMacFrame(FrameType::Data), None)));
+                }
                 let mut child_state_changed = false;
                 let mut cleared_sleepy = false;
                 if let Some(old_short) = self
@@ -247,12 +253,6 @@ impl ZigbeeHost {
                         self.source_routes.invalidate_addr(old_short);
                     }
                 }
-                if !is_direct_hop
-                    && annce.is_ffd()
-                    && self.end_device_children.contains(&annce.ieee_addr)
-                {
-                    return Ok(Some((HostEvent::IgnoredMacFrame(FrameType::Data), None)));
-                }
                 self.clear_pending_tunnel_retry(annce.ieee_addr);
                 let annce_known = self
                     .devices
@@ -293,6 +293,7 @@ impl ZigbeeHost {
                                 annce.ieee_addr,
                                 now_us,
                             ) || (had_pending_tc_rejoin
+                                && tc_rejoin_parent.is_none()
                                 && self.config.max_end_device_children > 0
                                 && self.end_device_children.len()
                                     < usize::from(self.config.max_end_device_children)

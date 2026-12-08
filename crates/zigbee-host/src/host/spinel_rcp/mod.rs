@@ -117,34 +117,6 @@ impl ZigbeeHost {
         }
     }
 
-    /// Emit Spinel `PROP_VALUE_INSERT` frames for `MAC_SRC_MATCH_SHORT_ENTRIES` and
-    /// `MAC_SRC_MATCH_EXT_ENTRIES` directly to `emit` without heap allocation.
-    pub(in crate::host) fn emit_src_match_insert(
-        &mut self,
-        dst_ieee: u64,
-        mut emit: impl FnMut(&[u8]),
-    ) {
-        let mut buf = [0u8; 24];
-        if let Some(short_addr) = self.ieee_to_short(dst_ieee) {
-            if let Ok(len) = self.encode_spinel_cmd_into(
-                SpinelCmd::PropValueInsert,
-                SpinelProp::MacSrcMatchShortEntries,
-                &short_addr.to_le_bytes(),
-                &mut buf,
-            ) {
-                emit(&buf[..len]);
-            }
-        }
-        if let Ok(len) = self.encode_spinel_cmd_into(
-            SpinelCmd::PropValueInsert,
-            SpinelProp::MacSrcMatchExtEntries,
-            &dst_ieee.to_be_bytes(),
-            &mut buf,
-        ) {
-            emit(&buf[..len]);
-        }
-    }
-
     /// Push Spinel `PROP_VALUE_REMOVE` frames for `MAC_SRC_MATCH_SHORT_ENTRIES`,
     /// `MAC_SRC_MATCH_EXT_ENTRIES`, and any temporary rejoin poll aliases directly onto
     /// `immediate_tx` without heap allocation.
