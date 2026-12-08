@@ -179,8 +179,10 @@ impl ZigbeeHost {
             .unwrap_or(auth_src_ieee);
 
         if aps.frame_type == ApsFrameType::Command {
+            let was_relayed = matches!(mac_src, Addr::Short(s) if s != nwk_header.src_addr);
             return self.handle_aps_command_rx(
                 nwk_header,
+                was_relayed,
                 &aps,
                 aps_len,
                 nwk_payload,

@@ -247,6 +247,7 @@ fn r7_s11_2_device_annce_origin_and_displacement_guards() {
     let other_short = 0x2102u16;
     let other_ieee = 0x0015_8D00_7002_0002u64;
     host.import_backup_device(victim_short, victim_ieee, Some([0x44u8; 16]));
+    host.import_backup_device(other_short, other_ieee, None);
 
     let make_annce_aps = |nwk_addr: u16, ieee_addr: u64, aps_cnt: u8| {
         let mut aps =

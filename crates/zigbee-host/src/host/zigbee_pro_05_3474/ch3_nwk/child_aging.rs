@@ -471,4 +471,62 @@ impl ZigbeeHost {
 
         Ok(())
     }
+
+    /// Read-only `NWK End_Device_Timeout_Req` (`0x0B`) handler for direct-hop factory-reset SEDs
+    /// during an active `pending_join_timeouts` + `pending_tc_rejoin_fc_reset` window (`S12-1`).
+    /// Replies with `End_Device_Timeout_Rsp` without re-anchoring `incoming_nwk_fc` or mutating
+    /// `end_device_children` / `end_device_timeouts` / `neighbors`.
+    pub(in crate::host) fn handle_nwk_end_device_timeout_req_read_only_rx(
+        &mut self,
+        nwk_header: &NwkHeader,
+        mac_src: Addr,
+        auth_src_ieee: u64,
+        nwk_payload: &[u8],
+        now_us: u64,
+    ) -> Result<(), HostError> {
+        let src_addr = nwk_header.src_addr;
+        let req = parse_end_device_timeout_req_cmd(nwk_payload)?;
+        let is_known_router = self
+            .neighbors
+            .get(src_addr)
+            .is_some_and(|n| n.device_type == DeviceType::Router);
+        if is_known_router {
+            return Ok(());
+        }
+        let rsp = if req.requested_timeout > 14 {
+            EndDeviceTimeoutRspCmd {
+                status: ED_TIMEOUT_STATUS_INCORRECT_VALUE,
+                parent_info: 0,
+            }
+        } else if req.end_device_config != 0 {
+            EndDeviceTimeoutRspCmd {
+                status: ED_TIMEOUT_STATUS_UNSUPPORTED_FEATURE,
+                parent_info: 0,
+            }
+        } else {
+            EndDeviceTimeoutRspCmd {
+                status: ED_TIMEOUT_STATUS_SUCCESS,
+                parent_info: ED_TIMEOUT_PARENT_MAC_DATA_POLL_KEEPALIVE
+                    | ED_TIMEOUT_PARENT_END_DEVICE_TIMEOUT_REQ_KEEPALIVE,
+            }
+        };
+        let rsp_bytes = build_end_device_timeout_rsp_cmd(&rsp);
+        let mac_dst = match mac_src {
+            Addr::Short(s) => s,
+            _ => src_addr,
+        };
+        if mac_dst != COORDINATOR_SHORT_ADDR && mac_dst < 0xFFF8 {
+            if let Ok(frame) = self.build_encrypted_nwk_command_spinel_with_options(
+                src_addr,
+                mac_dst,
+                Some(auth_src_ieee),
+                Some(self.config.ext_addr),
+                1,
+                &rsp_bytes,
+            ) {
+                self.enqueue_reply_spinel(src_addr, frame, now_us);
+            }
+        }
+        Ok(())
+    }
 }

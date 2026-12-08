@@ -29,9 +29,8 @@ use crate::storm_shaper::BroadcastTx;
 
 impl ZigbeeHost {
     #[inline(never)]
-    pub(in crate::host) fn wrap_transport_key_via_router_spinel(
+    pub(in crate::host) fn build_tunnel_data_outer_aps(
         &mut self,
-        router_short: u16,
         dst_ieee: u64,
         inner_aps_bytes: &[u8],
     ) -> Result<Vec<u8>, HostError> {
@@ -51,7 +50,22 @@ impl ZigbeeHost {
         outer_aps[hdr_len] = APS_CMD_TUNNEL_DATA;
         outer_aps[hdr_len + 1..hdr_len + 9].copy_from_slice(&dst_ieee.to_le_bytes());
         outer_aps[hdr_len + 9..total_len].copy_from_slice(inner_aps_bytes);
-        self.build_encrypted_nwk_data_spinel(router_short, true, &outer_aps[..total_len])
+        let res = outer_aps[..total_len].to_vec();
+        outer_aps[..total_len].zeroize();
+        Ok(res)
+    }
+
+    #[inline(never)]
+    pub(in crate::host) fn wrap_transport_key_via_router_spinel(
+        &mut self,
+        router_short: u16,
+        dst_ieee: u64,
+        inner_aps_bytes: &[u8],
+    ) -> Result<Vec<u8>, HostError> {
+        let mut outer_aps = self.build_tunnel_data_outer_aps(dst_ieee, inner_aps_bytes)?;
+        let res = self.build_encrypted_nwk_data_spinel(router_short, true, &outer_aps);
+        outer_aps.zeroize();
+        res
     }
 
     /// Build a Spinel `IID 1` `StreamRaw` frame carrying an NWK-encrypted APS `Tunnel-Data`
@@ -140,6 +154,7 @@ impl ZigbeeHost {
     pub(in crate::host) fn handle_aps_command_rx(
         &mut self,
         nwk_header: &NwkHeader,
+        was_relayed: bool,
         aps: &ApsHeader,
         aps_len: usize,
         nwk_payload: &[u8],
@@ -377,6 +392,7 @@ impl ZigbeeHost {
                 };
             let res = match self.dispatch_aps_command_payload(
                 nwk_header,
+                was_relayed,
                 aps,
                 &aps_dec_buf[..dec_len],
                 aps_originator_ieee,
@@ -513,6 +529,7 @@ impl ZigbeeHost {
                 };
             let res = match self.dispatch_aps_command_payload(
                 nwk_header,
+                was_relayed,
                 aps,
                 &nwk_payload[aps_len..],
                 aps_originator_ieee,
@@ -563,6 +580,7 @@ impl ZigbeeHost {
     pub(in crate::host) fn dispatch_aps_command_payload(
         &mut self,
         nwk_header: &NwkHeader,
+        was_relayed: bool,
         aps: &ApsHeader,
         cmd_payload: &[u8],
         aps_originator_ieee: u64,
@@ -620,6 +638,7 @@ impl ZigbeeHost {
                     src_addr,
                     upd,
                     originator_has_unique_key,
+                    was_relayed,
                     now_us,
                 )?;
                 self.maybe_enqueue_aps_ack(src_addr, aps, now_us);
@@ -660,7 +679,7 @@ impl ZigbeeHost {
         upd: UpdateDeviceCommand,
         now_us: u64,
     ) -> Result<HostEvent, HostError> {
-        self.handle_update_device_inner(parent_short, upd, true, now_us)
+        self.handle_update_device_inner(parent_short, upd, true, false, now_us)
     }
 
     fn handle_update_device_inner(
@@ -668,6 +687,7 @@ impl ZigbeeHost {
         parent_short: u16,
         upd: UpdateDeviceCommand,
         originator_has_unique_key: bool,
+        was_relayed: bool,
         now_us: u64,
     ) -> Result<HostEvent, HostError> {
         if upd.device_ieee == self.config.ext_addr
@@ -801,23 +821,13 @@ impl ZigbeeHost {
                         Aes128::new(&crate::aps_zcl::ZIGBEE_ALLIANCE_09_KEY_TRANSPORT_KEY);
                     build_transport_key_aps_with_cipher(&cmd, aps_cnt, aps_fc, &ktk_cipher)
                 };
-                let tk_frame = aps_res.map_err(HostError::from).and_then(|aps_bytes| {
-                    if parent_short != COORDINATOR_SHORT_ADDR {
-                        self.wrap_transport_key_via_router_spinel(
-                            parent_short,
-                            upd.device_ieee,
-                            &aps_bytes,
-                        )
-                    } else {
-                        self.wrap_transport_key_spinel(
-                            upd.device_short,
-                            upd.device_ieee,
-                            &aps_bytes,
-                        )
-                    }
-                });
-                let frame = tk_frame?;
+                let aps_bytes = aps_res.map_err(HostError::from)?;
                 if parent_short == COORDINATOR_SHORT_ADDR {
+                    let frame = self.wrap_transport_key_spinel(
+                        upd.device_short,
+                        upd.device_ieee,
+                        &aps_bytes,
+                    )?;
                     self.enqueue_indirect_or_immediate_for_ieee(
                         upd.device_ieee,
                         upd.device_short,
@@ -825,7 +835,21 @@ impl ZigbeeHost {
                         now_us,
                     );
                 } else {
+                    let outer_aps_bytes =
+                        self.build_tunnel_data_outer_aps(upd.device_ieee, &aps_bytes)?;
+                    let frame =
+                        self.build_encrypted_nwk_data_spinel(parent_short, true, &outer_aps_bytes)?;
                     self.push_immediate_tx(frame);
+                    self.enqueue_pending_tunnel_retry(
+                        upd.device_ieee,
+                        parent_short,
+                        outer_aps_bytes,
+                        true,
+                        now_us,
+                    );
+                    if was_relayed {
+                        self.maybe_enqueue_failover_mtorr(now_us);
+                    }
                 }
                 Ok(HostEvent::UpdateDevice {
                     parent_short,
@@ -892,6 +916,11 @@ impl ZigbeeHost {
                 if !(has_unique_key
                     || is_known_well_known
                     || (self.is_permit_join_open(now_us) && !self.join_uses_install_code_key))
+                {
+                    return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
+                }
+                if (!originator_has_unique_key || !self.is_permit_join_open(now_us))
+                    && !self.check_and_record_unsecured_rejoin_rate_limit(upd.device_ieee, now_us)
                 {
                     return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
                 }
@@ -974,23 +1003,13 @@ impl ZigbeeHost {
                             Aes128::new(&crate::aps_zcl::ZIGBEE_ALLIANCE_09_KEY_TRANSPORT_KEY);
                         build_transport_key_aps_with_cipher(&cmd, aps_cnt, aps_fc, &ktk_cipher)
                     };
-                let tk_frame = aps_res.map_err(HostError::from).and_then(|aps_bytes| {
-                    if parent_short != COORDINATOR_SHORT_ADDR {
-                        self.wrap_transport_key_via_router_spinel(
-                            parent_short,
-                            upd.device_ieee,
-                            &aps_bytes,
-                        )
-                    } else {
-                        self.wrap_transport_key_spinel(
-                            upd.device_short,
-                            upd.device_ieee,
-                            &aps_bytes,
-                        )
-                    }
-                });
-                let frame = tk_frame?;
+                let aps_bytes = aps_res.map_err(HostError::from)?;
                 if parent_short == COORDINATOR_SHORT_ADDR {
+                    let frame = self.wrap_transport_key_spinel(
+                        upd.device_short,
+                        upd.device_ieee,
+                        &aps_bytes,
+                    )?;
                     self.enqueue_indirect_or_immediate_for_ieee(
                         upd.device_ieee,
                         upd.device_short,
@@ -998,7 +1017,21 @@ impl ZigbeeHost {
                         now_us,
                     );
                 } else {
+                    let outer_aps_bytes =
+                        self.build_tunnel_data_outer_aps(upd.device_ieee, &aps_bytes)?;
+                    let frame =
+                        self.build_encrypted_nwk_data_spinel(parent_short, true, &outer_aps_bytes)?;
                     self.push_immediate_tx(frame);
+                    self.enqueue_pending_tunnel_retry(
+                        upd.device_ieee,
+                        parent_short,
+                        outer_aps_bytes,
+                        false,
+                        now_us,
+                    );
+                    if was_relayed {
+                        self.maybe_enqueue_failover_mtorr(now_us);
+                    }
                 }
                 Ok(HostEvent::UpdateDevice {
                     parent_short,
@@ -1184,6 +1217,7 @@ mod tests {
         assert_eq!(
             host.dispatch_aps_command_payload(
                 &nwk_hdr,
+                false,
                 &aps_hdr,
                 &payload,
                 unknown_ieee,
@@ -1202,6 +1236,7 @@ mod tests {
         assert!(matches!(
             host.dispatch_aps_command_payload(
                 &nwk_hdr,
+                false,
                 &aps_hdr,
                 &payload,
                 unknown_ieee,

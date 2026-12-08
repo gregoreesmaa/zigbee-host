@@ -248,8 +248,10 @@ fn unsecured_nwk_rx_accepts_rejoin_request_for_known_and_install_code_devices() 
         42,
         &sample_aps_report_payload(1),
     );
+    host.permit_join(60, 100_000);
     host.handle_spinel_rx(&init_rx, 100_000)
         .expect("initial secured frame binds known device");
+    host.permit_join(0, 100_000);
     assert_eq!(host.short_to_ieee(known_short), Some(known_ieee));
 
     // Under strict Zigbee 3.0 policy (allow_rejoins_with_well_known_key = false), a device
@@ -433,9 +435,11 @@ fn unsecured_nwk_rx_rejects_data_and_all_other_nwk_commands() {
     let dev_ieee = 0x0015_8D00_2222_0001;
 
     // Seed a known router so we can prove unsecured commands cannot mutate/purge its state.
+    host.permit_join(60, 100_000);
     let annce_rx = build_device_annce_spinel(dev_short, dev_ieee, true, 1);
     host.handle_spinel_rx(&annce_rx, 100_000)
         .expect("Device_annce registers router");
+    host.permit_join(0, 100_000);
     assert_eq!(host.short_to_ieee(dev_short), Some(dev_ieee));
     assert!(host.neighbors().get(dev_short).is_some());
 
@@ -890,6 +894,7 @@ fn periodic_15s_link_status_top20_ffds_sorted_excludes_rfds_and_evicts_silent_af
     cfg.max_end_device_children = 8;
     let mut host = ZigbeeHost::new(cfg);
     host.set_periodic_link_status(true);
+    host.permit_join(60, 0);
 
     // Register 30 routers (inserted out of order) and 5 RFDs via ZDO Device_annce.
     let router_addrs: Vec<u16> = (0..30u16).map(|i| 0x3020 - i).collect(); // 0x3003..=0x3020

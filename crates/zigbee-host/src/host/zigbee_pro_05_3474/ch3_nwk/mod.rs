@@ -218,6 +218,7 @@ impl ZigbeeHost {
             || mac.prefix.src_addr == Addr::Extended(auth_src_ieee);
         let mut deferred_nwk_fc: Option<(u64, u32)> = None;
         let mut is_read_only_node_desc_req = false;
+        let mut is_read_only_ed_timeout_req = false;
         let mut had_pending_tc_rejoin = false;
         if used_prev_nwk_key {
             if let Some(&prev_fc) = self.prev_nwk_incoming_fc.get(&auth_src_ieee) {
@@ -274,12 +275,23 @@ impl ZigbeeHost {
                             && aps.profile_id == Some(PROFILE_ZDO)
                             && aps.cluster_id == Some(ZDO_NODE_DESC_REQ)
                     });
+                is_read_only_ed_timeout_req = pending_reset_valid
+                    && is_direct_from_auth_src
+                    && self
+                        .pending_join_timeouts
+                        .get(&auth_src_ieee)
+                        .is_some_and(|p| {
+                            now_us < p.deadline_us && p.device_short == nwk_header.src_addr
+                        })
+                    && nwk_header.frame_ctrl.frame_type == NwkFrameType::Command
+                    && nwk_header.dst_addr == COORDINATOR_SHORT_ADDR
+                    && nwk_payload.first() == Some(&NWK_CMD_END_DEVICE_TIMEOUT_REQ);
                 if is_candidate_aps_cmd {
                     deferred_nwk_fc = Some((auth_src_ieee, aux.frame_counter));
-                } else if is_read_only_node_desc_req {
-                    // Allow read-only ZDO Node_Desc_req during an open permit-join factory-reset
-                    // re-pairing window without re-anchoring `incoming_nwk_fc` (leaves
-                    // `pending_tc_rejoin_fc_reset` armed for the subsequent TCLK exchange).
+                } else if is_read_only_node_desc_req || is_read_only_ed_timeout_req {
+                    // Allow read-only ZDO Node_Desc_req or NWK End_Device_Timeout_Req during an
+                    // active factory-reset re-pairing window without re-anchoring `incoming_nwk_fc`
+                    // (leaves `pending_tc_rejoin_fc_reset` armed for the subsequent TCLK exchange).
                 } else {
                     // Zigbee PRO §4.3.1.2 & AES-CCM* nonce uniqueness: enforce strict
                     // monotonicity under the same key sequence number (reject u32::MAX -> 0 wrap).
@@ -305,7 +317,19 @@ impl ZigbeeHost {
             }
         }
 
-        let allow_nwk_side_effects = deferred_nwk_fc.is_none() && !is_read_only_node_desc_req;
+        let allow_nwk_side_effects = deferred_nwk_fc.is_none()
+            && !is_read_only_node_desc_req
+            && !is_read_only_ed_timeout_req;
+
+        if allow_nwk_side_effects && !self.pending_tunnel_retries.is_empty() {
+            self.clear_pending_tunnel_retry(auth_src_ieee);
+            if let Some(nwk_ieee) = nwk_header.src_ieee {
+                self.clear_pending_tunnel_retry(nwk_ieee);
+            }
+            if let Some(&bound_ieee) = self.short_to_ieee.get(&nwk_header.src_addr) {
+                self.clear_pending_tunnel_retry(bound_ieee);
+            }
+        }
 
         if !used_prev_nwk_key
             && deferred_nwk_fc.is_none()
@@ -472,8 +496,8 @@ impl ZigbeeHost {
                     self.devices
                         .get(&aux_ieee)
                         .is_some_and(|rec| rec.short_opt().is_some() || rec.link_key.is_some())
-                }) || (install_code_ok
-                    && (permit_join_open || self.devices.len() < MAX_DEVICES));
+                }) || (install_code_ok && permit_join_open)
+                    || self.install_code_keys.contains_key(&aux_ieee);
                 if allow_aux_bind
                     && mac_src == src_addr
                     && mac_src != COORDINATOR_SHORT_ADDR
@@ -500,8 +524,8 @@ impl ZigbeeHost {
                         self.devices
                             .get(&nwk_ieee)
                             .is_some_and(|rec| rec.short_opt().is_some() || rec.link_key.is_some())
-                    }) || (install_code_ok
-                        && (permit_join_open || self.devices.len() < MAX_DEVICES));
+                    }) || (install_code_ok && permit_join_open)
+                        || self.install_code_keys.contains_key(&nwk_ieee);
                     if valid_ieee
                         && allow_nwk_bind
                         && (!is_one_hop || nwk_ieee == auth_src_ieee)
@@ -619,18 +643,28 @@ impl ZigbeeHost {
                     }
                 }
                 NWK_CMD_END_DEVICE_TIMEOUT_REQ => {
-                    self.handle_nwk_end_device_timeout_req_rx(
-                        &nwk_header,
-                        mac.prefix.src_addr,
-                        &aux,
-                        auth_src_ieee,
-                        nwk_payload,
-                        had_pending_tc_rejoin,
-                        rx_lqi,
-                        incoming_cost,
-                        lqi,
-                        now_us,
-                    )?;
+                    if is_read_only_ed_timeout_req {
+                        self.handle_nwk_end_device_timeout_req_read_only_rx(
+                            &nwk_header,
+                            mac.prefix.src_addr,
+                            auth_src_ieee,
+                            nwk_payload,
+                            now_us,
+                        )?;
+                    } else {
+                        self.handle_nwk_end_device_timeout_req_rx(
+                            &nwk_header,
+                            mac.prefix.src_addr,
+                            &aux,
+                            auth_src_ieee,
+                            nwk_payload,
+                            had_pending_tc_rejoin,
+                            rx_lqi,
+                            incoming_cost,
+                            lqi,
+                            now_us,
+                        )?;
+                    }
                 }
                 NWK_CMD_REJOIN_REQUEST => {
                     return self.handle_secured_nwk_rejoin_request_rx(
@@ -852,6 +886,63 @@ impl ZigbeeHost {
         Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None))
     }
 
+    /// Enforce the per-IEEE cooldown (5 s open, 15 s closed) and global rate limit
+    /// (4/s open, 2/s closed) on unsecured NWK Rejoin Requests and unauthenticated/closed-join
+    /// `Update-Device(TrustCenterRejoin)` frames BEFORE allocating `aps_frame_counter` or
+    /// transmitting responses (`S11-1`/`S11-3`). Returns `true` if allowed, `false` if throttled.
+    pub(in crate::host) fn check_and_record_unsecured_rejoin_rate_limit(
+        &mut self,
+        device_ieee: u64,
+        now_us: u64,
+    ) -> bool {
+        let permit_open = self.is_permit_join_open(now_us);
+        let per_ieee_cooldown_us = if permit_open {
+            UNSECURED_REJOIN_PER_IEEE_COOLDOWN_US
+        } else {
+            UNSECURED_REJOIN_CLOSED_PER_IEEE_COOLDOWN_US
+        };
+        let global_max_per_sec = if permit_open {
+            UNSECURED_REJOIN_GLOBAL_MAX_PER_SEC
+        } else {
+            UNSECURED_REJOIN_CLOSED_GLOBAL_MAX_PER_SEC
+        };
+        if let Some(&last_us) = self.unsecured_rejoin_last_us.get(&device_ieee) {
+            if now_us.saturating_sub(last_us) < per_ieee_cooldown_us {
+                return false;
+            }
+        }
+        if self.unsecured_rejoin_window_count > 0
+            && now_us.saturating_sub(self.unsecured_rejoin_window_start_us)
+                < UNSECURED_REJOIN_GLOBAL_WINDOW_US
+        {
+            if self.unsecured_rejoin_window_count >= global_max_per_sec {
+                return false;
+            }
+        } else {
+            self.unsecured_rejoin_window_start_us = now_us;
+            self.unsecured_rejoin_window_count = 0;
+        }
+        if !self.unsecured_rejoin_last_us.contains_key(&device_ieee)
+            && self.unsecured_rejoin_last_us.len() >= UNSECURED_REJOIN_COOLDOWN_CAP
+        {
+            self.unsecured_rejoin_last_us
+                .retain(|_, &mut ts| now_us.saturating_sub(ts) < per_ieee_cooldown_us);
+            if self.unsecured_rejoin_last_us.len() >= UNSECURED_REJOIN_COOLDOWN_CAP {
+                if let Some(oldest_ieee) = self
+                    .unsecured_rejoin_last_us
+                    .iter()
+                    .min_by_key(|(_, &ts)| ts)
+                    .map(|(&k, _)| k)
+                {
+                    self.unsecured_rejoin_last_us.remove(&oldest_ieee);
+                }
+            }
+        }
+        self.unsecured_rejoin_last_us.insert(device_ieee, now_us);
+        self.unsecured_rejoin_window_count = self.unsecured_rejoin_window_count.saturating_add(1);
+        true
+    }
+
     /// Handle an unsecured (Trust Center) NWK `Rejoin Request` (`0x06`) per `05-3474-23` §3.6.1.4.2.
     #[allow(clippy::too_many_arguments)]
     fn handle_unsecured_nwk_rejoin_request_rx(
@@ -882,50 +973,9 @@ impl ZigbeeHost {
         // on unsecured NWK Rejoin Requests BEFORE allocating aps_frame_counter or transmitting
         // responses (S11-3: throttles NVS FC wear when Permit-Join is closed).
         let permit_open = self.is_permit_join_open(now_us);
-        let per_ieee_cooldown_us = if permit_open {
-            UNSECURED_REJOIN_PER_IEEE_COOLDOWN_US
-        } else {
-            UNSECURED_REJOIN_CLOSED_PER_IEEE_COOLDOWN_US
-        };
-        let global_max_per_sec = if permit_open {
-            UNSECURED_REJOIN_GLOBAL_MAX_PER_SEC
-        } else {
-            UNSECURED_REJOIN_CLOSED_GLOBAL_MAX_PER_SEC
-        };
-        if let Some(&last_us) = self.unsecured_rejoin_last_us.get(&device_ieee) {
-            if now_us.saturating_sub(last_us) < per_ieee_cooldown_us {
-                return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
-            }
+        if !self.check_and_record_unsecured_rejoin_rate_limit(device_ieee, now_us) {
+            return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
         }
-        if self.unsecured_rejoin_window_count > 0
-            && now_us.saturating_sub(self.unsecured_rejoin_window_start_us)
-                < UNSECURED_REJOIN_GLOBAL_WINDOW_US
-        {
-            if self.unsecured_rejoin_window_count >= global_max_per_sec {
-                return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
-            }
-        } else {
-            self.unsecured_rejoin_window_start_us = now_us;
-            self.unsecured_rejoin_window_count = 0;
-        }
-        if !self.unsecured_rejoin_last_us.contains_key(&device_ieee)
-            && self.unsecured_rejoin_last_us.len() >= UNSECURED_REJOIN_COOLDOWN_CAP
-        {
-            self.unsecured_rejoin_last_us
-                .retain(|_, &mut ts| now_us.saturating_sub(ts) < per_ieee_cooldown_us);
-            if self.unsecured_rejoin_last_us.len() >= UNSECURED_REJOIN_COOLDOWN_CAP {
-                if let Some(oldest_ieee) = self
-                    .unsecured_rejoin_last_us
-                    .iter()
-                    .min_by_key(|(_, &ts)| ts)
-                    .map(|(&k, _)| k)
-                {
-                    self.unsecured_rejoin_last_us.remove(&oldest_ieee);
-                }
-            }
-        }
-        self.unsecured_rejoin_last_us.insert(device_ieee, now_us);
-        self.unsecured_rejoin_window_count = self.unsecured_rejoin_window_count.saturating_add(1);
 
         let has_unique_key = self.device_custom_link_key_ref(device_ieee).is_some();
         let is_known = has_unique_key

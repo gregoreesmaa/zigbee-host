@@ -108,6 +108,21 @@ fn external_addr_mgr_lookup_delegates_to_host_without_duplicate_map() {
     let dev_short = 0x4444u16;
     let dev_ieee = 0x0015_8D00_0000_4444u64;
 
+    // Open Permit-Join so incoming Device_annce binds the new device (S11-1).
+    ncp.feed_znp_bytes(
+        &zigbee_znp::ZdoMgmtPermitJoinReq {
+            addr_mode: 0x0F,
+            dst_addr: 0xFFFC,
+            duration: 60,
+            tc_significance: 0x01,
+        }
+        .to_frame()
+        .encode(),
+        40_000,
+    );
+    let _ = ncp.drain_znp_tx();
+    let _ = ncp.drain_spinel_tx();
+
     // Simulate incoming encrypted ZDO Device_annce (0x0013) from 0x4444.
     let annce = DeviceAnnce {
         tsn: 1,

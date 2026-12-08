@@ -763,6 +763,7 @@ impl ZigbeeHost {
         if !aps.security {
             return Err(HostError::ApsZcl(ApsZclError::SecurityNotEnabled));
         }
+        self.clear_pending_tunnel_retry(aps_originator_ieee);
         if req.key_type == REQUEST_KEY_TYPE_TC_LINK_KEY {
             if use_initial_join_key && !self.install_code_keys.contains_key(&aps_originator_ieee) {
                 if self.join_uses_install_code_key
@@ -893,6 +894,7 @@ impl ZigbeeHost {
         // and `aps.security == true`; the payload itself authenticates key
         // possession via HMAC-AES-MMO(TCLK, 0x03).
         let verify = VerifyKeyCommand::parse(cmd_payload)?;
+        self.clear_pending_tunnel_retry(aps_originator_ieee);
         if verify.src_ieee != aps_originator_ieee {
             self.record_tclk_diag(
                 DIAG_VERIFY_KEY_FAIL,

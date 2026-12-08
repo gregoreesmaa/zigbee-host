@@ -932,7 +932,7 @@ fn a2_zdo_server_handlers_addr_req_match_desc_lqi_rtg_and_parent_annce() {
         .iter()
         .find(|e| e.network_addr == unknown_ieee_router)
         .expect("unknown_ieee_router present in LQI");
-    assert_eq!(unk.extended_addr, unknown_ieee_sender);
+    assert_eq!(unk.extended_addr, u64::MAX);
 
     // A2 #6: Simple_Desc_req returns NOT_ACTIVE for ep 242 (valid range, inactive) and INVALID_EP for ep 241.
     let (_, tx_242) = send_zdo(

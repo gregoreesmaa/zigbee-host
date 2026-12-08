@@ -800,6 +800,7 @@ fn r4_s11_5_update_device_left_protects_direct_children_and_tclk() {
 #[test]
 fn r4_d3_rreq_cost_tuple_malformed_sr_and_net_status_ieee() {
     let mut host = new_host();
+    host.permit_join(60, 0);
     let r_asym_short = 0x5601u16;
     let r_asym_ieee = 0x0015_8D00_5601_0001u64;
     // Link Status from r_asym advertising outgoing_cost=0 for coordinator -> tuple is (0, in_cost).

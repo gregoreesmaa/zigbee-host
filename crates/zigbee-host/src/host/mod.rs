@@ -538,6 +538,10 @@ pub(in crate::host) const TCLK_CMD_RETRY_INTERVAL_US: u64 = 800_000;
 pub(in crate::host) const TCLK_CMD_MAX_RETRIES: u8 = 2;
 /// Maximum concurrent pending TCLK command APS retry slots.
 pub(in crate::host) const MAX_PENDING_TCLK_CMD_RETRIES: usize = 4;
+/// Single bounded retry interval for multi-hop `APS Tunnel-Data(Transport-Key)` (700 ms).
+pub(in crate::host) const TUNNEL_DATA_RETRY_INTERVAL_US: u64 = 700_000;
+/// Maximum concurrent pending multi-hop `Tunnel-Data(Transport-Key)` retry slots.
+pub(in crate::host) const MAX_PENDING_TUNNEL_RETRIES: usize = 4;
 /// Post-TCLK-promotion grace window (6 s) during which sleepy/multi-hop `Verify-Key` retries
 /// (e.g. 1.6 s / 3.2 s / 4.8 s) are not dropped as APS duplicates.
 pub(in crate::host) const VERIFY_KEY_RETRY_GRACE_US: u64 = 6_000_000;
@@ -559,6 +563,25 @@ pub(in crate::host) struct PendingTclkCmdRetry {
     pub(in crate::host) aps_bytes: Vec<u8>,
     pub(in crate::host) next_retry_us: u64,
     pub(in crate::host) retries_left: u8,
+}
+
+/// Pending single bounded retry for a multi-hop `APS Tunnel-Data(Transport-Key)` command
+/// (`S12-2`). Stores the outer APS `Tunnel-Data` command payload (already APS-encrypted) so
+/// the 700 ms retry re-wraps it with a fresh NWK header and the latest `source_routes` for
+/// `parent_short`.
+pub(in crate::host) struct PendingTunnelRetry {
+    pub(in crate::host) device_ieee: u64,
+    pub(in crate::host) parent_short: u16,
+    pub(in crate::host) outer_aps_bytes: Vec<u8>,
+    pub(in crate::host) next_retry_us: u64,
+    pub(in crate::host) retries_left: u8,
+    pub(in crate::host) require_pending_join_timeout: bool,
+}
+
+impl Drop for PendingTunnelRetry {
+    fn drop(&mut self) {
+        self.outer_aps_bytes.zeroize();
+    }
 }
 
 /// Flat byte-arena FIFO queue for immediate Spinel TX frames (capped at [`MAX_IMMEDIATE_TX`]).
@@ -846,6 +869,7 @@ pub struct ZigbeeHost {
     tclk_diag_total: u16,
     last_confirm_keys: Vec<(u16, Option<u8>, u64)>,
     pending_tclk_cmd_retries: Vec<PendingTclkCmdRetry>,
+    pending_tunnel_retries: Vec<PendingTunnelRetry>,
     last_device_left_flags: (bool, bool),
 }
 
@@ -991,6 +1015,7 @@ impl ZigbeeHost {
             tclk_diag_total: 0,
             last_confirm_keys: Vec::new(),
             pending_tclk_cmd_retries: Vec::new(),
+            pending_tunnel_retries: Vec::new(),
             last_device_left_flags: (false, false),
         })
     }
@@ -1218,6 +1243,41 @@ impl ZigbeeHost {
             {
                 slot.clear();
             }
+        }
+    }
+
+    /// Schedule a single bounded 700 ms retry for a multi-hop `APS Tunnel-Data(Transport-Key)`
+    /// addressed to `parent_short` for `device_ieee` (`S12-2`), replacing any existing entry for
+    /// `device_ieee` and evicting the oldest entry if already at [`MAX_PENDING_TUNNEL_RETRIES`].
+    pub(in crate::host) fn enqueue_pending_tunnel_retry(
+        &mut self,
+        device_ieee: u64,
+        parent_short: u16,
+        outer_aps_bytes: Vec<u8>,
+        require_pending_join_timeout: bool,
+        now_us: u64,
+    ) {
+        self.pending_tunnel_retries
+            .retain(|r| r.device_ieee != device_ieee);
+        if self.pending_tunnel_retries.len() >= MAX_PENDING_TUNNEL_RETRIES {
+            self.pending_tunnel_retries.remove(0);
+        }
+        self.pending_tunnel_retries.push(PendingTunnelRetry {
+            device_ieee,
+            parent_short,
+            outer_aps_bytes,
+            next_retry_us: now_us.saturating_add(TUNNEL_DATA_RETRY_INTERVAL_US),
+            retries_left: 1,
+            require_pending_join_timeout,
+        });
+    }
+
+    /// Clear any pending multi-hop `Tunnel-Data(Transport-Key)` retry for `device_ieee`.
+    #[inline]
+    pub(in crate::host) fn clear_pending_tunnel_retry(&mut self, device_ieee: u64) {
+        if !self.pending_tunnel_retries.is_empty() {
+            self.pending_tunnel_retries
+                .retain(|r| r.device_ieee != device_ieee);
         }
     }
 
@@ -1551,6 +1611,30 @@ impl ZigbeeHost {
                 ck_idx += 1;
             }
         }
+        let mut tr_idx = 0usize;
+        while tr_idx < self.pending_tunnel_retries.len() {
+            if now_us >= self.pending_tunnel_retries[tr_idx].next_retry_us {
+                let entry = self.pending_tunnel_retries.remove(tr_idx);
+                let still_needed = if entry.require_pending_join_timeout {
+                    self.pending_join_timeouts
+                        .get(&entry.device_ieee)
+                        .is_some_and(|p| now_us < p.deadline_us)
+                } else {
+                    true
+                };
+                if still_needed && entry.retries_left > 0 {
+                    if let Ok(frame) = self.build_encrypted_nwk_data_spinel(
+                        entry.parent_short,
+                        true,
+                        &entry.outer_aps_bytes,
+                    ) {
+                        self.push_immediate_tx(frame);
+                    }
+                }
+            } else {
+                tr_idx += 1;
+            }
+        }
         if !self.end_device_children.is_empty() && now_us >= self.next_child_aging_due_us {
             self.tick_child_aging(now_us);
         }
@@ -1875,6 +1959,7 @@ impl ZigbeeHost {
         self.pending_rejoin_sleepy.remove(&device_ieee);
         self.pending_tc_rejoin_fc_reset.remove(&device_ieee);
         self.pending_join_timeouts.remove(&device_ieee);
+        self.clear_pending_tunnel_retry(device_ieee);
         self.clear_aged_out_child(device_ieee);
         self.aged_out_leave_last_us.remove(&device_ieee);
         let removed_rec = self.devices.remove(&device_ieee);

@@ -1122,6 +1122,8 @@ fn r1_a6_2_3_4_update_device_rejoin_purge_dirty_flag_and_error_propagation() {
     )
     .unwrap();
     let _ = host.tick(2_000);
+    // Drain the single bounded 700 ms multi-hop Tunnel-Data retry (S12-2).
+    let _ = host.tick(702_000);
     // Shaper unicast for child_short was purged -> no further unicast emitted at 10s.
     assert!(extract_stream_raw_frames(&host.tick(10_000_000)).is_empty());
     // Same APS counter = 7 with reset NWK FC = 1 must NOT be dropped as DuplicateApsFrame!

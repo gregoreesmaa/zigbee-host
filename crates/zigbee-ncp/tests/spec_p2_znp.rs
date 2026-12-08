@@ -319,6 +319,18 @@ fn spec_p2_zdo_msg_cb_incoming_for_coordinator_handled_requests() {
 #[test]
 fn spec_p2_util_assoc_reports_real_node_relation() {
     let (mut ncp, pan_id, nwk_key) = form_ncp();
+    let _ = send_znp(
+        &mut ncp,
+        &zigbee_znp::ZdoMgmtPermitJoinReq {
+            addr_mode: 0x0F,
+            dst_addr: 0xFFFC,
+            duration: 60,
+            tc_significance: 0x01,
+        }
+        .to_frame(),
+        5_000,
+    );
+    let _ = ncp.drain_spinel_tx();
 
     // 1. Router neighbor (FFD, cap 0x8E) announces -> node_relation = 0x05 (neighbor)
     let router_short = 0x6001u16;

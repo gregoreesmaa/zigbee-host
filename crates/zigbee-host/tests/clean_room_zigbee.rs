@@ -647,6 +647,7 @@ fn cr44_short_to_ieee_rejects_unauthenticated_and_mic_failed_poisoning() {
     let victim_short = 0x2222;
 
     // 1. Legitimate initial frame from real victim binds `victim_short -> DEVICE_IEEE`.
+    host.permit_join(60, 0);
     let init_frame = build_device_encrypted_spinel(
         victim_short,
         true,

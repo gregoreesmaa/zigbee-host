@@ -1863,6 +1863,7 @@ mod tests {
             NwkFrameType::Data,
             &zdo_aps,
         );
+        host.permit_join(60, 0);
         assert!(host.handle_spinel_rx(&annce_rx, 1_000).is_ok());
 
         // 2. Multi-hop frame: MAC src = relay_short (0x2222), NWK aux.source_ieee = relay_ieee,
@@ -2093,6 +2094,8 @@ mod tests {
             NwkFrameType::Data,
             &zdo_aps,
         );
+        host_std.permit_join(60, 0);
+        host_cmp.permit_join(60, 0);
         host_std.handle_spinel_rx(&annce_rx, 1_000).unwrap();
         host_cmp.handle_spinel_rx(&annce_rx, 1_000).unwrap();
 
@@ -4205,7 +4208,9 @@ mod tests {
             NwkFrameType::Data,
             &annce_aps,
         );
+        host.permit_join(60, 1_500);
         host.handle_spinel_rx(&annce_rx, 1_500).unwrap();
+        host.permit_join(0, 1_500);
         assert_eq!(host.short_to_ieee(seen_short), Some(seen_ieee));
 
         let tcr = UpdateDeviceCommand {
@@ -4826,6 +4831,7 @@ mod tests {
             NwkFrameType::Data,
             &victim_aps,
         );
+        host.permit_join(60, 0);
         host.handle_spinel_rx(&victim_frame, 1000).unwrap();
         assert_eq!(host.short_to_ieee(victim_short), Some(victim_ieee));
 
@@ -5257,6 +5263,7 @@ mod tests {
             NwkFrameType::Data,
             &zdo_aps,
         );
+        host.permit_join(60, 0);
         assert_eq!(
             host.handle_spinel_rx(&annce_rx, 100_000).unwrap(),
             HostEvent::DeviceAnnounced(annce)
@@ -5559,6 +5566,7 @@ mod tests {
             NwkFrameType::Data,
             &zdo_aps,
         );
+        host.permit_join(60, uptime);
         assert_eq!(
             host.handle_spinel_rx(&annce_rx, uptime).unwrap(),
             HostEvent::DeviceAnnounced(annce)
@@ -7421,6 +7429,7 @@ mod tests {
             NwkFrameType::Data,
             &aps,
         );
+        host.permit_join(60, 0);
         host.handle_spinel_rx(&rx, 1_000).unwrap();
 
         let ls_payload = build_link_status_cmd(
@@ -8774,6 +8783,7 @@ mod tests {
             NwkFrameType::Data,
             &annce_aps,
         );
+        host.permit_join(60, 0);
         host.handle_spinel_rx(&annce_rx, 1_000).unwrap();
         let _ = host.tick(1_000);
 
@@ -10686,6 +10696,7 @@ mod tests {
             &mut sp_buf,
         )
         .unwrap();
+        host.permit_join(60, 0);
         assert_eq!(
             host.handle_spinel_rx(&sp_buf[..sp_len], 1_000).unwrap(),
             HostEvent::DeviceAnnounced(annce)
@@ -11562,6 +11573,7 @@ mod tests {
         let mut cfg = ZigbeeHostConfig::new(0x1A62, COORD_IEEE, TEST_NWK_KEY, 15);
         cfg.compact_unicast_nonce = true;
         let mut host = ZigbeeHost::new(cfg);
+        host.permit_join(60, 0);
 
         assert!(!host.take_addr_table_dirty());
         assert!(!host.is_established_next_hop(0x4001));
@@ -11857,6 +11869,7 @@ mod tests {
             NwkFrameType::Command,
             &ls_payload,
         );
+        host.permit_join(60, 0);
         host.handle_spinel_rx(&ls_rx, 2_000).unwrap();
         assert!(host.is_established_next_hop(0x2222));
 
@@ -17659,6 +17672,7 @@ mod tests {
 
         // 4. Valid direct-hop request from untracked EndDevice -> admits child1 as sleepy SED
         //    and queues SUCCESS rsp in indirect_tx_queue.
+        host.permit_join(60, 0);
         let rx_ok = build_ed_timeout_rx(0x3001, 0x3001, Some(child1_ieee), child1_ieee, 4, 8, 0);
         host.handle_spinel_rx(&rx_ok, 4_000).unwrap();
         assert!(host.is_sleepy_direct_neighbor(0x3001));

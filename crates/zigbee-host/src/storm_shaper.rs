@@ -2314,7 +2314,10 @@ impl StormShaper {
     ) -> Option<u8> {
         let effective_radius = if radius == 0 { 30 } else { radius };
         let is_zdo = profile_id == PROFILE_ZDO || dst_ep == 0;
-        let can_supersede = !is_zdo && Self::is_coalesceable_actuator_zcl(cluster_id, &payload);
+        let can_supersede = !is_zdo
+            && payload.len() >= 3
+            && (payload[0] & 0x0F) == 0x01
+            && Self::is_coalesceable_actuator_cmd(cluster_id, payload[2]);
         if can_supersede {
             let incoming_cmd_id = payload[2];
             let barrier_start = self.unicast_barrier_start(dst_addr, dst_ep, cluster_id);

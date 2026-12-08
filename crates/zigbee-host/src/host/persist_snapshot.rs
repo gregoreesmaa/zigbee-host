@@ -349,6 +349,7 @@ impl ZigbeeHost {
         self.pending_tclk_keys.clear();
         self.pending_join_timeouts.clear();
         self.pending_tclk_cmd_retries.clear();
+        self.pending_tunnel_retries.clear();
         self.last_confirm_keys.clear();
         for slot in self.aps_frag_slots.iter_mut() {
             slot.clear();
