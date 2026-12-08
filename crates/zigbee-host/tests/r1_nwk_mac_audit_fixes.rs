@@ -622,6 +622,7 @@ fn passive_ack_skips_link_status_mtorr_and_verifies_mic_on_cancel() {
     cfg.passive_ack_retries = 2;
     let mut host = ZigbeeHost::new(cfg);
     // Register router neighbor 0x2222 via Link Status so passive-ACK expects its rebroadcast (D4-1).
+    host.import_backup_device(0x2222, 0x0015_8D00_AAAA_2222, None);
     let ls_rx = build_secured_nwk_rx(
         0x2222,
         0x2222,

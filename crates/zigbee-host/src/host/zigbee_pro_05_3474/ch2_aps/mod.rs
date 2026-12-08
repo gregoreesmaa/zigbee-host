@@ -756,11 +756,20 @@ impl ZigbeeHost {
         aps: &ApsHeader,
         now_us: u64,
     ) {
+        if !self.current_rx_mac_src_ok {
+            return;
+        }
         if aps.ack_request
             && aps.delivery_mode == ApsDeliveryMode::Unicast
             && src_addr != COORDINATOR_SHORT_ADDR
             && src_addr < 0xFFF8
         {
+            if aps.frame_type != ApsFrameType::Command
+                && !self.is_sleepy_reply_target(src_addr, now_us)
+                && self.immediate_tx.len() >= crate::host::MAX_IMMEDIATE_TX.saturating_sub(8)
+            {
+                return;
+            }
             let mut ack_buf = [0u8; 9];
             let ack_len = build_aps_ack_into(aps, &mut ack_buf);
             self.enqueue_aps_ack_raw(src_addr, &ack_buf[..ack_len], now_us);
@@ -775,10 +784,18 @@ impl ZigbeeHost {
         ack_bitfield: u8,
         now_us: u64,
     ) {
+        if !self.current_rx_mac_src_ok {
+            return;
+        }
         if aps.delivery_mode == ApsDeliveryMode::Unicast
             && src_addr != COORDINATOR_SHORT_ADDR
             && src_addr < 0xFFF8
         {
+            if !self.is_sleepy_reply_target(src_addr, now_us)
+                && self.immediate_tx.len() >= crate::host::MAX_IMMEDIATE_TX.saturating_sub(8)
+            {
+                return;
+            }
             let mut ack_buf = [0u8; 11];
             let ack_len = build_aps_frag_ack_into(aps, block_number, ack_bitfield, &mut ack_buf);
             self.enqueue_aps_ack_raw(src_addr, &ack_buf[..ack_len], now_us);

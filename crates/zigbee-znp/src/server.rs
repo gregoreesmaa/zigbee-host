@@ -549,18 +549,31 @@ impl<N: NvStore> ZnpServer<N> {
 
     /// Record or update an IEEE <-> short address mapping for `UTIL_ADDRMGR_EXT_ADDR_LOOKUP`.
     pub fn register_device_addr(&mut self, ieee_addr: [u8; 8], short_addr: u16) {
+        if short_addr == 0x0000 || short_addr >= 0xFFF8 {
+            return;
+        }
         if !self.use_external_addr_mgr {
-            if let Some(old_short) = self
-                .addr_mgr
-                .insert(u64::from_le_bytes(ieee_addr), short_addr)
-            {
+            let ieee_u64 = u64::from_le_bytes(ieee_addr);
+            let mut displaced_other = false;
+            self.addr_mgr.retain(|&k, &mut v| {
+                if k != ieee_u64 && v == short_addr {
+                    displaced_other = true;
+                    false
+                } else {
+                    true
+                }
+            });
+            if displaced_other {
+                self.assoc_relations.remove(&short_addr);
+            }
+            if let Some(old_short) = self.addr_mgr.insert(ieee_u64, short_addr) {
                 if old_short != short_addr && !self.addr_mgr.values().any(|&v| v == old_short) {
                     self.assoc_devices.retain(|&a| a != old_short);
                     self.assoc_relations.remove(&old_short);
                 }
             }
         }
-        if short_addr != 0x0000 && !self.assoc_devices.contains(&short_addr) {
+        if !self.assoc_devices.contains(&short_addr) {
             if self.assoc_devices.len() >= MAX_ASSOC_DEVICES {
                 let evicted = self.assoc_devices.remove(0);
                 self.assoc_relations.remove(&evicted);
@@ -637,102 +650,173 @@ impl<N: NvStore> ZnpServer<N> {
 
         // Populate NV_NIB (0x0021) — 110-byte unaligned Z-Stack 3.x NIB.
         // Preserve restored fields (e.g., nwkUpdateId, nwkManagerAddr) when a full
-        // 110-byte NIB is already present in NV.
+        // 110-byte NIB is already present in NV; fail closed on transient NV read errors.
         let mut nib = NIB_TEMPLATE;
-        if self
-            .nv
-            .get_into(NV_SYS_ID_OSAL, NV_NIB, NV_OSAL_SUB_ID, &mut nib)
-            != Some(nib.len())
-        {
-            nib = NIB_TEMPLATE;
+        let nib_io_err = match self.nv.try_len(NV_SYS_ID_OSAL, NV_NIB, NV_OSAL_SUB_ID) {
+            Err(()) => true,
+            Ok(None) => false,
+            Ok(Some(len)) => {
+                if len == nib.len() {
+                    self.nv
+                        .get_into(NV_SYS_ID_OSAL, NV_NIB, NV_OSAL_SUB_ID, &mut nib)
+                        != Some(nib.len())
+                } else {
+                    false
+                }
+            }
+        };
+        if !nib_io_err {
+            update_unaligned_nib(
+                &mut nib,
+                self.short_addr,
+                self.ieee_addr,
+                pan_id,
+                extended_pan_id,
+                channel,
+                security_level,
+            );
+            self.set_osal_if_changed(NV_NIB, &nib);
         }
-        update_unaligned_nib(
-            &mut nib,
-            self.short_addr,
-            self.ieee_addr,
-            pan_id,
-            extended_pan_id,
-            channel,
-            security_level,
-        );
-        self.set_osal_if_changed(NV_NIB, &nib);
 
         // Populate NV_NWK_ACTIVE_KEY_INFO (0x003A, 17 B) and NV_NWKKEY (0x0082, 21 B),
-        // preserving any existing keySeqNum from NV_NWK_ACTIVE_KEY_INFO[0] or NV_NWKKEY[0].
-        let mut seq_buf = [0u8; 1];
-        let key_seq_num = if self
-            .nv
-            .get_into(
-                NV_SYS_ID_OSAL,
-                NV_NWK_ACTIVE_KEY_INFO,
-                NV_OSAL_SUB_ID,
-                &mut seq_buf,
-            )
-            .is_some_and(|n| n >= 1)
-            || self
+        // preserving any existing keySeqNum from NV_NWK_ACTIVE_KEY_INFO[0] or NV_NWKKEY[0],
+        // and failing closed on any transient NV read error.
+        let (precfg_key, precfg_io_err) =
+            match self
                 .nv
-                .get_into(NV_SYS_ID_OSAL, NV_NWKKEY, NV_OSAL_SUB_ID, &mut seq_buf)
-                .is_some_and(|n| n >= 1)
-        {
-            seq_buf[0]
-        } else {
-            0x00
+                .try_len(NV_SYS_ID_OSAL, NV_PRECFGKEY, NV_OSAL_SUB_ID)
+            {
+                Err(()) => (None, true),
+                Ok(None) => (None, false),
+                Ok(Some(_)) => {
+                    let mut key_buf = Zeroizing::new([0u8; 16]);
+                    match self.nv.get_into(
+                        NV_SYS_ID_OSAL,
+                        NV_PRECFGKEY,
+                        NV_OSAL_SUB_ID,
+                        &mut key_buf[..],
+                    ) {
+                        Some(16) if *key_buf != [0u8; 16] => (Some(key_buf), false),
+                        Some(_) => (None, false),
+                        None => (None, true),
+                    }
+                }
+            };
+        let (active_info_seq, active_info_key, active_info_io_err) = match self.nv.try_len(
+            NV_SYS_ID_OSAL,
+            NV_NWK_ACTIVE_KEY_INFO,
+            NV_OSAL_SUB_ID,
+        ) {
+            Err(()) => (None, None, true),
+            Ok(None) => (None, None, false),
+            Ok(Some(_)) => {
+                let mut active_buf = Zeroizing::new([0u8; 17]);
+                match self.nv.get_into(
+                    NV_SYS_ID_OSAL,
+                    NV_NWK_ACTIVE_KEY_INFO,
+                    NV_OSAL_SUB_ID,
+                    &mut active_buf[..],
+                ) {
+                    Some(n) => {
+                        let seq = (n >= 1).then_some(active_buf[0]);
+                        let key = if n >= 17 && active_buf[1..17] != [0u8; 16] {
+                            let mut k = Zeroizing::new([0u8; 16]);
+                            k.copy_from_slice(&active_buf[1..17]);
+                            Some(k)
+                        } else {
+                            None
+                        };
+                        (seq, key, false)
+                    }
+                    None => (None, None, true),
+                }
+            }
         };
-        let active_key = self
-            .read_configured_network_key()
+        let (nwk_key_seq, nwk_key_fc, nwk_key_io_err) =
+            match self.nv.try_len(NV_SYS_ID_OSAL, NV_NWKKEY, NV_OSAL_SUB_ID) {
+                Err(()) => (None, 0u32, true),
+                Ok(None) => (None, 0u32, false),
+                Ok(Some(_)) => {
+                    let mut nwk_key_read_buf = Zeroizing::new([0u8; 21]);
+                    match self.nv.get_into(
+                        NV_SYS_ID_OSAL,
+                        NV_NWKKEY,
+                        NV_OSAL_SUB_ID,
+                        &mut nwk_key_read_buf[..],
+                    ) {
+                        Some(n) => {
+                            let seq = (n >= 1).then_some(nwk_key_read_buf[0]);
+                            let fc = if n >= 21 {
+                                u32::from_le_bytes([
+                                    nwk_key_read_buf[17],
+                                    nwk_key_read_buf[18],
+                                    nwk_key_read_buf[19],
+                                    nwk_key_read_buf[20],
+                                ])
+                            } else {
+                                0
+                            };
+                            (seq, fc, false)
+                        }
+                        None => (None, 0u32, true),
+                    }
+                }
+            };
+        let (sec_mat_fc, sec_mat_io_err) = match self.nv.try_len(
+            NV_SYS_ID_ZSTACK,
+            EX_NWK_SEC_MATERIAL_TABLE,
+            0,
+        ) {
+            Err(()) => (0u32, true),
+            Ok(None) => (0u32, false),
+            Ok(Some(_)) => match self
+                .nv
+                .get(NV_SYS_ID_ZSTACK, EX_NWK_SEC_MATERIAL_TABLE, 0)
+            {
+                Some(v) if v.len() >= 4 => (u32::from_le_bytes([v[0], v[1], v[2], v[3]]), false),
+                Some(_) => (0u32, false),
+                None => (0u32, true),
+            },
+        };
+
+        let key_seq_num = active_info_seq.or(nwk_key_seq).unwrap_or(0x00);
+        let active_key = precfg_key
+            .or(active_info_key)
             .unwrap_or_else(|| Zeroizing::new([0u8; 16]));
+        let key_material_io_err = precfg_io_err || active_info_io_err;
+        let active_info_write_ok =
+            !key_material_io_err && (active_info_seq.is_some() || !nwk_key_io_err);
         let mut active_key_info = Zeroizing::new([0u8; 17]);
         active_key_info[0] = key_seq_num;
         active_key_info[1..17].copy_from_slice(&active_key[..]);
-        self.set_osal_if_changed(NV_NWK_ACTIVE_KEY_INFO, &active_key_info[..]);
-        if matches!(
-            self.nv
-                .try_len(NV_SYS_ID_OSAL, NV_NWK_ALTERN_KEY_INFO, NV_OSAL_SUB_ID),
-            Ok(None)
-        ) {
-            self.set_osal_if_changed(NV_NWK_ALTERN_KEY_INFO, &active_key_info[..]);
+        if active_info_write_ok {
+            self.set_osal_if_changed(NV_NWK_ACTIVE_KEY_INFO, &active_key_info[..]);
+            if matches!(
+                self.nv
+                    .try_len(NV_SYS_ID_OSAL, NV_NWK_ALTERN_KEY_INFO, NV_OSAL_SUB_ID),
+                Ok(None)
+            ) {
+                self.set_osal_if_changed(NV_NWK_ALTERN_KEY_INFO, &active_key_info[..]);
+            }
         }
 
-        let existing_fc = self
-            .nv
-            .get(NV_SYS_ID_ZSTACK, EX_NWK_SEC_MATERIAL_TABLE, 0)
-            .and_then(|v| {
-                if v.len() >= 4 {
-                    Some(u32::from_le_bytes([v[0], v[1], v[2], v[3]]))
-                } else {
-                    None
-                }
-            })
-            .unwrap_or(0);
-        let mut nwk_key_read_buf = Zeroizing::new([0u8; 21]);
-        let nwk_key_fc = match self.nv.get_into(
-            NV_SYS_ID_OSAL,
-            NV_NWKKEY,
-            NV_OSAL_SUB_ID,
-            &mut nwk_key_read_buf[..],
-        ) {
-            Some(n) if n >= 21 => u32::from_le_bytes([
-                nwk_key_read_buf[17],
-                nwk_key_read_buf[18],
-                nwk_key_read_buf[19],
-                nwk_key_read_buf[20],
-            ]),
-            _ => 0,
-        };
-        let existing_fc = existing_fc.max(nwk_key_fc);
-
-        let mut nwk_key = Zeroizing::new([0u8; 21]);
-        nwk_key[0] = key_seq_num;
-        nwk_key[1..17].copy_from_slice(&active_key[..]);
-        nwk_key[17..21].copy_from_slice(&existing_fc.to_le_bytes());
-        self.set_osal_if_changed(NV_NWKKEY, &nwk_key[..]);
+        let existing_fc = sec_mat_fc.max(nwk_key_fc);
+        if !key_material_io_err && !nwk_key_io_err && !sec_mat_io_err {
+            let mut nwk_key = Zeroizing::new([0u8; 21]);
+            nwk_key[0] = key_seq_num;
+            nwk_key[1..17].copy_from_slice(&active_key[..]);
+            nwk_key[17..21].copy_from_slice(&existing_fc.to_le_bytes());
+            self.set_osal_if_changed(NV_NWKKEY, &nwk_key[..]);
+        }
 
         // Populate EX_NWK_SEC_MATERIAL_TABLE (sys_id=1, item_id=7, sub_id=0, 12 B):
         // FrameCounter (u32 LE) + extendedPanID (8 B).
-        let mut sec_mat = [0u8; 12];
-        sec_mat[0..4].copy_from_slice(&existing_fc.to_le_bytes());
-        sec_mat[4..12].copy_from_slice(&extended_pan_id);
-        self.set_nv_if_changed(NV_SYS_ID_ZSTACK, EX_NWK_SEC_MATERIAL_TABLE, 0, &sec_mat);
+        if !sec_mat_io_err && !nwk_key_io_err {
+            let mut sec_mat = [0u8; 12];
+            sec_mat[0..4].copy_from_slice(&existing_fc.to_le_bytes());
+            sec_mat[4..12].copy_from_slice(&extended_pan_id);
+            self.set_nv_if_changed(NV_SYS_ID_ZSTACK, EX_NWK_SEC_MATERIAL_TABLE, 0, &sec_mat);
+        }
 
         vec![
             ZdoStateChangeInd {

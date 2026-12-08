@@ -346,6 +346,7 @@ fn spec_p2_nwk_broadcast_passive_ack_retries_and_cancel() {
     cfg.passive_ack_retries = NWK_MAX_BROADCAST_RETRIES;
     let mut host = ZigbeeHost::new(cfg);
     let register_router = |h: &mut ZigbeeHost| {
+        h.import_backup_device(0x3333, 0x0015_8D00_0000_3333, None);
         let ls_hdr = NwkHeader {
             frame_ctrl: NwkFrameControl::command_secured(),
             dst_addr: 0xFFFC,

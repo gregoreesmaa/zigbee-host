@@ -617,17 +617,65 @@ fn incoming_zcl_route_record_tx_power_soft_reset_and_disconnect() {
     assert_eq!(decoded_in.cluster_id, CLUSTER_ON_OFF);
     assert_eq!(decoded_in.data, vec![0x18, 0x05, 0x0B, 0x01, 0x00]);
 
-    // Incoming NWK Route Record -> ZDO_SRC_RTG_IND
+    // Incoming NWK Route Record -> ZDO_SRC_RTG_IND (relays: [0x1000, 0x2000], forwarded by 0x2000)
+    if let Some(h) = ncp.host_mut() {
+        h.import_backup_device(0x2222, DEVICE_IEEE, None);
+        h.import_backup_device(0x1000, 0x0015_8D00_0000_1000, None);
+        h.import_backup_device(0x2000, 0x0015_8D00_0000_2000, None);
+    }
     let rr_payload = [NWK_CMD_ROUTE_RECORD, 2, 0x00, 0x10, 0x00, 0x20];
-    let rx_rr = build_encrypted_device_spinel(
-        pan_id,
-        0x2222,
-        DEVICE_IEEE,
-        &TEST_NWK_KEY,
-        2,
-        NwkFrameType::Command,
-        &rr_payload,
-    );
+    let rr_hdr = NwkHeader {
+        frame_ctrl: NwkFrameControl::command_secured(),
+        dst_addr: 0x0000,
+        src_addr: 0x2222,
+        radius: 5,
+        seq_num: 2,
+        dst_ieee: None,
+        src_ieee: None,
+        multicast_ctrl: None,
+        source_route: None,
+    };
+    let rr_aux = NwkAuxSecHeader::network_key(2, 0x0015_8D00_0000_2000, 0);
+    let rr_nwk = encrypt_nwk_frame(&rr_hdr, &rr_aux, &rr_payload, &TEST_NWK_KEY).unwrap();
+    let mut rr_psdu = [0u8; MAX_PSDU_LEN];
+    let rr_psdu_len = build_frame(
+        &FrameBuilder {
+            fcf: FrameControl {
+                frame_type: FrameType::Data,
+                security_enabled: false,
+                frame_pending: false,
+                ack_request: true,
+                pan_id_compression: true,
+                seq_num_suppression: false,
+                ie_present: false,
+                dst_addr_mode: AddrMode::Short,
+                frame_version: FrameVersion::Ieee2003,
+                src_addr_mode: AddrMode::Short,
+            },
+            seq_num: Some(2),
+            dst_pan_id: Some(pan_id),
+            dst_addr: Addr::Short(0x0000),
+            src_pan_id: None,
+            src_addr: Addr::Short(0x2000),
+            aux_security: None,
+            header_ies: &[],
+            payload: &rr_nwk,
+        },
+        &mut rr_psdu,
+    )
+    .unwrap();
+    let rx_rr = {
+        let sp = SpinelFrame {
+            header: SpinelHeader::new(Iid::Zigbee, 0),
+            cmd: SpinelCmd::PropValueIs,
+            prop: Some(SpinelProp::StreamRaw),
+            payload: &rr_psdu[..rr_psdu_len],
+        };
+        let mut out = vec![0u8; rr_psdu_len + 16];
+        let n = encode_spinel_frame(&sp, &mut out).unwrap();
+        out.truncate(n);
+        out
+    };
     ncp.feed_spinel_frame(&rx_rr, 110_000).unwrap();
     let rr_znp = decode_znp_frames(&ncp.drain_znp_tx());
     let rtg = rr_znp

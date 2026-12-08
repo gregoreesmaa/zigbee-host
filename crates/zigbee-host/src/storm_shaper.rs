@@ -1327,6 +1327,13 @@ impl StormShaper {
                 {
                     return true;
                 }
+                if cluster_id == CLUSTER_ON_OFF
+                    && matches!(u.cluster_id, CLUSTER_LEVEL_CONTROL | CLUSTER_COLOR_CONTROL)
+                    && u.payload.len() >= 3
+                    && (u.payload[0] & 0x03) == 0x01
+                {
+                    return true;
+                }
                 u.payload.len() >= 3
                     && (u.payload[0] & 0x0F) == 0x01
                     && match u.cluster_id {
@@ -1451,11 +1458,16 @@ impl StormShaper {
             } else if is_mutating_onoff_level {
                 all_blocked = true;
                 break;
-            } else if !is_coalesceable && cbit != 0 {
-                if (cbit & ((1 << 0) | (1 << 1))) != 0 {
-                    blocked_clusters |= (1 << 0) | (1 << 1);
-                } else {
-                    blocked_clusters |= cbit;
+            } else {
+                if !is_coalesceable && cbit != 0 {
+                    if (cbit & ((1 << 0) | (1 << 1))) != 0 {
+                        blocked_clusters |= (1 << 0) | (1 << 1);
+                    } else {
+                        blocked_clusters |= cbit;
+                    }
+                }
+                if (cbit & ((1 << 1) | (1 << 2))) != 0 {
+                    blocked_clusters |= 1 << 0;
                 }
             }
         }
@@ -1557,12 +1569,6 @@ impl StormShaper {
         if self.pending_verifications.len() != before {
             self.refresh_verification_wakeup();
         }
-    }
-
-    fn cancel_on_off_unicasts_matching(&mut self, short_addr: u16, cmd_pred: impl Fn(u8) -> bool) {
-        self.cancel_actuator_unicasts_for_cluster(short_addr, CLUSTER_ON_OFF, |tx| {
-            cmd_pred(tx.payload[2])
-        });
     }
 
     fn cancel_group_verifications_if(
@@ -1851,40 +1857,81 @@ impl StormShaper {
             }
             self.invalidate_state_for_level_with_on_off(short_addr, &cmd);
             if is_level_with_on_off {
-                if cmd.payload[0] > 0 {
+                let is_on = cmd.payload[0] > 0;
+                if is_on {
                     if self.pending_on_off.remove_if_off(short_addr) {
                         self.stats.deduped_commands += 1;
                     }
-                    self.cancel_on_off_unicasts_matching(short_addr, |c| matches!(c, 0x00 | 0x40));
                 } else {
                     self.pending_on_off.remove(short_addr);
-                    self.cancel_on_off_unicasts_matching(short_addr, |c| c == 0x01);
                 }
+                Self::cancel_actuator_unicasts_multi_in(
+                    &mut self.unicast_queue,
+                    &mut self.in_flight,
+                    &mut self.next_in_flight_timeout_us,
+                    &mut self.canceled_aps_confirms,
+                    short_addr,
+                    |tx| {
+                        (tx.cluster_id == CLUSTER_ON_OFF
+                            && if is_on {
+                                matches!(tx.payload[2], 0x00 | 0x40)
+                            } else {
+                                tx.payload[2] == 0x01
+                            })
+                            || (tx.cluster_id == CLUSTER_LEVEL_CONTROL
+                                && Self::zcl_cmd_supersedes(
+                                    CLUSTER_LEVEL_CONTROL,
+                                    cmd.cmd_id,
+                                    tx.payload[2],
+                                ))
+                    },
+                );
             }
             let zcl = self.encode_coalesced_zcl(&cmd);
             return self.enqueue_unicast(short_addr, 1, src_ep, cmd.cluster_id, PROFILE_HA, zcl);
         }
         self.invalidate_state_for_level_with_on_off(short_addr, &cmd);
-        if cmd.cluster_id == CLUSTER_LEVEL_CONTROL
+        let is_level_with_on_off = cmd.cluster_id == CLUSTER_LEVEL_CONTROL
             && cmd.cmd_id == ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF
-            && cmd.payload_len >= 1
-        {
-            if cmd.payload[0] > 0 {
+            && cmd.payload_len >= 1;
+        if is_level_with_on_off {
+            let is_on = cmd.payload[0] > 0;
+            if is_on {
                 if self.pending_on_off.remove_if_off(short_addr) {
                     self.stats.deduped_commands += 1;
                 }
-                self.cancel_on_off_unicasts_matching(short_addr, |c| matches!(c, 0x00 | 0x40));
             } else {
                 self.pending_on_off.remove(short_addr);
-                self.cancel_on_off_unicasts_matching(short_addr, |c| c == 0x01);
             }
+            Self::cancel_actuator_unicasts_multi_in(
+                &mut self.unicast_queue,
+                &mut self.in_flight,
+                &mut self.next_in_flight_timeout_us,
+                &mut self.canceled_aps_confirms,
+                short_addr,
+                |tx| {
+                    (tx.cluster_id == CLUSTER_ON_OFF
+                        && if is_on {
+                            matches!(tx.payload[2], 0x00 | 0x40)
+                        } else {
+                            tx.payload[2] == 0x01
+                        })
+                        || (tx.cluster_id == CLUSTER_LEVEL_CONTROL
+                            && Self::zcl_cmd_supersedes(
+                                CLUSTER_LEVEL_CONTROL,
+                                cmd.cmd_id,
+                                tx.payload[2],
+                            ))
+                },
+            );
+        } else {
+            // Supersede any stale in-flight or queued unicast for the same (short_addr, ep=1, cluster)
+            // whose command axis is superseded by `cmd` (preserving orthogonal Hue vs Saturation),
+            // respecting per-endpoint ordering barriers.
+            self.cancel_actuator_unicasts_for_cluster(short_addr, cmd.cluster_id, |tx| {
+                Self::zcl_cmd_supersedes(cmd.cluster_id, cmd.cmd_id, tx.payload[2])
+            });
         }
-        // Supersede any stale in-flight or queued unicast for the same (short_addr, ep=1, cluster)
-        // whose command axis is superseded by `cmd` (preserving orthogonal Hue vs Saturation),
-        // respecting per-endpoint ordering barriers.
-        self.cancel_actuator_unicasts_for_cluster(short_addr, cmd.cluster_id, |tx| {
-            Self::zcl_cmd_supersedes(cmd.cluster_id, cmd.cmd_id, tx.payload[2])
-        });
         if self.coalesce_window_start_us.is_none() {
             self.coalesce_window_start_us = Some(now_us);
         }

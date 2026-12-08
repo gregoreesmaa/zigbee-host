@@ -3509,7 +3509,7 @@ mod tests {
         assert_eq!(host.device_link_key(child_ieee), unique_tclk);
 
         // Seed source route and incoming frame counter for child_ieee so we can verify DeviceLeft purges all of them.
-        let rr_payload = [NWK_CMD_ROUTE_RECORD, 1, 0x22, 0x22];
+        let rr_payload = [NWK_CMD_ROUTE_RECORD, 0];
         let rr_rx = wrap_device_spinel_data(
             0x1A62,
             child_short,
@@ -3520,6 +3520,7 @@ mod tests {
             &rr_payload,
         );
         host.handle_spinel_rx(&rr_rx, 1_000).unwrap();
+        host.seed_source_route(child_short, &[router_short], 1_000);
         assert!(host.source_routes().get(child_short).is_some());
         assert_eq!(host.export_incoming_frame_counters(), vec![(child_ieee, 5)]);
 
@@ -4007,6 +4008,7 @@ mod tests {
 
         let cfg = ZigbeeHostConfig::new(0x1A62, COORD_IEEE, TEST_NWK_KEY, 15);
         let mut host = ZigbeeHost::new(cfg);
+        host.import_backup_device(0x3333, DEVICE_IEEE, None);
         host.neighbors_mut().upsert(NeighborEntry {
             short_addr: 0x3333,
             ext_addr: Some(DEVICE_IEEE),
@@ -4063,18 +4065,7 @@ mod tests {
         .enumerate()
         {
             let target = 0x5000 + (i as u16);
-            let rr_payload = [NWK_CMD_ROUTE_RECORD, 1, 0x33, 0x33];
-            let rr_rx = wrap_device_spinel_data(
-                0x1A62,
-                target,
-                0x0015_8D00_5000_0000 + (i as u64),
-                &TEST_NWK_KEY,
-                1,
-                NwkFrameType::Command,
-                &rr_payload,
-            );
-            host.handle_spinel_rx(&rr_rx, 2_000 + (i as u64) * 100)
-                .unwrap();
+            host.seed_source_route(target, &[0x3333], 2_000 + (i as u64) * 100);
             assert!(host.source_routes().get(target).is_some());
 
             let ns_cmd = build_network_status_cmd(&NetworkStatusCmd {
@@ -6961,17 +6952,7 @@ mod tests {
         );
         host.handle_spinel_rx(&ls_rx, 1_600).unwrap();
 
-        let rr = [NWK_CMD_ROUTE_RECORD, 1, 0x22, 0x22];
-        let rr_rx = wrap_device_spinel_data(
-            0x1A62,
-            old_short,
-            dev_ieee,
-            &TEST_NWK_KEY,
-            2,
-            NwkFrameType::Command,
-            &rr,
-        );
-        host.handle_spinel_rx(&rr_rx, 1_700).unwrap();
+        host.seed_source_route(old_short, &[0x2222], 1_700);
 
         assert!(host.neighbors().get(old_short).is_some());
         assert!(host.source_routes().get(old_short).is_some());
@@ -7334,17 +7315,7 @@ mod tests {
         );
         host.handle_spinel_rx(&ls_rx, 1_100).unwrap();
 
-        let rr_payload = [NWK_CMD_ROUTE_RECORD, 1, 0x99, 0x99];
-        let rr_rx = wrap_device_spinel_data(
-            0x1A62,
-            shared_short,
-            old_ieee,
-            &TEST_NWK_KEY,
-            3,
-            NwkFrameType::Command,
-            &rr_payload,
-        );
-        host.handle_spinel_rx(&rr_rx, 1_200).unwrap();
+        host.seed_source_route(shared_short, &[0x9999], 1_200);
 
         host.enqueue_indirect_tx(old_ieee, vec![0xAA; 16]);
         let _ = host.tick(1_300);
@@ -7451,17 +7422,7 @@ mod tests {
         );
         host.handle_spinel_rx(&ls_rx, 1_100).unwrap();
 
-        let rr_payload = [NWK_CMD_ROUTE_RECORD, 1, 0x33, 0x33];
-        let rr_rx = wrap_device_spinel_data(
-            0x1A62,
-            shared_short,
-            new_ieee,
-            &TEST_NWK_KEY,
-            3,
-            NwkFrameType::Command,
-            &rr_payload,
-        );
-        host.handle_spinel_rx(&rr_rx, 1_200).unwrap();
+        host.seed_source_route(shared_short, &[0x3333], 1_200);
 
         // Delayed DeviceLeft arrives for old_ieee carrying stale shared_short.
         host.handle_update_device(
@@ -7553,17 +7514,7 @@ mod tests {
         );
         host.handle_spinel_rx(&ls_rx, 1_000).unwrap();
 
-        let rr_payload = [NWK_CMD_ROUTE_RECORD, 1, 0x88, 0x88];
-        let rr_rx = wrap_device_spinel_data(
-            0x1A62,
-            rfd_short,
-            rfd_ieee,
-            &TEST_NWK_KEY,
-            2,
-            NwkFrameType::Command,
-            &rr_payload,
-        );
-        host.handle_spinel_rx(&rr_rx, 1_100).unwrap();
+        host.seed_source_route(rfd_short, &[0x8888], 1_100);
 
         assert!(host.neighbors().get(rfd_short).is_some());
         assert!(host.source_routes().get(rfd_short).is_some());
@@ -8286,17 +8237,7 @@ mod tests {
         // Queue an indirect TX frame + source route for the child before it roams.
         host.enqueue_indirect_tx_at(child_ieee, vec![0xAA, 0xBB], 1_600);
         let _ = host.tick(1_600);
-        let rr_payload = [NWK_CMD_ROUTE_RECORD, 1, 0x44, 0x44];
-        let rr_rx = wrap_device_spinel_data(
-            0x1A62,
-            old_child_short,
-            child_ieee,
-            &TEST_NWK_KEY,
-            1,
-            NwkFrameType::Command,
-            &rr_payload,
-        );
-        host.handle_spinel_rx(&rr_rx, 1_700).unwrap();
+        host.seed_source_route(old_child_short, &[0x4444], 1_700);
         assert!(host.source_routes().get(old_child_short).is_some());
 
         // Close permit-join to confirm StandardSecuredRejoin still updates topology with permit-join closed.
@@ -10776,23 +10717,64 @@ mod tests {
         assert!(cache.get(0x5555).is_none());
 
         // 6. Coordinator ZDO Mgmt_Rtg_req (0x0032 -> 0x8032) auto-response
-        // Seed an explicit Route Record for remote_short via relay_short (broadcast Device_annce
-        // no longer seeds fallback source routes).
+        // Seed an explicit Route Record for remote_short forwarded by relay_short.
+        host.import_backup_device(remote_short, remote_ieee, None);
+        host.import_backup_device(relay_short, relay_ieee, None);
         let rr_cmd = [
             NWK_CMD_ROUTE_RECORD,
             1,
             relay_short.to_le_bytes()[0],
             relay_short.to_le_bytes()[1],
         ];
-        let rr_rx = wrap_device_spinel_data(
-            0x1A62,
-            remote_short,
-            remote_ieee,
-            &TEST_NWK_KEY,
-            2,
-            NwkFrameType::Command,
-            &rr_cmd,
-        );
+        let rr_hdr = NwkHeader {
+            frame_ctrl: NwkFrameControl::command_secured(),
+            dst_addr: COORDINATOR_SHORT_ADDR,
+            src_addr: remote_short,
+            radius: 5,
+            seq_num: 2,
+            dst_ieee: None,
+            src_ieee: None,
+            multicast_ctrl: None,
+            source_route: None,
+        };
+        let rr_aux = NwkAuxSecHeader::network_key(4, relay_ieee, 0);
+        let rr_nwk = encrypt_nwk_frame(&rr_hdr, &rr_aux, &rr_cmd, &TEST_NWK_KEY).unwrap();
+        let mut rr_psdu = [0u8; MAX_PSDU_LEN];
+        let rr_psdu_len = build_frame(
+            &FrameBuilder {
+                fcf: FrameControl {
+                    frame_type: FrameType::Data,
+                    security_enabled: false,
+                    frame_pending: false,
+                    ack_request: true,
+                    pan_id_compression: true,
+                    seq_num_suppression: false,
+                    ie_present: false,
+                    dst_addr_mode: AddrMode::Short,
+                    frame_version: FrameVersion::Ieee2003,
+                    src_addr_mode: AddrMode::Short,
+                },
+                seq_num: Some(2),
+                dst_pan_id: Some(0x1A62),
+                dst_addr: Addr::Short(COORDINATOR_SHORT_ADDR),
+                src_pan_id: None,
+                src_addr: Addr::Short(relay_short),
+                aux_security: None,
+                header_ies: &[],
+                payload: &rr_nwk,
+            },
+            &mut rr_psdu,
+        )
+        .unwrap();
+        let rr_sp = SpinelFrame {
+            header: SpinelHeader::new(Iid::Zigbee, 0),
+            cmd: SpinelCmd::PropValueIs,
+            prop: Some(SpinelProp::StreamRaw),
+            payload: &rr_psdu[..rr_psdu_len],
+        };
+        let mut rr_rx = vec![0u8; rr_psdu_len + 16];
+        let rr_sp_len = encode_spinel_frame(&rr_sp, &mut rr_rx).unwrap();
+        rr_rx.truncate(rr_sp_len);
         host.handle_spinel_rx(&rr_rx, 3_500).unwrap();
         let mut rtg_aps =
             ApsHeader::zdo(ApsDeliveryMode::Unicast, ZDO_MGMT_RTG_REQ, 9, false).encode();
@@ -10802,7 +10784,7 @@ mod tests {
             relay_short,
             relay_ieee,
             &TEST_NWK_KEY,
-            4,
+            5,
             NwkFrameType::Data,
             &rtg_aps,
         );
@@ -10951,6 +10933,7 @@ mod tests {
             NwkFrameType::Command,
             &ls_cmd,
         );
+        host.import_backup_device(0x2001, 0x0015_8D00_0000_2001, None);
         let ls_psdu = decode_spinel_frame(&ls_spinel).unwrap().payload;
         let (ev, meta) = host
             .handle_mac_psdu_rx_with_meta(ls_psdu, Some(130), 2_000)
@@ -14318,6 +14301,7 @@ mod tests {
         let mut host = ZigbeeHost::new(ZigbeeHostConfig::new(0x1A62, COORD_IEEE, TEST_NWK_KEY, 15));
         let r_short = 0x2007u16;
         let r_ieee = 0x0015_8D00_4407_0001u64;
+        host.import_backup_device(r_short, r_ieee, None);
 
         // 1. Link Status listing coordinator 0x0000 sets outgoing_cost = 2.
         let ls1 = build_link_status_cmd(
@@ -15583,17 +15567,7 @@ mod tests {
         );
 
         // Case B: No incoming source_route; coordinator looks up cached source route for dst_short.
-        let rr_cmd = [NWK_CMD_ROUTE_RECORD, 2, 0x01, 0x30, 0x02, 0x30];
-        let rr_rx = wrap_device_spinel_data(
-            0x1A62,
-            dst_short,
-            0x0015_8D00_6400_0009,
-            &TEST_NWK_KEY,
-            1,
-            NwkFrameType::Command,
-            &rr_cmd,
-        );
-        host.handle_spinel_rx(&rr_rx, 2_000).unwrap();
+        host.seed_source_route(dst_short, &[0x3001, 0x3002], 2_000);
 
         let nwk_hdr_b = NwkHeader {
             frame_ctrl: NwkFrameControl {
@@ -16994,17 +16968,8 @@ mod tests {
         let dst_ieee = 0x0015_8D00_8004_0009u64;
 
         // Install source route for dst_short via [0x2101, 0x2102].
-        let rr_cmd = [NWK_CMD_ROUTE_RECORD, 2, 0x01, 0x21, 0x02, 0x21];
-        let rr_rx = wrap_device_spinel_data(
-            0x1A62,
-            dst_short,
-            dst_ieee,
-            &TEST_NWK_KEY,
-            1,
-            NwkFrameType::Command,
-            &rr_cmd,
-        );
-        host.handle_spinel_rx(&rr_rx, 1_000).unwrap();
+        let _ = dst_ieee;
+        host.seed_source_route(dst_short, &[0x2101, 0x2102], 1_000);
 
         // Incoming unicast with discover_route = Enable forwarded via cached source route.
         let nwk_hdr = NwkHeader {
@@ -18322,23 +18287,8 @@ mod tests {
         let child_short = 0x2302u16;
         let child_ieee = 0x0015_8D00_1003_0002u64;
 
-        // Parent's stale source route goes through child_short (seeded via Route Record).
-        let rr_payload = [
-            NWK_CMD_ROUTE_RECORD,
-            1,
-            child_short.to_le_bytes()[0],
-            child_short.to_le_bytes()[1],
-        ];
-        let rr_rx = wrap_device_spinel_data(
-            0x1A62,
-            parent_short,
-            0x0015_8D00_1003_0001u64,
-            &TEST_NWK_KEY,
-            1,
-            NwkFrameType::Command,
-            &rr_payload,
-        );
-        host.handle_spinel_rx(&rr_rx, 1_000).unwrap();
+        // Parent's stale source route goes through child_short.
+        host.seed_source_route(parent_short, &[child_short], 1_000);
         assert_eq!(
             host.source_routes().get_relays(parent_short),
             Some(&[child_short][..])
@@ -18966,6 +18916,7 @@ mod tests {
         let mut cfg2 = ZigbeeHostConfig::new(0x1A62, COORD_IEEE, TEST_NWK_KEY, 15);
         cfg2.max_end_device_children = 4;
         let mut host2 = ZigbeeHost::new(cfg2);
+        host2.import_backup_device(sed1_short, sed1_ieee, None);
         host2.handle_spinel_rx(&ls_rx, 1_000).unwrap();
         assert_eq!(
             host2.neighbors().get(sed1_short).map(|n| n.device_type),

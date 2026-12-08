@@ -1081,8 +1081,9 @@ fn coordinator_zdo_auto_responses_nwk_ieee_power_simple_and_mgmt_lqi_clamp() {
     assert_eq!(simple_bad.nwk_addr_of_interest, COORD_SHORT);
     assert!(simple_bad.descriptor.is_none());
 
-    // 4.5 Mgmt_Lqi_req (0x0031): 260 router announcements cap NeighborTable at MAX_NEIGHBORS (256),
-    // evicting the 4 oldest routers (0x1000..=0x1003), clamped to 0xFF, paginated in 2-entry slices
+    // 4.5 Mgmt_Lqi_req (0x0031): 128 bound router announcements populate NeighborTable (the 132
+    // spoofed Link Status frames reusing helper_router_ieee are rejected by EE11-2), paginated in
+    // 2-entry slices starting at 0x1000.
     let lqi_page0 = MgmtLqiRsp::parse(&send_zdo(
         ZDO_MGMT_LQI_REQ,
         17,
@@ -1092,11 +1093,11 @@ fn coordinator_zdo_auto_responses_nwk_ieee_power_simple_and_mgmt_lqi_clamp() {
     .expect("Mgmt_Lqi_rsp page 0");
     assert_eq!(lqi_page0.tsn, 17);
     assert_eq!(lqi_page0.status, ZDO_STATUS_SUCCESS);
-    assert_eq!(lqi_page0.neighbor_table_entries, u8::MAX);
+    assert_eq!(lqi_page0.neighbor_table_entries, 128);
     assert_eq!(lqi_page0.start_index, 0);
     assert_eq!(lqi_page0.entries.len(), MGMT_LQI_MAX_ENTRIES_PER_RSP);
-    assert_eq!(lqi_page0.entries[0].network_addr, 0x1004);
-    assert_eq!(lqi_page0.entries[1].network_addr, 0x1005);
+    assert_eq!(lqi_page0.entries[0].network_addr, 0x1000);
+    assert_eq!(lqi_page0.entries[1].network_addr, 0x1001);
 
     let lqi_page1 = MgmtLqiRsp::parse(&send_zdo(
         ZDO_MGMT_LQI_REQ,
@@ -1105,11 +1106,11 @@ fn coordinator_zdo_auto_responses_nwk_ieee_power_simple_and_mgmt_lqi_clamp() {
         &build_mgmt_lqi_req(18, 2),
     ))
     .expect("Mgmt_Lqi_rsp page 1");
-    assert_eq!(lqi_page1.neighbor_table_entries, u8::MAX);
+    assert_eq!(lqi_page1.neighbor_table_entries, 128);
     assert_eq!(lqi_page1.start_index, 2);
     assert_eq!(lqi_page1.entries.len(), MGMT_LQI_MAX_ENTRIES_PER_RSP);
-    assert_eq!(lqi_page1.entries[0].network_addr, 0x1006);
-    assert_eq!(lqi_page1.entries[1].network_addr, 0x1007);
+    assert_eq!(lqi_page1.entries[0].network_addr, 0x1002);
+    assert_eq!(lqi_page1.entries[1].network_addr, 0x1003);
 
     let simple_oob = SimpleDescRsp::parse(&send_zdo(
         ZDO_SIMPLE_DESC_REQ,

@@ -412,7 +412,7 @@ impl NvStore for FfiNvStore {
         } else {
             // Fallback: probe via `get` if `len` was not supplied.
             let Some(get_fn) = self.vtable.get else {
-                return Ok(None);
+                return Err(());
             };
             let mut buf = vec![0u8; DEFAULT_NV_READ_CAP];
             // SAFETY: Caller guarantees `vtable.get` and `vtable.ctx` are valid,
@@ -797,5 +797,27 @@ mod tests {
             })
         };
         assert_eq!(store_get.try_len(0x00, 0x0090, 0), Err(()));
+
+        // EE8-4: Both `len` and `get` absent (with non-fallback vtable) must fail closed with `Err(())`, not `Ok(None)`.
+        unsafe extern "C" fn noop_set(
+            _ctx: *mut c_void,
+            _sys_id: u8,
+            _item_id: u16,
+            _sub_id: u16,
+            _data: *const u8,
+            _len: usize,
+        ) -> i32 {
+            0
+        }
+        let store_none = unsafe {
+            FfiNvStore::new(ZigbeeNcpNvVtable {
+                ctx: core::ptr::null_mut(),
+                get: None,
+                set: Some(noop_set),
+                del: None,
+                len: None,
+            })
+        };
+        assert_eq!(store_none.try_len(0x00, 0x0090, 0), Err(()));
     }
 }

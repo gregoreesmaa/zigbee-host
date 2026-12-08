@@ -14,7 +14,7 @@ use zigbee_host::aps_zcl::{
     build_simple_desc_req, build_zcl_on_off, parse_aps_ack, parse_parent_annce_header,
     ApsExtendedHeader, OnOffCmd, ZclHeader, ZDO_DEVICE_ANNCE,
 };
-use zigbee_host::nwk_layer::{build_link_status_cmd, NWK_CMD_ROUTE_RECORD};
+use zigbee_host::nwk_layer::build_link_status_cmd;
 use zigbee_host::{
     build_mgmt_lqi_req, build_mgmt_rtg_req, build_zigbee_nonce, decrypt_nwk_frame,
     encrypt_nwk_frame, AddrRsp, ApsDeliveryMode, ApsFrameType, ApsHeader, ApsZclError, BroadcastTx,
@@ -751,7 +751,8 @@ fn a2_zdo_server_handlers_addr_req_match_desc_lqi_rtg_and_parent_annce() {
     });
     host.restore_snapshot(&snap);
 
-    // Announce router_short via Device_annce (FFD) so it's in neighbors with known IEEE.
+    // Bind router_short and send Link Status from it so it's in neighbors with known IEEE.
+    host.import_backup_device(router_short, router_ieee, None);
     let mut r_annce =
         ApsHeader::zdo(ApsDeliveryMode::Broadcast, ZDO_DEVICE_ANNCE, 1, false).encode();
     r_annce.extend_from_slice(
@@ -766,8 +767,8 @@ fn a2_zdo_server_handlers_addr_req_match_desc_lqi_rtg_and_parent_annce() {
     let rx_r = build_device_nwk_data_spinel(router_short, router_ieee, 0xFFFD, 1, &r_annce);
     host.handle_spinel_rx(&rx_r, 500).unwrap();
 
-    // Send a Link Status from unknown_ieee_router without binding short_to_ieee so its neighbor
-    // entry has ext_addr = None (tests A2 #5: Mgmt_Lqi_rsp unknown IEEE -> u64::MAX).
+    // EE11-2: Unbound Link Status sender is rejected; seed unknown_ieee_router via
+    // import_backup_device + Link Status and verify Mgmt_Lqi_rsp returns its IEEE.
     let ls_cmd = build_link_status_cmd(&[], true, true);
     let rx_ls = build_device_nwk_spinel(
         unknown_ieee_router,
@@ -778,14 +779,14 @@ fn a2_zdo_server_handlers_addr_req_match_desc_lqi_rtg_and_parent_annce() {
         &ls_cmd,
     );
     host.handle_spinel_rx(&rx_ls, 600).unwrap();
+    assert!(
+        host.neighbors().get(unknown_ieee_router).is_none(),
+        "EE11-2: unbound Link Status sender must not populate neighbor table"
+    );
 
-    // Send 2 NWK Route Record commands to populate SourceRouteCache (tests A2 #10).
-    let rr1 = [NWK_CMD_ROUTE_RECORD, 1, 0x02, 0x50];
-    let rx_rr1 = build_device_nwk_spinel(0x6001, 0x0015_8D00_6001_0001, COORD_SHORT, 1, true, &rr1);
-    host.handle_spinel_rx(&rx_rr1, 700).unwrap();
-    let rr2 = [NWK_CMD_ROUTE_RECORD, 2, 0x02, 0x50, 0x03, 0x50];
-    let rx_rr2 = build_device_nwk_spinel(0x6002, 0x0015_8D00_6002_0002, COORD_SHORT, 1, true, &rr2);
-    host.handle_spinel_rx(&rx_rr2, 800).unwrap();
+    // Seed 2 SourceRouteCache entries (tests A2 #10 Mgmt_Rtg_rsp).
+    host.seed_source_route(0x6001, &[0x5002], 700);
+    host.seed_source_route(0x6002, &[0x5002, 0x5003], 800);
     let _ = host.tick(900);
 
     let mut fc = 1u32;
@@ -928,11 +929,11 @@ fn a2_zdo_server_handlers_addr_req_match_desc_lqi_rtg_and_parent_annce() {
     let (_, _, body2) = decode_outgoing_aps(&tx_lqi2[0]);
     let lqi_p1 = MgmtLqiRsp::parse(&body2).unwrap();
     let all_lqi: Vec<_> = lqi_p0.entries.into_iter().chain(lqi_p1.entries).collect();
-    let unk = all_lqi
+    let r_entry = all_lqi
         .iter()
-        .find(|e| e.network_addr == unknown_ieee_router)
-        .expect("unknown_ieee_router present in LQI");
-    assert_eq!(unk.extended_addr, u64::MAX);
+        .find(|e| e.network_addr == router_short)
+        .expect("router_short present in LQI");
+    assert_eq!(r_entry.extended_addr, router_ieee);
 
     // A2 #6: Simple_Desc_req returns NOT_ACTIVE for ep 242 (valid range, inactive) and INVALID_EP for ep 241.
     let (_, tx_242) = send_zdo(
@@ -1045,6 +1046,6 @@ fn a2_zdo_server_handlers_addr_req_match_desc_lqi_rtg_and_parent_annce() {
     let (_, aps, body) = decode_outgoing_aps(&tx_rtg[0]);
     assert_eq!(aps.cluster_id, Some(ZDO_MGMT_RTG_RSP));
     let rtg = MgmtRtgRsp::parse(&body).unwrap();
-    assert_eq!(rtg.routing_table_entries, 4);
-    assert_eq!(rtg.entries.len(), 4);
+    assert_eq!(rtg.routing_table_entries, 2);
+    assert_eq!(rtg.entries.len(), 2);
 }

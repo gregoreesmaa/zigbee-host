@@ -327,16 +327,41 @@ impl ZigbeeHost {
     pub(in crate::host) fn handle_nwk_route_record_rx(
         &mut self,
         src_addr: u16,
+        mac_src: Addr,
+        auth_src_ieee: u64,
         nwk_src_ieee: Option<u64>,
         nwk_payload: &[u8],
         now_us: u64,
     ) -> Result<(), HostError> {
+        let Addr::Short(mac_hop) = mac_src else {
+            return Ok(());
+        };
+        if self.short_to_ieee.get(&mac_hop) != Some(&auth_src_ieee) {
+            return Ok(());
+        }
         if nwk_src_ieee.is_some_and(|e| self.short_to_ieee.get(&src_addr).is_some_and(|&b| b != e))
         {
             return Ok(());
         }
         let mut relays = [0u16; MAX_SOURCE_ROUTE_HOPS];
         let count = parse_route_record_cmd_into(nwk_payload, &mut relays)?;
+        let last_hop_matches = if count == 0 {
+            src_addr == mac_hop
+        } else {
+            relays[count - 1] == mac_hop
+        };
+        if !last_hop_matches {
+            return Ok(());
+        }
+        let permit_open = self.is_permit_join_open(now_us);
+        if !permit_open
+            && (!self.short_to_ieee.contains_key(&src_addr)
+                || !relays[..count]
+                    .iter()
+                    .all(|r| self.short_to_ieee.contains_key(r)))
+        {
+            return Ok(());
+        }
         if src_addr != COORDINATOR_SHORT_ADDR
             && src_addr < 0xFFF8
             && relays[..count]
@@ -452,14 +477,25 @@ impl ZigbeeHost {
         &mut self,
         nwk_header: &NwkHeader,
         mac_src: Addr,
+        auth_src_ieee: u64,
         nwk_payload: &[u8],
         now_us: u64,
     ) -> Result<(), HostError> {
         let reply = parse_route_reply_cmd(nwk_payload)?;
+        let Addr::Short(mac_hop) = mac_src else {
+            return Ok(());
+        };
+        if self.short_to_ieee.get(&mac_hop) != Some(&auth_src_ieee) {
+            return Ok(());
+        }
+        let permit_open = self.is_permit_join_open(now_us);
         if reply.originator_addr == COORDINATOR_SHORT_ADDR
             && reply.responder_addr != COORDINATOR_SHORT_ADDR
             && reply.responder_addr < 0xFFF8
         {
+            if !permit_open && !self.short_to_ieee.contains_key(&reply.responder_addr) {
+                return Ok(());
+            }
             if let Some(sr) = nwk_header.source_route.as_ref() {
                 let mut relays = [0u16; MAX_SOURCE_ROUTE_HOPS];
                 let mut count = 0usize;
@@ -471,24 +507,23 @@ impl ZigbeeHost {
                         || hop >= 0xFFF8
                         || hop == reply.responder_addr
                         || relays[..count].contains(&hop)
+                        || (!permit_open && !self.short_to_ieee.contains_key(&hop))
                     {
                         return Ok(());
                     }
                     relays[count] = hop;
                     count += 1;
                 }
-                if let Addr::Short(mac_hop) = mac_src {
-                    if mac_hop != COORDINATOR_SHORT_ADDR
-                        && mac_hop < 0xFFF8
-                        && mac_hop != reply.responder_addr
-                        && !relays[..count].contains(&mac_hop)
-                    {
-                        if count >= MAX_SOURCE_ROUTE_HOPS {
-                            return Ok(());
-                        }
-                        relays[count] = mac_hop;
-                        count += 1;
+                if mac_hop != COORDINATOR_SHORT_ADDR
+                    && mac_hop < 0xFFF8
+                    && mac_hop != reply.responder_addr
+                    && !relays[..count].contains(&mac_hop)
+                {
+                    if count >= MAX_SOURCE_ROUTE_HOPS {
+                        return Ok(());
                     }
+                    relays[count] = mac_hop;
+                    count += 1;
                 }
                 if count > 0 {
                     self.source_routes
@@ -499,14 +534,12 @@ impl ZigbeeHost {
                 .get_relays(reply.responder_addr)
                 .is_none()
             {
-                if let Addr::Short(mac_hop) = mac_src {
-                    if mac_hop != COORDINATOR_SHORT_ADDR
-                        && mac_hop < 0xFFF8
-                        && mac_hop != reply.responder_addr
-                    {
-                        self.source_routes
-                            .insert_slice(reply.responder_addr, &[mac_hop], now_us);
-                    }
+                if mac_hop != COORDINATOR_SHORT_ADDR
+                    && mac_hop < 0xFFF8
+                    && mac_hop != reply.responder_addr
+                {
+                    self.source_routes
+                        .insert_slice(reply.responder_addr, &[mac_hop], now_us);
                 }
             }
         }
@@ -657,10 +690,12 @@ impl ZigbeeHost {
     }
 
     /// Handle incoming NWK `Link Status` (`0x08`) per `05-3474-23` §3.4.8.
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::host) fn handle_nwk_link_status_rx(
         &mut self,
         src_addr: u16,
         mac_src: Addr,
+        auth_src_ieee: u64,
         nwk_payload: &[u8],
         rx_lqi: Option<u8>,
         incoming_cost: u8,
@@ -672,6 +707,8 @@ impl ZigbeeHost {
         if mac_src == Addr::Short(src_addr)
             && src_addr != COORDINATOR_SHORT_ADDR
             && src_addr < 0xFFF8
+            && self.short_to_ieee.get(&src_addr) == Some(&auth_src_ieee)
+            && self.ieee_to_short(auth_src_ieee) == Some(src_addr)
         {
             if self.neighbors.get(src_addr).is_none() {
                 self.upsert_neighbor(NeighborEntry {

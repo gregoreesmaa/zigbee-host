@@ -287,6 +287,7 @@ fn s11_3_b5_5_passive_ack_rejects_self_echo_and_wrong_key_seq() {
     let mut cfg = ZigbeeHostConfig::new(PAN_ID, COORD_IEEE, NWK_KEY, CHANNEL);
     cfg.passive_ack_retries = 2;
     let mut host = ZigbeeHost::new(cfg);
+    host.import_backup_device(0x2222, 0x0015_8D00_BB02_2222, None);
     let ls_rx = build_secured_nwk_rx_with_key_seq(
         Addr::Short(0x2222),
         0x2222,
@@ -501,6 +502,12 @@ fn s11_6_s11_7_rotate_key_validation_and_aps_expected_key_type() {
 fn b4_1_2_3_route_reply_reverse_no_clobber_intermediaries_and_lqi_table() {
     let cfg = ZigbeeHostConfig::new(PAN_ID, COORD_IEEE, NWK_KEY, CHANNEL);
     let mut host = ZigbeeHost::new(cfg);
+    host.import_backup_device(0x3001, 0x0015_8D00_3001_0001, None);
+    host.import_backup_device(0x3002, 0x0015_8D00_3002_0002, None);
+    host.import_backup_device(0x3003, 0x0015_8D00_3003_0003, None);
+    host.import_backup_device(0x4001, 0x0015_8D00_4001_0001, None);
+    host.import_backup_device(0x4002, 0x0015_8D00_4002_0002, None);
+    host.import_backup_device(0x4003, 0x0015_8D00_4003_0003, None);
 
     // B4 #2: Route Record [0x3002, 0x3001] from 0x3003 seeds intermediary 0x3002 -> [0x3001]
     // and clears stale route for 0x3001.
@@ -609,6 +616,7 @@ fn b4_1_2_3_route_reply_reverse_no_clobber_intermediaries_and_lqi_table() {
     for (idx, &(lqi, expected_cost)) in cases.iter().enumerate() {
         let r_short = 0x5100 + idx as u16;
         let r_ieee = 0x0015_8D00_5100_0000 + idx as u64;
+        host.import_backup_device(r_short, r_ieee, None);
         let ls_sp = build_secured_nwk_rx_with_key_seq(
             Addr::Short(r_short),
             r_short,

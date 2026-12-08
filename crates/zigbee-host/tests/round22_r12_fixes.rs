@@ -16,7 +16,7 @@ use zigbee_host::aps_zcl::{
 };
 use zigbee_host::nwk::{
     build_rejoin_request_cmd, build_zigbee_nonce, RejoinRequestCmd, ZigbeeKeyType,
-    NWK_BROADCAST_RX_ON_IDLE, NWK_CMD_ROUTE_RECORD,
+    NWK_BROADCAST_RX_ON_IDLE,
 };
 use zigbee_host::{
     decrypt_gp_frame_into, decrypt_nwk_frame, encrypt_gp_frame_into, encrypt_nwk_frame,
@@ -542,26 +542,14 @@ fn s12_1_pending_rejoin_sleepy_routes_indirectly_and_skips_stale_source_route() 
     let new_tclk = [0xBBu8; 16];
 
     host.import_backup_device(sed_short, sed_ieee, Some(old_tclk));
-    // Seed a stale multi-hop source route through router 0x2000 via NWK Route Record.
-    let rr_payload = [NWK_CMD_ROUTE_RECORD, 1, 0x00, 0x20];
-    let rr_rx = build_secured_nwk_rx(
-        Addr::Short(0x2000),
-        Addr::Short(COORD_SHORT),
-        sed_short,
-        COORD_SHORT,
-        sed_ieee,
-        Some(sed_ieee),
-        NwkFrameType::Command,
-        1,
-        1,
-        &rr_payload,
-    );
-    host.handle_spinel_rx(&rr_rx, 500_000).unwrap();
-    assert!(host.source_routes().get(sed_short).is_some());
+    let router_short = 0x2000u16;
+    let router_ieee = 0x0015_8D00_1212_2000u64;
+    host.import_backup_device(router_short, router_ieee, Some([0x22u8; 16]));
 
     // 1. Direct factory-reset SED MAC Association Request with RFD sleepy cap (0x80) while
-    //    Permit-Join is open arms `pending_rejoin_sleepy` even when a stale source route exists
-    //    (preserving R11 S12-1 while R13 S11-1 blocks closed-PJ / source-routed unsecured Rejoin spoofs).
+    //    Permit-Join is open (and NO active multi-hop source route) arms `pending_rejoin_sleepy`.
+    //    (When an active source route exists, EE11-1 defers arming `pending_rejoin_sleepy` until
+    //    authenticated 1-hop Request-Key so spoofed MAC Assoc cannot blackhole multi-hop devices.)
     host.permit_join(60, 1_000_000);
     let assoc_rx = build_mac_assoc_request(sed_ieee, 0x80, 1);
     let ev = host.handle_spinel_rx(&assoc_rx, 1_000_000).unwrap();
@@ -578,6 +566,10 @@ fn s12_1_pending_rejoin_sleepy_routes_indirectly_and_skips_stale_source_route() 
         !host.is_sleepy_reply_target(sed_short, 32_000_000),
         "pending_rejoin_sleepy must expire after 30s TTL"
     );
+    // Seed a stale multi-hop source route through router 0x2000 so we verify
+    // `should_skip_source_route` skips it while `pending_rejoin_sleepy` is active.
+    host.seed_source_route(sed_short, &[router_short], 1_050_000);
+    assert!(host.source_routes().get(sed_short).is_some());
 
     // Drain the 2 indirect frames (Rejoin Response + Transport-Key(NWK)) via polls.
     let _ = host.tick(1_000_000);

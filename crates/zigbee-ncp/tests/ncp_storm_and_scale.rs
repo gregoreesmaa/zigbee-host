@@ -478,6 +478,9 @@ fn fifty_router_link_status_scale_is_valid_bounded_and_sorted() {
         let short_addr = 0x1001 + scrambled;
         let ieee_addr = 0x0015_8D00_0001_0000 + u64::from(short_addr);
         router_addrs.push(short_addr);
+        ncp.host_mut()
+            .expect("host active")
+            .import_backup_device(short_addr, ieee_addr, None);
 
         // 1. Encrypted ZDO Device_annce (FFD router capability 0x8E) registers the router.
         let annce = DeviceAnnce {
@@ -625,6 +628,17 @@ fn sustained_mixed_spinel_rx_and_znp_tx_churn_200_iterations() {
 
     // Track per-device NWK frame counters for 8 simulated peers so replay protection passes.
     let mut peer_fc = [0u32; 8];
+    let mut relay_fc = 0u32;
+    let relay_short = 0x1000u16;
+    let relay_ieee = 0x0015_8D00_0001_1000u64;
+    if let Some(h) = ncp.host_mut() {
+        h.import_backup_device(relay_short, relay_ieee, None);
+        for peer_idx in 0..8usize {
+            let peer_short = 0x4001u16 + (peer_idx as u16);
+            let peer_ieee = 0x0015_8D00_0002_0000 + u64::from(peer_short);
+            h.import_backup_device(peer_short, peer_ieee, None);
+        }
+    }
 
     for iter in 0..200usize {
         now_us += 25_000; // 25 ms per iteration (5 seconds total simulated time)
@@ -690,18 +704,59 @@ fn sustained_mixed_spinel_rx_and_znp_tx_churn_200_iterations() {
                 )
             }
             1 => {
+                // 1-hop Route Record for bound peer forwarded by bound relay 0x1000.
+                relay_fc += 1;
                 let rr = [NWK_CMD_ROUTE_RECORD, 1, 0x00, 0x10];
-                build_encrypted_device_spinel(
-                    pan_id,
-                    peer_short,
-                    peer_ieee,
-                    0x0000,
-                    seq,
-                    seq,
-                    fc,
-                    NwkFrameType::Command,
-                    &rr,
+                let nwk_hdr = NwkHeader {
+                    frame_ctrl: NwkFrameControl::command_secured(),
+                    dst_addr: 0x0000,
+                    src_addr: peer_short,
+                    radius: 5,
+                    seq_num: seq,
+                    dst_ieee: None,
+                    src_ieee: None,
+                    multicast_ctrl: None,
+                    source_route: None,
+                };
+                let aux = NwkAuxSecHeader::network_key(relay_fc, relay_ieee, 0);
+                let nwk_enc = encrypt_nwk_frame(&nwk_hdr, &aux, &rr, &TEST_NWK_KEY).unwrap();
+                let mut psdu = [0u8; MAX_PSDU_LEN];
+                let psdu_len = build_frame(
+                    &FrameBuilder {
+                        fcf: FrameControl {
+                            frame_type: FrameType::Data,
+                            security_enabled: false,
+                            frame_pending: false,
+                            ack_request: true,
+                            pan_id_compression: true,
+                            seq_num_suppression: false,
+                            ie_present: false,
+                            dst_addr_mode: AddrMode::Short,
+                            frame_version: FrameVersion::Ieee2003,
+                            src_addr_mode: AddrMode::Short,
+                        },
+                        seq_num: Some(seq),
+                        dst_pan_id: Some(pan_id),
+                        dst_addr: Addr::Short(0x0000),
+                        src_pan_id: None,
+                        src_addr: Addr::Short(relay_short),
+                        aux_security: None,
+                        header_ies: &[],
+                        payload: &nwk_enc,
+                    },
+                    &mut psdu,
                 )
+                .unwrap();
+                let sp = SpinelFrame {
+                    header: SpinelHeader::new(Iid::Zigbee, 0),
+                    cmd: SpinelCmd::PropValueIs,
+                    prop: Some(SpinelProp::StreamRaw),
+                    payload: &psdu[..psdu_len],
+                };
+                let mut out = vec![0u8; psdu_len + 16];
+                let n = encode_spinel_frame(&sp, &mut out).unwrap();
+                out.truncate(n);
+                out
             }
             2 => {
                 let ls = build_link_status_cmd(

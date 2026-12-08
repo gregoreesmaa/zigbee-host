@@ -34,6 +34,7 @@ pub(in crate::host) const MAX_INCOMING_BTT_PER_SRC: usize = 6;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct IncomingBttEntry {
     src_addr: u16,
+    auth_src_ieee: u64,
     seq_num: u8,
     inserted_at_us: u64,
 }
@@ -56,7 +57,13 @@ impl IncomingBtt {
     ///
     /// Returns `true` if this is a brand-new broadcast transaction, or `false` if it is a
     /// duplicate within `BTT_WINDOW_US` (9 s) or if the BTT is full (`05-3474-23` §3.6.6 p. 394).
-    pub(in crate::host) fn record(&mut self, src_addr: u16, seq_num: u8, now_us: u64) -> bool {
+    pub(in crate::host) fn record(
+        &mut self,
+        src_addr: u16,
+        auth_src_ieee: u64,
+        seq_num: u8,
+        now_us: u64,
+    ) -> bool {
         self.entries
             .retain(|e| now_us.saturating_sub(e.inserted_at_us) < BTT_WINDOW_US);
         if self
@@ -71,11 +78,20 @@ impl IncomingBtt {
             .iter()
             .filter(|e| e.src_addr == src_addr)
             .count();
-        if src_count >= MAX_INCOMING_BTT_PER_SRC || self.entries.len() >= MAX_INCOMING_BTT_ENTRIES {
+        let ieee_count = self
+            .entries
+            .iter()
+            .filter(|e| e.auth_src_ieee == auth_src_ieee)
+            .count();
+        if src_count >= MAX_INCOMING_BTT_PER_SRC
+            || ieee_count >= MAX_INCOMING_BTT_PER_SRC
+            || self.entries.len() >= MAX_INCOMING_BTT_ENTRIES
+        {
             return false;
         }
         self.entries.push(IncomingBttEntry {
             src_addr,
+            auth_src_ieee,
             seq_num,
             inserted_at_us: now_us,
         });
@@ -157,7 +173,7 @@ impl ZigbeeHost {
             if let Some(&child_ieee) = self.short_to_ieee.get(&child_short) {
                 if let Ok(frame) = self.wrap_mac_data_spinel(child_short, true, encrypted_nwk_bytes)
                 {
-                    self.enqueue_indirect_spinel_for_ieee(child_ieee, frame, now_us);
+                    self.enqueue_indirect_broadcast_spinel_for_ieee(child_ieee, frame, now_us);
                 }
             }
         }
@@ -232,13 +248,16 @@ impl ZigbeeHost {
         &mut self,
         nwk_header: &NwkHeader,
         mac_src: Addr,
+        auth_src_ieee: u64,
         nwk_payload: &[u8],
         now_us: u64,
     ) -> Result<bool, HostError> {
-        if !self
-            .incoming_btt
-            .record(nwk_header.src_addr, nwk_header.seq_num, now_us)
-        {
+        if !self.incoming_btt.record(
+            nwk_header.src_addr,
+            auth_src_ieee,
+            nwk_header.seq_num,
+            now_us,
+        ) {
             return Ok(false);
         }
         if nwk_header.radius > 1 {

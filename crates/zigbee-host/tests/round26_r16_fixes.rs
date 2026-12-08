@@ -391,6 +391,9 @@ fn r16_p6_1_parent_annce_rsp_splits_under_12_hop_source_route() {
     }
     let first_hop = relays[11];
     let first_hop_ieee = 0x0015_8D00_200C_0001u64;
+    for &r in &relays[..11] {
+        host.import_backup_device(r, 0x0015_8D00_0000_0000 | u64::from(r), None);
+    }
     host.import_backup_device(first_hop, first_hop_ieee, None);
     let rr_psdu = build_secured_nwk_psdu(
         Addr::Short(first_hop),

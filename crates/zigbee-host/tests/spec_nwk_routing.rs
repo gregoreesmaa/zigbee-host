@@ -1076,15 +1076,25 @@ fn source_route_failover_on_nwk_network_status_and_outbound_routing() {
     let dst_ieee = 0x0015_8D00_6666_0001;
     let router_short = 0x1001;
     let router_ieee = 0x0015_8D00_6666_0002;
+    let router2_ieee = 0x0015_8D00_6666_0003;
+    let router3_ieee = 0x0015_8D00_6666_0004;
+    host.import_backup_device(dst, dst_ieee, None);
+    host.import_backup_device(router_short, router_ieee, None);
+    host.import_backup_device(0x1002, router2_ieee, None);
+    host.import_backup_device(0x1003, router3_ieee, None);
 
     // Seed 3 distinct source routes via encrypted NWK Route Record (0x05) commands.
-    let routes: [&[u16]; 3] = [&[0x1001], &[0x1002, 0x1001], &[0x1003]];
-    for (i, relays) in routes.iter().enumerate() {
+    let routes: [(&[u16], u64); 3] = [
+        (&[0x1001], router_ieee),
+        (&[0x1002, 0x1001], router_ieee),
+        (&[0x1003], router3_ieee),
+    ];
+    for (i, (relays, last_hop_ieee)) in routes.iter().enumerate() {
         let rr = build_route_record_payload(relays);
         let rx = build_secured_nwk_spinel(
             *relays.last().unwrap(),
             dst,
-            dst_ieee,
+            *last_hop_ieee,
             None,
             NwkFrameType::Command,
             (i + 1) as u32,
@@ -1135,7 +1145,7 @@ fn source_route_failover_on_nwk_network_status_and_outbound_routing() {
         router_ieee,
         None,
         NwkFrameType::Command,
-        1,
+        11,
         &ns1,
     );
     assert_eq!(
@@ -1166,7 +1176,7 @@ fn source_route_failover_on_nwk_network_status_and_outbound_routing() {
         router_ieee,
         None,
         NwkFrameType::Command,
-        2,
+        12,
         &ns2,
     );
     host.handle_spinel_rx(&ns2_rx, 1_300_000)
@@ -1190,7 +1200,7 @@ fn source_route_failover_on_nwk_network_status_and_outbound_routing() {
         router_ieee,
         None,
         NwkFrameType::Command,
-        3,
+        13,
         &ns3,
     );
     host.handle_spinel_rx(&ns3_rx, 1_400_000)
@@ -1209,6 +1219,9 @@ fn fallback_source_route_seeding_from_mac_src_short_and_update_device() {
     // (a) Direct 1-hop frame (mac.src_short == nwk.src_addr) must NOT seed a self-loop route.
     let direct_short = 0x2001;
     let direct_ieee = 0x0015_8D00_7777_0001;
+    host.import_backup_device(direct_short, direct_ieee, None);
+    host.import_backup_device(0x2002, 0x0015_8D00_7777_2002, None);
+    host.import_backup_device(0x5678, 0x0015_8D00_7777_0002, None);
     let direct_rx = build_secured_nwk_spinel(
         direct_short,
         direct_short,
@@ -1312,6 +1325,8 @@ fn fallback_source_route_seeding_from_mac_src_short_and_update_device() {
     //     P2 = 0x3002 (whose cached route is [0x3001]) prepends P2 -> [0x3002, 0x3001] for child 0x6002.
     let p2_short = 0x3002;
     let p2_ieee = 0x0015_8D00_7777_0020;
+    host.import_backup_device(p1_short, p1_ieee, None);
+    host.import_backup_device(p2_short, p2_ieee, None);
     let p2_rr = build_route_record_payload(&[p1_short]);
     let p2_rr_rx = build_secured_nwk_spinel(
         p1_short,

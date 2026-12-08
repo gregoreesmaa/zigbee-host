@@ -648,7 +648,7 @@ fn s11_1_unsecured_rejoin_spoof_blocked_and_multihop_self_heals() {
         Addr::Short(COORD_SHORT),
         dev_short,
         COORD_SHORT,
-        dev_ieee,
+        router_ieee,
         None,
         NwkFrameType::Command,
         2,
@@ -665,36 +665,48 @@ fn s11_1_unsecured_rejoin_spoof_blocked_and_multihop_self_heals() {
         "S11-1: device with source route must not arm pending_rejoin_sleepy on unsecured sleepy Rejoin"
     );
 
-    // Part C: Direct MAC Association Request while Permit-Join is open DOES arm `pending_rejoin_sleepy`
-    // (preserving R11 S12-1), AND an authenticated multi-hop NWK frame immediately clears it!
-    // Advance past MAC_TRANSACTION_PERSISTENCE_TIME_US (7.68 s) so the Part A/B denied indirect
-    // TX frames for `dev_ieee` expire and are pruned on re-association (DD1-4).
+    // Part C: EE11-1: Direct MAC Association Request while Permit-Join is open does NOT arm
+    // `pending_rejoin_sleepy` when the verified-TCLK device already has an active multi-hop source
+    // route; for a device WITHOUT a source route, it arms `pending_rejoin_sleepy` and an
+    // authenticated multi-hop NWK frame immediately clears it!
     let t_assoc = t0 + 8_000_000;
     let assoc = build_mac_assoc_req(dev_ieee, 0x80, 4);
     let _ = host.handle_spinel_rx(&assoc, t_assoc).unwrap();
     assert!(
-        host.is_sleepy_reply_target(dev_short, t_assoc),
-        "direct MAC Assoc while PJ open must still arm pending_rejoin_sleepy"
+        !host.is_sleepy_reply_target(dev_short, t_assoc),
+        "EE11-1: spoofed direct MAC Assoc for multi-hop verified-TCLK device must NOT arm pending_rejoin_sleepy"
     );
 
-    // Deliver an authenticated multi-hop NWK-secured frame (MAC src = router_short != dev_short,
+    // For a verified-TCLK device without an active source route, direct MAC Assoc arms
+    // `pending_rejoin_sleepy` and an authenticated multi-hop NWK frame clears it.
+    let dev2_short: u16 = 0x5556;
+    let dev2_ieee: u64 = 0x0015_8D00_0000_5556;
+    host.import_backup_device(dev2_short, dev2_ieee, Some(tclk));
+    let assoc2 = build_mac_assoc_req(dev2_ieee, 0x80, 5);
+    let _ = host.handle_spinel_rx(&assoc2, t_assoc).unwrap();
+    assert!(
+        host.is_sleepy_reply_target(dev2_short, t_assoc),
+        "direct MAC Assoc while PJ open without active source route must arm pending_rejoin_sleepy"
+    );
+
+    // Deliver an authenticated multi-hop NWK-secured frame (MAC src = router_short != dev2_short,
     // NWK dst = COORD_SHORT, strict FC = 11 > 10).
     let zdo_aps = build_zdo_data_aps(ZDO_NODE_DESC_REQ, 1, &[1, 0x00, 0x00]);
     let multihop_rx = build_secured_nwk_rx(
         Addr::Short(router_short),
         Addr::Short(COORD_SHORT),
-        dev_short,
+        dev2_short,
         COORD_SHORT,
-        dev_ieee,
-        None,
+        router_ieee,
+        Some(dev2_ieee),
         NwkFrameType::Data,
-        5,
+        6,
         11,
         &zdo_aps,
     );
     let _ = host.handle_spinel_rx(&multihop_rx, t_assoc + 10_000).unwrap();
     assert!(
-        !host.is_sleepy_reply_target(dev_short, t_assoc + 10_000),
+        !host.is_sleepy_reply_target(dev2_short, t_assoc + 10_000),
         "S11-1: authenticated multi-hop RX must clear pending_rejoin_sleepy so device self-heals"
     );
 }

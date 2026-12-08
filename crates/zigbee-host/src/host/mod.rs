@@ -560,6 +560,10 @@ pub(in crate::host) const MAX_APS_TX_FAILURES: usize = 64;
 pub(in crate::host) const AGED_OUT_LEAVE_COOLDOWN_US: u64 = 30_000_000;
 /// Global rate limit (2/s) for aged-out child poll `NWK Leave` enqueues.
 pub(in crate::host) const AGED_OUT_LEAVE_MAX_PER_SEC: u8 = 2;
+/// Maximum buffered `NWK_BROADCAST_ALL` indirect TX entries per sleepy child.
+pub(in crate::host) const MAX_INDIRECT_BROADCAST_PER_DEVICE: usize = 4;
+/// Global per-second rate limit for best-effort `NWK_STATUS` failure replies from forwarding.
+pub(in crate::host) const NWK_STATUS_MAX_PER_SEC: u8 = 8;
 
 /// Pending bounded APS retry for an unACKed TCLK command (`Transport-Key(TCLK)` or `Confirm-Key`).
 ///
@@ -883,6 +887,9 @@ pub struct ZigbeeHost {
     addr_conflict_last_us: FxHashMap<u64, u64>,
     zdo_reply_window_start_us: u64,
     zdo_reply_window_count: u8,
+    nwk_status_tx_window_start_us: u64,
+    nwk_status_tx_window_count: u8,
+    current_rx_mac_src_ok: bool,
     last_failover_mtorr_us: Option<u64>,
     next_mtorr_due_us: Option<u64>,
     last_tick_us: u64,
@@ -1034,6 +1041,9 @@ impl ZigbeeHost {
             addr_conflict_last_us: FxHashMap::default(),
             zdo_reply_window_start_us: 0,
             zdo_reply_window_count: 0,
+            nwk_status_tx_window_start_us: 0,
+            nwk_status_tx_window_count: 0,
+            current_rx_mac_src_ok: true,
             last_failover_mtorr_us: None,
             next_mtorr_due_us: None,
             last_tick_us: 0,

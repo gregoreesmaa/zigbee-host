@@ -1688,37 +1688,54 @@ impl<N: NvStore> ZigbeeNcp<N> {
         self.coordinator_ieee = coord_ieee;
 
         // Load any persisted CoordinatorSnapshot from internal NV storage (zeroizing raw key bytes).
-        let persisted_snap = self
-            .server
-            .nv()
-            .get(
+        let (persisted_snap, snapshot_io_err) = match self.server.nv().try_len(
+            NV_SYS_ID_INTERNAL,
+            NV_ITEM_HOST_SNAPSHOT,
+            NV_SUB_HOST_SNAPSHOT,
+        ) {
+            Err(()) => (None, true),
+            Ok(None) => (None, false),
+            Ok(Some(_)) => match self.server.nv().get(
                 NV_SYS_ID_INTERNAL,
                 NV_ITEM_HOST_SNAPSHOT,
                 NV_SUB_HOST_SNAPSHOT,
-            )
-            .and_then(|mut raw| {
-                let decoded = decode_snapshot(&raw).ok();
-                raw.zeroize();
-                decoded
-            });
+            ) {
+                Some(mut raw) => {
+                    let decoded = decode_snapshot(&raw).ok();
+                    raw.zeroize();
+                    (decoded, false)
+                }
+                None => (None, true),
+            },
+        };
 
         // Load any persisted hot NWK/APS frame counters from NV_ITEM_HOST_FC.
-        let (fc_nwk, fc_aps) = {
-            let mut fc_buf = [0u8; 8];
-            if self.server.nv().get_into(
-                NV_SYS_ID_INTERNAL,
-                NV_ITEM_HOST_FC,
-                NV_SUB_HOST_FC,
-                &mut fc_buf,
-            ) == Some(8)
-            {
-                (
-                    u32::from_le_bytes([fc_buf[0], fc_buf[1], fc_buf[2], fc_buf[3]]),
-                    u32::from_le_bytes([fc_buf[4], fc_buf[5], fc_buf[6], fc_buf[7]]),
-                )
-            } else {
-                (0, 0)
+        let (fc_nwk, fc_aps, fc_io_err) = match self.server.nv().try_len(
+            NV_SYS_ID_INTERNAL,
+            NV_ITEM_HOST_FC,
+            NV_SUB_HOST_FC,
+        ) {
+            Err(()) => (0, 0, true),
+            Ok(None) => (0, 0, false),
+            Ok(Some(8)) => {
+                let mut fc_buf = [0u8; 8];
+                if self.server.nv().get_into(
+                    NV_SYS_ID_INTERNAL,
+                    NV_ITEM_HOST_FC,
+                    NV_SUB_HOST_FC,
+                    &mut fc_buf,
+                ) == Some(8)
+                {
+                    (
+                        u32::from_le_bytes([fc_buf[0], fc_buf[1], fc_buf[2], fc_buf[3]]),
+                        u32::from_le_bytes([fc_buf[4], fc_buf[5], fc_buf[6], fc_buf[7]]),
+                        false,
+                    )
+                } else {
+                    (0, 0, true)
+                }
             }
+            Ok(Some(_)) => (0, 0, false),
         };
 
         // Also inspect Z-Stack EX_NWK_SEC_MATERIAL_TABLE (sys_id=1, item=7, sub=0)
@@ -1972,7 +1989,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
         // from zigbee-herdsman / zigpy-znp), import paired devices from EX_ADDRMGR
         // (and any per-device APS link keys from EX_TCLK_TABLE / EX_APS_KEY_DATA_TABLE).
         if !restored {
-            if had_persisted_snap {
+            if had_persisted_snap || self.host.is_some() {
                 self.gp_replay = None;
                 self.gp_keys.clear();
                 self.gp_commissioning_until_us = None;
@@ -2256,7 +2273,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
         self.host = Some(host);
         self.boot_mtorr_due_us = Some(now_us.saturating_add(BOOT_MTORR_DELAY_US));
         self.permit_join_was_open = false;
-        if !restored || channel_changed {
+        if (!restored || channel_changed) && !snapshot_io_err {
             self.save_snapshot_now(now_us);
         }
 
@@ -2334,7 +2351,9 @@ impl<N: NvStore> ZigbeeNcp<N> {
 
         // Commit the restored (+1024) or initial frame counters immediately and mirror
         // into EX_NWK_SEC_MATERIAL_TABLE[0..4] after `set_network_formed`.
-        self.persist_host_fc_now(true, now_us);
+        if !fc_io_err {
+            self.persist_host_fc_now(true, now_us);
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -2488,13 +2507,33 @@ impl<N: NvStore> ZigbeeNcp<N> {
             } => {
                 self.emit_zdo_leave_ind(*short_addr, *ieee, *rejoin, now_us);
             }
-            HostEvent::TclkVerified { .. } => {
+            HostEvent::TclkVerified { device_ieee } => {
                 if self
                     .host
                     .as_deref_mut()
                     .is_some_and(ZigbeeHost::take_addr_table_dirty)
                 {
                     self.prune_stale_assoc_and_groups();
+                    if let Some(new_short) =
+                        self.host.as_ref().and_then(|h| h.ieee_to_short(*device_ieee))
+                    {
+                        if !self.server.assoc_devices().contains(&new_short) {
+                            let parent_short = self
+                                .host
+                                .as_ref()
+                                .and_then(|h| {
+                                    h.source_routes()
+                                        .get_relays(new_short)
+                                        .and_then(|r| r.first().copied())
+                                })
+                                .unwrap_or(COORD_SHORT_ADDR);
+                            self.push_zdo_tc_dev_ind(
+                                new_short,
+                                device_ieee.to_le_bytes(),
+                                parent_short,
+                            );
+                        }
+                    }
                     self.save_snapshot_ota(now_us);
                 }
             }
@@ -3228,7 +3267,11 @@ pub(crate) fn register_group_in(
     }
     let entry = group_members.entry(group_id).or_default();
     for m in members {
-        if m != COORD_SHORT_ADDR && m < 0xFFF8 && !entry.contains(&m) {
+        if m != COORD_SHORT_ADDR
+            && m < 0xFFF8
+            && !entry.contains(&m)
+            && !host.as_deref().is_some_and(|h| h.short_to_ieee(m).is_none())
+        {
             entry.push(m);
         }
     }
@@ -3246,6 +3289,12 @@ pub(crate) fn register_group_member_ep_in(
     if member == COORD_SHORT_ADDR || member >= 0xFFF8 {
         return;
     }
+    if host
+        .as_deref()
+        .is_some_and(|h| h.short_to_ieee(member).is_none())
+    {
+        return;
+    }
     if dst_ep == 1 {
         register_group_in(
             group_members,
@@ -3257,6 +3306,10 @@ pub(crate) fn register_group_member_ep_in(
         return;
     }
     if !non_ep1_group_members.contains_key(&group_id) && non_ep1_group_members.len() >= MAX_GROUPS {
+        group_members.remove(&group_id);
+        if let Some(h) = host {
+            h.register_group(group_id, core::iter::empty());
+        }
         return;
     }
     let entry = non_ep1_group_members.entry(group_id).or_default();

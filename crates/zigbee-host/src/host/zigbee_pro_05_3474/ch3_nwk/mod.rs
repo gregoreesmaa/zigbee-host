@@ -487,6 +487,11 @@ impl ZigbeeHost {
             );
         }
 
+        self.current_rx_mac_src_ok = !matches!(
+            mac.prefix.src_addr,
+            Addr::Short(s) if self.short_to_ieee.get(&s).is_some_and(|&e| e != auth_src_ieee)
+        );
+
         if !nwk_header.frame_ctrl.multicast
             && nwk_header.dst_addr != COORDINATOR_SHORT_ADDR
             && nwk_header.dst_addr < 0xFFF8
@@ -499,14 +504,17 @@ impl ZigbeeHost {
             return self.forward_unicast_nwk_frame(
                 &nwk_header,
                 mac.prefix.src_addr,
+                auth_src_ieee,
                 nwk_payload,
                 now_us,
             );
         } else if nwk_header.frame_ctrl.multicast {
-            if !self
-                .incoming_btt
-                .record(nwk_header.src_addr, nwk_header.seq_num, now_us)
-            {
+            if !self.incoming_btt.record(
+                nwk_header.src_addr,
+                auth_src_ieee,
+                nwk_header.seq_num,
+                now_us,
+            ) {
                 return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
             }
         } else if nwk_header.dst_addr >= 0xFFF8 {
@@ -525,6 +533,7 @@ impl ZigbeeHost {
                 && !self.handle_incoming_broadcast(
                     &nwk_header,
                     mac.prefix.src_addr,
+                    auth_src_ieee,
                     nwk_payload,
                     now_us,
                 )?
@@ -615,12 +624,15 @@ impl ZigbeeHost {
                 }
                 // EDGE-CASE: Fallback source-route seeding from mac.src_short on routed
                 // incoming frames when no explicit Route Record has been received yet.
-                // Skip for NWK_CMD_ROUTE_RECORD so we don't pollute the backup route cache
-                // with a 1-hop stub right before inserting the explicit full relay path.
-                let is_route_record = nwk_header.frame_ctrl.frame_type == NwkFrameType::Command
-                    && nwk_payload.first() == Some(&NWK_CMD_ROUTE_RECORD);
+                // Skip for NWK_CMD_ROUTE_RECORD and NWK_CMD_ROUTE_REPLY so we don't pollute
+                // the backup route cache with a 1-hop stub before explicit route validation.
+                let is_route_cmd = nwk_header.frame_ctrl.frame_type == NwkFrameType::Command
+                    && matches!(
+                        nwk_payload.first(),
+                        Some(&NWK_CMD_ROUTE_RECORD | &NWK_CMD_ROUTE_REPLY)
+                    );
                 if !nwk_src_ieee_mismatch
-                    && !is_route_record
+                    && !is_route_cmd
                     && nwk_header.dst_addr == COORDINATOR_SHORT_ADDR
                 {
                     if let Addr::Short(mac_src) = mac.prefix.src_addr {
@@ -649,6 +661,8 @@ impl ZigbeeHost {
                 NWK_CMD_ROUTE_RECORD => {
                     self.handle_nwk_route_record_rx(
                         src_addr,
+                        mac.prefix.src_addr,
+                        auth_src_ieee,
                         nwk_header.src_ieee,
                         nwk_payload,
                         now_us,
@@ -667,6 +681,7 @@ impl ZigbeeHost {
                     self.handle_nwk_route_reply_rx(
                         &nwk_header,
                         mac.prefix.src_addr,
+                        auth_src_ieee,
                         nwk_payload,
                         now_us,
                     )?;
@@ -678,6 +693,7 @@ impl ZigbeeHost {
                     self.handle_nwk_link_status_rx(
                         src_addr,
                         mac.prefix.src_addr,
+                        auth_src_ieee,
                         nwk_payload,
                         rx_lqi,
                         incoming_cost,
@@ -778,6 +794,7 @@ impl ZigbeeHost {
         &mut self,
         nwk_header: &NwkHeader,
         mac_src: Addr,
+        auth_src_ieee: u64,
         nwk_payload: &[u8],
         now_us: u64,
     ) -> Result<(HostEvent, Option<RxApsMeta>), HostError> {
@@ -925,20 +942,34 @@ impl ZigbeeHost {
                 target_addr: Some(nwk_header.dst_addr),
             });
             let mac_dst = match mac_src {
-                Addr::Short(s) => s,
+                Addr::Short(s) => {
+                    if self.short_to_ieee.get(&s).is_some_and(|&e| e != auth_src_ieee) {
+                        return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
+                    }
+                    s
+                }
                 _ => src_addr,
             };
-            if mac_dst != COORDINATOR_SHORT_ADDR && mac_dst < 0xFFF8 {
-                let dst_ieee = self.short_to_ieee.get(&src_addr).copied();
-                if let Ok(frame) = self.build_encrypted_nwk_command_spinel_with_options(
-                    src_addr,
-                    mac_dst,
-                    dst_ieee,
-                    Some(self.config.ext_addr),
-                    30,
-                    &status_bytes,
-                ) {
-                    self.enqueue_reply_spinel(mac_dst, frame, now_us);
+            let has_headroom = self.is_sleepy_reply_target(mac_dst, now_us)
+                || self.immediate_tx.len() < crate::host::MAX_IMMEDIATE_TX.saturating_sub(8);
+            if mac_dst != COORDINATOR_SHORT_ADDR && mac_dst < 0xFFF8 && has_headroom {
+                if now_us.saturating_sub(self.nwk_status_tx_window_start_us) >= 1_000_000 {
+                    self.nwk_status_tx_window_start_us = now_us;
+                    self.nwk_status_tx_window_count = 0;
+                }
+                if self.nwk_status_tx_window_count < crate::host::NWK_STATUS_MAX_PER_SEC {
+                    self.nwk_status_tx_window_count += 1;
+                    let dst_ieee = self.short_to_ieee.get(&src_addr).copied();
+                    if let Ok(frame) = self.build_encrypted_nwk_command_spinel_with_options(
+                        src_addr,
+                        mac_dst,
+                        dst_ieee,
+                        Some(self.config.ext_addr),
+                        30,
+                        &status_bytes,
+                    ) {
+                        self.enqueue_reply_spinel(mac_dst, frame, now_us);
+                    }
                 }
             }
         }
@@ -1827,13 +1858,20 @@ impl ZigbeeHost {
     /// `pending_rejoin_sleepy` entry (S12-1).
     pub(in crate::host) fn should_skip_source_route(&self, nwk_dst: u16) -> bool {
         self.short_to_ieee.get(&nwk_dst).is_some_and(|ieee| {
-            self.pending_join_timeouts.get(ieee).is_some_and(|pjt| {
-                pjt.parent_short == COORDINATOR_SHORT_ADDR
-                    && pjt.device_short == nwk_dst
-                    && self.last_tick_us < pjt.deadline_us
-            }) || self.pending_rejoin_sleepy.get(ieee).is_some_and(|&ts| {
-                self.last_tick_us.saturating_sub(ts) <= PENDING_REJOIN_SLEEPY_TTL_US
-            })
+            let has_verified_tclk = self
+                .devices
+                .get(ieee)
+                .and_then(|r| r.link_key)
+                .is_some();
+            (!has_verified_tclk
+                && self.pending_join_timeouts.get(ieee).is_some_and(|pjt| {
+                    pjt.parent_short == COORDINATOR_SHORT_ADDR
+                        && pjt.device_short == nwk_dst
+                        && self.last_tick_us < pjt.deadline_us
+                }))
+                || self.pending_rejoin_sleepy.get(ieee).is_some_and(|&ts| {
+                    self.last_tick_us.saturating_sub(ts) <= PENDING_REJOIN_SLEEPY_TTL_US
+                })
         })
     }
 

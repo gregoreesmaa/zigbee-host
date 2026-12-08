@@ -132,9 +132,41 @@ impl<N: NvStore> ZigbeeNcp<N> {
             let mut mutated = false;
             if has_key {
                 if let Some(existing) = self.gp_keys.iter_mut().find(|e| e.id == key_id) {
-                    if !bool::from(existing.key.ct_eq(&*key)) {
+                    let rotated = if !bool::from(existing.key.ct_eq(&*key)) {
                         existing.key = key;
                         existing.sec_key_type = sec_key_type;
+                        true
+                    } else if existing.sec_key_type != sec_key_type {
+                        existing.sec_key_type = sec_key_type;
+                        mutated = true;
+                        false
+                    } else {
+                        false
+                    };
+                    if rotated {
+                        if let GpKeyId::Ieee { ieee, endpoint } = key_id {
+                            if matches!(endpoint, 0x00 | 0xFF) {
+                                self.gp_keys.retain(|e| {
+                                    !matches!(
+                                        e.id,
+                                        GpKeyId::Ieee {
+                                            ieee: k_ieee,
+                                            endpoint: k_ep
+                                        } if k_ieee == ieee && k_ep != endpoint
+                                    )
+                                });
+                            } else {
+                                self.gp_keys.retain(|e| {
+                                    !matches!(
+                                        e.id,
+                                        GpKeyId::Ieee {
+                                            ieee: k_ieee,
+                                            endpoint: 0x00 | 0xFF
+                                        } if k_ieee == ieee
+                                    )
+                                });
+                            }
+                        }
                         if let Some(replay) = self.gp_replay.as_deref_mut() {
                             let (app_id, dev_id, ep) = key_id.to_app_device_and_ep();
                             if app_id == GpAppId::Ieee && matches!(ep, 0x00 | 0xFF) {
@@ -148,9 +180,6 @@ impl<N: NvStore> ZigbeeNcp<N> {
                             }
                         }
                         mutated = true;
-                    } else if existing.sec_key_type != sec_key_type {
-                        existing.sec_key_type = sec_key_type;
-                        mutated = true;
                     }
                 } else {
                     if let GpKeyId::Ieee { ieee, endpoint } = key_id {
@@ -159,6 +188,16 @@ impl<N: NvStore> ZigbeeNcp<N> {
                                 !matches!(
                                     e.id,
                                     GpKeyId::Ieee { ieee: k_ieee, .. } if k_ieee == ieee
+                                )
+                            });
+                        } else {
+                            self.gp_keys.retain(|e| {
+                                !matches!(
+                                    e.id,
+                                    GpKeyId::Ieee {
+                                        ieee: k_ieee,
+                                        endpoint: 0x00 | 0xFF
+                                    } if k_ieee == ieee
                                 )
                             });
                         }
@@ -699,6 +738,7 @@ pub(crate) fn sniff_zcl_gp_pairing(
     };
 
     let mut mutated = false;
+    let mut has_key = false;
     if key_present {
         if p.len() < off + 16 {
             return false;
@@ -706,10 +746,43 @@ pub(crate) fn sniff_zcl_gp_pairing(
         let mut key = Zeroizing::new([0u8; 16]);
         key.copy_from_slice(&p[off..off + 16]);
         if *key != [0u8; 16] {
+            has_key = true;
             if let Some(existing) = gp_keys.iter_mut().find(|e| e.id == key_id) {
-                if !bool::from(existing.key.ct_eq(&*key)) {
+                let rotated = if !bool::from(existing.key.ct_eq(&*key)) {
                     existing.key = key;
                     existing.sec_key_type = sec_key_type;
+                    true
+                } else if existing.sec_key_type != sec_key_type {
+                    existing.sec_key_type = sec_key_type;
+                    mutated = true;
+                    false
+                } else {
+                    false
+                };
+                if rotated {
+                    if let GpKeyId::Ieee { ieee, endpoint } = key_id {
+                        if matches!(endpoint, 0x00 | 0xFF) {
+                            gp_keys.retain(|e| {
+                                !matches!(
+                                    e.id,
+                                    GpKeyId::Ieee {
+                                        ieee: k_ieee,
+                                        endpoint: k_ep
+                                    } if k_ieee == ieee && k_ep != endpoint
+                                )
+                            });
+                        } else {
+                            gp_keys.retain(|e| {
+                                !matches!(
+                                    e.id,
+                                    GpKeyId::Ieee {
+                                        ieee: k_ieee,
+                                        endpoint: 0x00 | 0xFF
+                                    } if k_ieee == ieee
+                                )
+                            });
+                        }
+                    }
                     if let Some(replay) = gp_replay.as_deref_mut() {
                         let (gp_app_id, dev_id, ep) = key_id.to_app_device_and_ep();
                         if gp_app_id == GpAppId::Ieee && matches!(ep, 0x00 | 0xFF) {
@@ -723,9 +796,6 @@ pub(crate) fn sniff_zcl_gp_pairing(
                         }
                     }
                     mutated = true;
-                } else if existing.sec_key_type != sec_key_type {
-                    existing.sec_key_type = sec_key_type;
-                    mutated = true;
                 }
             } else {
                 if let GpKeyId::Ieee { ieee, endpoint } = key_id {
@@ -734,6 +804,16 @@ pub(crate) fn sniff_zcl_gp_pairing(
                             !matches!(
                                 e.id,
                                 GpKeyId::Ieee { ieee: k_ieee, .. } if k_ieee == ieee
+                            )
+                        });
+                    } else {
+                        gp_keys.retain(|e| {
+                            !matches!(
+                                e.id,
+                                GpKeyId::Ieee {
+                                    ieee: k_ieee,
+                                    endpoint: 0x00 | 0xFF
+                                } if k_ieee == ieee
                             )
                         });
                     }
@@ -772,7 +852,7 @@ pub(crate) fn sniff_zcl_gp_pairing(
                     .and_then(|r| r.get_last_fc_ep(gp_app_id, dev_id, ep));
                 gp_replay
                     .get_or_insert_with(|| Box::new(GpReplayTable::new()))
-                    .seed_last_fc_ep_with_key_type(gp_app_id, dev_id, ep, fc, key_present);
+                    .seed_last_fc_ep_with_key_type(gp_app_id, dev_id, ep, fc, has_key);
                 let after = gp_replay
                     .as_deref()
                     .and_then(|r| r.get_last_fc_ep(gp_app_id, dev_id, ep));

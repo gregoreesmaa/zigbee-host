@@ -469,7 +469,7 @@ fn r21_z4_1_and_z4_2_storm_shaper_barriers_and_timeout_clamp() {
         dst_addr: NWK_BROADCAST_RX_ON_IDLE,
         radius: 30,
         is_nwk_command: false,
-        payload: grp_aps,
+        payload: grp_aps.clone(),
     });
     // Drain all scheduled frames over time and inspect which unicasts survived.
     let mut sent_clusters = Vec::new();
@@ -485,8 +485,8 @@ fn r21_z4_1_and_z4_2_storm_shaper_barriers_and_timeout_clamp() {
         t += 50_000;
     }
     assert!(
-        !sent_clusters.iter().any(|&(c, _)| c == CLUSTER_ON_OFF),
-        "Z4-1: Basic cluster & ColorControl barrier must NOT block canceling OnOff"
+        sent_clusters.contains(&(CLUSTER_ON_OFF, 0x01)),
+        "EE5-1: pending ColorControl command must block canceling preceding OnOff::On"
     );
     assert!(
         sent_clusters.contains(&(CLUSTER_COLOR_CONTROL, 0x0A)),
@@ -494,6 +494,47 @@ fn r21_z4_1_and_z4_2_storm_shaper_barriers_and_timeout_clamp() {
     );
     assert!(
         sent_clusters.contains(&(0x0000, 0x00)),
+        "Z4-1: unrelated Basic cluster command must be preserved"
+    );
+
+    // Z4-1: unrelated Basic cluster command alone still must NOT block canceling OnOff.
+    let mut shaper_basic = StormShaper::new(cfg);
+    shaper_basic.register_group(0x0001, [short]);
+    let mut on_ddr2 = build_zcl_on_off(1, OnOffCmd::On);
+    on_ddr2[0] |= 0x10;
+    let _ = shaper_basic.enqueue_unicast(short, 1, 1, CLUSTER_ON_OFF, PROFILE_HA, on_ddr2);
+    let _ = shaper_basic.enqueue_unicast(
+        short,
+        1,
+        1,
+        0x0000,
+        PROFILE_HA,
+        vec![0x00, 2, 0x00, 0x00, 0x00],
+    );
+    let _ = shaper_basic.enqueue_broadcast(BroadcastTx {
+        dst_addr: NWK_BROADCAST_RX_ON_IDLE,
+        radius: 30,
+        is_nwk_command: false,
+        payload: grp_aps.clone(),
+    });
+    let mut basic_sent = Vec::new();
+    let mut tb = 2_000u64;
+    for _ in 0..10 {
+        let mut out = Vec::new();
+        shaper_basic.tick_into(tb, &mut out);
+        for tx in out {
+            if let ScheduledTx::Unicast(u) = tx {
+                basic_sent.push((u.cluster_id, u.payload[2]));
+            }
+        }
+        tb += 50_000;
+    }
+    assert!(
+        !basic_sent.iter().any(|&(c, _)| c == CLUSTER_ON_OFF),
+        "Z4-1: unrelated Basic cluster command must NOT block canceling OnOff"
+    );
+    assert!(
+        basic_sent.contains(&(0x0000, 0x00)),
         "Z4-1: unrelated Basic cluster command must be preserved"
     );
 

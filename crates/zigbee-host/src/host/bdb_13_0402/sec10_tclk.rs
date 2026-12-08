@@ -941,6 +941,12 @@ impl ZigbeeHost {
                         if pjt.parent_short == COORDINATOR_SHORT_ADDR {
                             if !was_relayed {
                                 self.source_routes.remove(src_addr);
+                                if pjt.is_direct_end_device
+                                    && !pjt.rx_on_when_idle
+                                    && now_us < pjt.deadline_us
+                                {
+                                    self.record_pending_rejoin_sleepy(aps_originator_ieee, now_us);
+                                }
                             }
                         } else if was_relayed {
                             self.pending_rejoin_sleepy.remove(&aps_originator_ieee);

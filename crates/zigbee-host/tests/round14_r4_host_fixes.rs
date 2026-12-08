@@ -1057,6 +1057,8 @@ fn r4_d4_passive_ack_per_router_and_radius1_relay_skip() {
     );
 
     // Register 2 bidirectional router neighbors: 0x6001 and 0x6002.
+    host.import_backup_device(0x6001, 0x0015_8D00_6001_0001, None);
+    host.import_backup_device(0x6002, 0x0015_8D00_6002_0002, None);
     let bidir_coord = [LinkStatusEntry {
         neighbor_addr: COORDINATOR_SHORT_ADDR,
         incoming_cost: 1,

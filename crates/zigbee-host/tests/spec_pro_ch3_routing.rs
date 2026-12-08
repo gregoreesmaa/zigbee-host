@@ -437,6 +437,7 @@ fn route_request_for_direct_end_device_child_replies_with_route_reply() {
 
     let requester_short = 0x2010u16;
     let requester_ieee = 0x0015_8D00_EE02_0002u64;
+    host.import_backup_device(requester_short, requester_ieee, None);
     // Establish bidirectional link cost for `requester_short` via Link Status before RREQ (I7-2).
     let ls_payload = [
         zigbee_host::NWK_CMD_LINK_STATUS,
@@ -534,6 +535,8 @@ fn incoming_route_reply_is_parsed_and_handled() {
     let relay_short = 0x2001u16;
     let relay_ieee = 0x0015_8D00_FF01_0001u64;
     let responder_short = 0x3055u16;
+    host.import_backup_device(relay_short, relay_ieee, None);
+    host.import_backup_device(responder_short, 0x0015_8D00_FF01_3055, None);
 
     // 1. Truncated Route Reply must return NwkError::TooShort (not silently ignored in `_ => {}`).
     let truncated = [NWK_CMD_ROUTE_REPLY, 0x00, 0x01];
@@ -604,6 +607,7 @@ fn link_status_neighbor_age_resets_only_on_link_status_and_zeros_outgoing_cost_a
 
     let r_short = 0x2201u16;
     let r_ieee = 0x0015_8D00_7701_0001u64;
+    host.import_backup_device(r_short, r_ieee, None);
     let mut fc = 1u32;
 
     // Establish router neighbor via incoming Link Status (0x08) reporting coordinator cost = 2.
