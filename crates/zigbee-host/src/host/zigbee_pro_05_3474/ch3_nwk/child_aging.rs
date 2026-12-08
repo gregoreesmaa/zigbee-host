@@ -8,8 +8,9 @@ use ieee802154_core::frame::Addr;
 
 use super::routing::lqi_to_link_cost;
 use crate::host::{
-    HostError, ZigbeeHost, CHILD_AGING_TICK_INTERVAL_US, COORDINATOR_SHORT_ADDR,
-    MAX_AGED_OUT_CHILDREN, PENDING_REJOIN_SLEEPY_TTL_US,
+    HostError, ZigbeeHost, AGED_OUT_LEAVE_COOLDOWN_US, AGED_OUT_LEAVE_MAX_PER_SEC,
+    CHILD_AGING_TICK_INTERVAL_US, COORDINATOR_SHORT_ADDR, MAX_AGED_OUT_CHILDREN,
+    MAX_DENIED_ASSOC_INDIRECT_DEVICES, MAX_INDIRECT_TX_DEVICES, PENDING_REJOIN_SLEEPY_TTL_US,
 };
 use crate::nwk::{
     build_end_device_timeout_rsp_cmd, build_leave_cmd, end_device_timeout_secs,
@@ -55,6 +56,7 @@ impl ZigbeeHost {
         {
             self.aged_out_children.swap_remove(pos);
         }
+        self.aged_out_leave_last_us.remove(&device_ieee);
     }
 
     pub(in crate::host) fn is_aged_out_child(&self, device_ieee: u64) -> bool {
@@ -73,6 +75,49 @@ impl ZigbeeHost {
         if short_addr == COORDINATOR_SHORT_ADDR || short_addr >= 0xFFF8 {
             return;
         }
+        // S11-1: Per-IEEE 30 s cooldown prevents NVS flash-wear and indirect queue spam.
+        if self
+            .aged_out_leave_last_us
+            .get(&device_ieee)
+            .is_some_and(|&ts| now_us.saturating_sub(ts) < AGED_OUT_LEAVE_COOLDOWN_US)
+        {
+            return;
+        }
+        // S11-1: Global 2/s rate limit.
+        if now_us.saturating_sub(self.aged_out_leave_window_start_us) >= 1_000_000 {
+            self.aged_out_leave_window_start_us = now_us;
+            self.aged_out_leave_window_count = 0;
+        }
+        if self.aged_out_leave_window_count >= AGED_OUT_LEAVE_MAX_PER_SEC {
+            return;
+        }
+        // S11-1: Cap concurrent aged-out-leave indirect entries so they cannot exhaust
+        // `MAX_INDIRECT_TX_DEVICES` (shares `is_denied = true` bounded evictable cap).
+        let denied_count = self
+            .indirect_tx_queue
+            .values()
+            .filter(|q| q.iter().any(|e| e.is_denied))
+            .count();
+        if self.indirect_tx_queue.contains_key(&device_ieee)
+            || self.indirect_tx_queue.len() >= MAX_INDIRECT_TX_DEVICES
+            || denied_count >= MAX_DENIED_ASSOC_INDIRECT_DEVICES
+        {
+            return;
+        }
+        if self.aged_out_leave_last_us.len() >= MAX_AGED_OUT_CHILDREN {
+            self.aged_out_leave_last_us
+                .retain(|_, &mut ts| now_us.saturating_sub(ts) < AGED_OUT_LEAVE_COOLDOWN_US);
+            if self.aged_out_leave_last_us.len() >= MAX_AGED_OUT_CHILDREN {
+                if let Some(oldest) = self
+                    .aged_out_leave_last_us
+                    .iter()
+                    .min_by_key(|(_, &ts)| ts)
+                    .map(|(&k, _)| k)
+                {
+                    self.aged_out_leave_last_us.remove(&oldest);
+                }
+            }
+        }
         let leave_bytes = build_leave_cmd(&LeaveCmd {
             remove_children: false,
             request: true,
@@ -86,7 +131,9 @@ impl ZigbeeHost {
             1,
             &leave_bytes,
         ) {
-            self.enqueue_indirect_spinel_for_ieee(device_ieee, frame, now_us);
+            self.aged_out_leave_last_us.insert(device_ieee, now_us);
+            self.aged_out_leave_window_count = self.aged_out_leave_window_count.saturating_add(1);
+            self.enqueue_indirect_spinel_for_ieee_with_denied(device_ieee, frame, now_us, true);
         }
     }
 

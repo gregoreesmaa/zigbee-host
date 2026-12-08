@@ -15,7 +15,8 @@ use zeroize::Zeroizing;
 
 use self::routing::lqi_to_link_cost;
 use crate::aps_zcl::{
-    build_transport_key_aps, build_transport_key_aps_with_cipher, TransportKeyCommand,
+    build_transport_key_aps, build_transport_key_aps_with_cipher, ApsFrameType, ApsHeader,
+    TransportKeyCommand,
 };
 use crate::host::bdb_13_0402::sec10_tclk::DIAG_DEV_LEAVE;
 use crate::host::{
@@ -103,7 +104,15 @@ impl ZigbeeHost {
                             && aux.key_seq_num == Some(self.config.network_key_seq_num)
                             && fc_ok
                         {
-                            self.cancel_broadcast_passive_ack(nwk_src, nwk_seq);
+                            let relayer_short = match mac.prefix.src_addr {
+                                Addr::Short(s) => Some(s),
+                                Addr::Extended(e) => self.ieee_to_short(e),
+                                Addr::None => None,
+                            }
+                            .or_else(|| self.ieee_to_short(relayer_ieee));
+                            if let Some(relayer_short) = relayer_short {
+                                self.cancel_broadcast_passive_ack(nwk_src, nwk_seq, relayer_short);
+                            }
                         }
                     }
                 }
@@ -186,6 +195,7 @@ impl ZigbeeHost {
         if auth_src_ieee == self.config.ext_addr {
             return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
         }
+        let mut deferred_nwk_fc: Option<(u64, u32)> = None;
         if used_prev_nwk_key {
             if let Some(&prev_fc) = self.prev_nwk_incoming_fc.get(&auth_src_ieee) {
                 if aux.frame_counter <= prev_fc {
@@ -203,30 +213,37 @@ impl ZigbeeHost {
                 .pending_tc_rejoin_fc_reset
                 .get(&auth_src_ieee)
                 .is_some_and(|&ts| now_us.saturating_sub(ts) <= PENDING_TC_REJOIN_FC_RESET_TTL_US);
-            let mut reanchored_fc = false;
             let Some(rec) = self.ensure_device_entry_mut(auth_src_ieee) else {
                 return Err(HostError::Nwk(NwkError::ReplayDetected));
             };
             let had_fc = rec.has_nwk_fc();
             let prev_fc = rec.incoming_nwk_fc;
             if had_fc && aux.frame_counter <= prev_fc {
-                if pending_reset_valid {
-                    // Device completed a Trust Center Rejoin (e.g. after battery swap) and
-                    // authenticated this frame with the active NWK key via AES-CCM*.
-                    reanchored_fc = true;
+                // S11-2: Never re-anchor `incoming_nwk_fc` on arbitrary NWK-only Data/ZCL frames.
+                // Only defer re-anchoring for APS Command frames addressed to the coordinator so
+                // key possession can be proven via APS security (with strictly increasing APS FC)
+                // or a verified `Verify-Key` handshake.
+                let is_candidate_aps_cmd = pending_reset_valid
+                    && nwk_header.frame_ctrl.frame_type == NwkFrameType::Data
+                    && nwk_header.dst_addr == COORDINATOR_SHORT_ADDR
+                    && ApsHeader::parse(nwk_payload)
+                        .is_ok_and(|(aps, _)| aps.frame_type == ApsFrameType::Command);
+                if is_candidate_aps_cmd {
+                    deferred_nwk_fc = Some((auth_src_ieee, aux.frame_counter));
                 } else {
                     // Zigbee PRO §4.3.1.2 & AES-CCM* nonce uniqueness: enforce strict
                     // monotonicity under the same key sequence number (reject u32::MAX -> 0 wrap).
                     return Err(HostError::Nwk(NwkError::ReplayDetected));
                 }
-            }
-            rec.incoming_nwk_fc = aux.frame_counter;
-            rec.flags |= DEV_FLAG_HAS_NWK_FC;
-            if reanchored_fc || !had_fc || (aux.frame_counter >> 6) != (prev_fc >> 6) {
-                self.rx_fc_dirty = true;
-            }
-            if reanchored_fc || pending_reset_valid {
-                self.pending_tc_rejoin_fc_reset.remove(&auth_src_ieee);
+            } else {
+                rec.incoming_nwk_fc = aux.frame_counter;
+                rec.flags |= DEV_FLAG_HAS_NWK_FC;
+                if !had_fc || (aux.frame_counter >> 6) != (prev_fc >> 6) {
+                    self.rx_fc_dirty = true;
+                }
+                if pending_reset_valid {
+                    self.pending_tc_rejoin_fc_reset.remove(&auth_src_ieee);
+                }
             }
         }
 
@@ -314,7 +331,12 @@ impl ZigbeeHost {
                     Some(&NWK_CMD_LINK_STATUS | &NWK_CMD_ROUTE_REQUEST)
                 );
             if !is_dedicated_nwk_cmd
-                && !self.handle_incoming_broadcast(&nwk_header, nwk_payload, now_us)?
+                && !self.handle_incoming_broadcast(
+                    &nwk_header,
+                    mac.prefix.src_addr,
+                    nwk_payload,
+                    now_us,
+                )?
             {
                 return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
             }
@@ -397,7 +419,10 @@ impl ZigbeeHost {
                     if mac_src != src_addr
                         && mac_src != COORDINATOR_SHORT_ADDR
                         && mac_src < 0xFFF8
-                        && self.neighbors.get(src_addr).is_none()
+                        && self
+                            .neighbors
+                            .get(src_addr)
+                            .is_none_or(|n| n.outgoing_cost == 0)
                         && self.source_routes.get_relays(src_addr).is_none()
                     {
                         self.source_routes
@@ -505,6 +530,7 @@ impl ZigbeeHost {
             &aux,
             auth_src_ieee,
             nwk_payload,
+            deferred_nwk_fc,
             now_us,
             incoming_cost,
             lqi,
@@ -532,11 +558,10 @@ impl ZigbeeHost {
                 .is_some_and(|n| n.device_type == DeviceType::EndDevice)
             {
                 Some((nwk_header.dst_addr, None))
-            } else if let Some(sr) = nwk_header
-                .source_route
-                .as_ref()
-                .filter(|sr| !sr.relays.is_empty() && usize::from(sr.relay_index) < sr.relays.len())
-            {
+            } else if let Some(sr) = nwk_header.source_route.as_ref() {
+                if sr.relays.is_empty() || usize::from(sr.relay_index) >= sr.relays.len() {
+                    return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
+                }
                 if sr.relay_index > 0
                     && sr.relays.get(usize::from(sr.relay_index)) != Some(&COORDINATOR_SHORT_ADDR)
                 {
@@ -638,9 +663,15 @@ impl ZigbeeHost {
                 _ => src_addr,
             };
             if mac_dst != COORDINATOR_SHORT_ADDR && mac_dst < 0xFFF8 {
-                if let Ok(frame) =
-                    self.build_encrypted_nwk_command_spinel(src_addr, mac_dst, &status_bytes)
-                {
+                let dst_ieee = self.short_to_ieee.get(&src_addr).copied();
+                if let Ok(frame) = self.build_encrypted_nwk_command_spinel_with_options(
+                    src_addr,
+                    mac_dst,
+                    dst_ieee,
+                    Some(self.config.ext_addr),
+                    30,
+                    &status_bytes,
+                ) {
                     self.enqueue_reply_spinel(mac_dst, frame, now_us);
                 }
             }
@@ -851,8 +882,12 @@ impl ZigbeeHost {
                     // 05-3474-23 R23.1 §3.6.1.6.1.2 (p. 347; R21/R22 §3.6.1.4.2):
                     // Both accepted and denied Rejoin Responses for SEDs MUST be queued in
                     // indirect_tx_queue so the polling SED receives them on Data Request.
+                    // S11-4: When `permit_join` is closed, tag unauthenticated TC-rejoin
+                    // indirect responses with `is_denied = true` so they share the bounded
+                    // evictable cap and cannot exhaust `MAX_INDIRECT_TX_DEVICES`.
                     let is_denied = status != MAC_ASSOC_STATUS_SUCCESS;
-                    let should_enqueue = if !is_denied {
+                    let use_denied_slot = is_denied || !permit_open;
+                    let should_enqueue = if !use_denied_slot {
                         true
                     } else if status == MAC_ASSOC_STATUS_PAN_ACCESS_DENIED
                         && self.ieee_to_short(device_ieee).is_some()
@@ -861,7 +896,7 @@ impl ZigbeeHost {
                     } else {
                         self.indirect_tx_queue
                             .get(&device_ieee)
-                            .is_some_and(|q| q.iter().all(|e| e.is_denied))
+                            .is_some_and(|q| !is_denied || q.iter().all(|e| e.is_denied))
                             || (!self.indirect_tx_queue.contains_key(&device_ieee)
                                 && self.indirect_tx_queue.len() < MAX_INDIRECT_TX_DEVICES
                                 && self
@@ -876,9 +911,12 @@ impl ZigbeeHost {
                             device_ieee,
                             frame,
                             now_us,
-                            is_denied,
+                            use_denied_slot,
                         );
-                        if self.indirect_tx_len(device_ieee) > 0
+                        let allow_poll_alias =
+                            permit_open || is_denied || mac_dst == assigned_short;
+                        if allow_poll_alias
+                            && self.indirect_tx_len(device_ieee) > 0
                             && (is_denied
                                 || mac_dst != assigned_short
                                 || self.short_to_ieee.get(&mac_dst).is_none())
@@ -923,12 +961,29 @@ impl ZigbeeHost {
                         self.record_pending_tc_rejoin_fc_reset(device_ieee, now_us);
                     }
                     if sleepy_rejoin {
-                        self.enqueue_indirect_or_immediate_for_ieee(
-                            device_ieee,
-                            assigned_short,
-                            tk_frame,
-                            now_us,
-                        );
+                        if permit_open {
+                            self.enqueue_indirect_or_immediate_for_ieee(
+                                device_ieee,
+                                assigned_short,
+                                tk_frame,
+                                now_us,
+                            );
+                        } else if self.indirect_tx_queue.contains_key(&device_ieee)
+                            || (self.indirect_tx_queue.len() < MAX_INDIRECT_TX_DEVICES
+                                && self
+                                    .indirect_tx_queue
+                                    .values()
+                                    .filter(|q| q.iter().any(|e| e.is_denied))
+                                    .count()
+                                    < MAX_DENIED_ASSOC_INDIRECT_DEVICES)
+                        {
+                            self.enqueue_indirect_spinel_for_ieee_with_denied(
+                                device_ieee,
+                                tk_frame,
+                                now_us,
+                                true,
+                            );
+                        }
                     } else {
                         self.enqueue_reply_spinel(assigned_short, tk_frame, now_us);
                     }
@@ -1328,26 +1383,6 @@ impl ZigbeeHost {
         Ok(buf[..len].to_vec())
     }
 
-    pub(in crate::host) fn build_encrypted_nwk_data_spinel_with_ieee(
-        &mut self,
-        nwk_dst: u16,
-        dst_ieee: Option<u64>,
-        src_ieee: Option<u64>,
-        is_unicast: bool,
-        aps_payload: &[u8],
-    ) -> Result<Vec<u8>, HostError> {
-        let mut buf = [0u8; 3 + MAX_PSDU_LEN];
-        let len = self.build_encrypted_nwk_data_spinel_with_ieee_into(
-            nwk_dst,
-            dst_ieee,
-            src_ieee,
-            is_unicast,
-            aps_payload,
-            &mut buf,
-        )?;
-        Ok(buf[..len].to_vec())
-    }
-
     #[inline(never)]
     pub(in crate::host) fn build_unsecured_nwk_rejoin_response_spinel(
         &mut self,
@@ -1462,23 +1497,6 @@ impl ZigbeeHost {
             &mut nwk_buf,
         )?;
         self.wrap_mac_data_spinel(dst_short, true, &nwk_buf[..nwk_len])
-    }
-
-    #[inline(never)]
-    pub(in crate::host) fn build_encrypted_nwk_command_spinel(
-        &mut self,
-        nwk_dst: u16,
-        mac_dst: u16,
-        nwk_cmd_payload: &[u8],
-    ) -> Result<Vec<u8>, HostError> {
-        self.build_encrypted_nwk_command_spinel_with_options(
-            nwk_dst,
-            mac_dst,
-            None,
-            None,
-            30,
-            nwk_cmd_payload,
-        )
     }
 
     #[inline(never)]

@@ -287,6 +287,19 @@ fn s11_3_b5_5_passive_ack_rejects_self_echo_and_wrong_key_seq() {
     let mut cfg = ZigbeeHostConfig::new(PAN_ID, COORD_IEEE, NWK_KEY, CHANNEL);
     cfg.passive_ack_retries = 2;
     let mut host = ZigbeeHost::new(cfg);
+    let ls_rx = build_secured_nwk_rx_with_key_seq(
+        Addr::Short(0x2222),
+        0x2222,
+        0xFFFC,
+        0x0015_8D00_BB02_2222,
+        Some(0x0015_8D00_BB02_2222),
+        NwkFrameType::Command,
+        0,
+        0,
+        1,
+        &[0x08, 0x60],
+    );
+    host.handle_spinel_rx(&ls_rx, 100_000).unwrap();
 
     assert!(host.enqueue_aps_broadcast(NWK_BROADCAST_RX_ON_IDLE, 10, vec![0x00, 0x01, 0x02]));
     let tx = host.tick(1_000_000);

@@ -345,6 +345,59 @@ fn spec_p2_nwk_broadcast_passive_ack_retries_and_cancel() {
     let mut cfg = ZigbeeHostConfig::new(TEST_PAN_ID, COORD_IEEE, TEST_NWK_KEY, TEST_CHANNEL);
     cfg.passive_ack_retries = NWK_MAX_BROADCAST_RETRIES;
     let mut host = ZigbeeHost::new(cfg);
+    let register_router = |h: &mut ZigbeeHost| {
+        let ls_hdr = NwkHeader {
+            frame_ctrl: NwkFrameControl::command_secured(),
+            dst_addr: 0xFFFC,
+            src_addr: 0x3333,
+            radius: 1,
+            seq_num: 1,
+            dst_ieee: None,
+            src_ieee: None,
+            multicast_ctrl: None,
+            source_route: None,
+        };
+        let ls_aux = NwkAuxSecHeader::network_key(0, 0x0015_8D00_0000_3333, 0);
+        let mut ls_nwk = [0u8; 127];
+        let ls_len = zigbee_host::nwk::encrypt_nwk_frame_into(
+            &ls_hdr,
+            &ls_aux,
+            &[0x08, 0x60],
+            &ieee802154_core::aes_ccm::Aes128::new(&TEST_NWK_KEY),
+            &mut ls_nwk,
+        )
+        .unwrap();
+        let mut psdu = [0u8; 127];
+        let mac_len = build_frame(
+            &FrameBuilder {
+                fcf: FrameControl {
+                    frame_type: FrameType::Data,
+                    security_enabled: false,
+                    frame_pending: false,
+                    ack_request: false,
+                    pan_id_compression: true,
+                    seq_num_suppression: false,
+                    ie_present: false,
+                    dst_addr_mode: AddrMode::Short,
+                    frame_version: FrameVersion::Ieee2003,
+                    src_addr_mode: AddrMode::Short,
+                },
+                seq_num: Some(1),
+                dst_pan_id: Some(TEST_PAN_ID),
+                dst_addr: Addr::Short(0xFFFF),
+                src_pan_id: None,
+                src_addr: Addr::Short(0x3333),
+                aux_security: None,
+                header_ies: &[],
+                payload: &ls_nwk[..ls_len],
+            },
+            &mut psdu,
+        )
+        .unwrap();
+        h.handle_mac_psdu_rx_raw(&psdu[..mac_len], None, 100_000)
+            .unwrap();
+    };
+    register_router(&mut host);
 
     assert!(host.enqueue_aps_broadcast(
         0xFFFD,
@@ -381,6 +434,7 @@ fn spec_p2_nwk_broadcast_passive_ack_retries_and_cancel() {
     let mut cfg2 = ZigbeeHostConfig::new(TEST_PAN_ID, COORD_IEEE, TEST_NWK_KEY, TEST_CHANNEL);
     cfg2.passive_ack_retries = NWK_MAX_BROADCAST_RETRIES;
     let mut host2 = ZigbeeHost::new(cfg2);
+    register_router(&mut host2);
 
     assert!(host2.enqueue_aps_broadcast(
         0xFFFD,

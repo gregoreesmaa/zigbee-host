@@ -2787,10 +2787,36 @@ impl StormShaper {
                     self.record_multihop_bcast(now_us);
                     match item.payload {
                         CoalescedGroupcastPayload::OnOff { on } => {
+                            if let Some(members) = self.groups.get(&item.group_id) {
+                                for &member in members {
+                                    if matches!(
+                                        self.known_light_states.get(&member),
+                                        Some(&(st, _)) if st != on
+                                    ) {
+                                        self.known_light_states.remove(&member);
+                                    }
+                                }
+                            }
                             out.push_groupcast(item.group_id, on);
                             self.schedule_group_verifications(item.group_id, on, now_us);
                         }
                         CoalescedGroupcastPayload::Zcl { src_ep, cmd } => {
+                            if cmd.cluster_id == CLUSTER_LEVEL_CONTROL
+                                && cmd.cmd_id == ZCL_CMD_LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF
+                                && cmd.payload_len >= 1
+                            {
+                                let expected_on = cmd.payload[0] > 0;
+                                if let Some(members) = self.groups.get(&item.group_id) {
+                                    for &member in members {
+                                        if matches!(
+                                            self.known_light_states.get(&member),
+                                            Some(&(st, _)) if st != expected_on
+                                        ) {
+                                            self.known_light_states.remove(&member);
+                                        }
+                                    }
+                                }
+                            }
                             out.push_groupcast_zcl(item.group_id, src_ep, cmd);
                         }
                     }

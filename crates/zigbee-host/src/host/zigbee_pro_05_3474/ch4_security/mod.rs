@@ -143,6 +143,7 @@ impl ZigbeeHost {
         aps_len: usize,
         nwk_payload: &[u8],
         aps_originator_ieee: u64,
+        deferred_nwk_fc: Option<(u64, u32)>,
         now_us: u64,
     ) -> Result<(HostEvent, Option<RxApsMeta>), HostError> {
         let src_addr = nwk_header.src_addr;
@@ -290,6 +291,7 @@ impl ZigbeeHost {
                 &aps_dec_buf[..dec_len],
                 aps_originator_ieee,
                 verified_pending_aps_fc,
+                deferred_nwk_fc,
                 now_us,
             ) {
                 Ok(res) => res,
@@ -329,6 +331,20 @@ impl ZigbeeHost {
                     return Err(err);
                 }
             };
+            // S11-2: Re-anchor deferred NWK FC only after proving key possession via an
+            // APS-secured command with strictly increasing incoming_aps_fc (`aps_fc_rollback.is_some()`).
+            if aps_fc_rollback.is_some() {
+                if let Some((fc_ieee, nwk_fc)) = deferred_nwk_fc {
+                    if fc_ieee == aps_originator_ieee {
+                        if let Some(rec) = self.ensure_device_entry_mut(fc_ieee) {
+                            rec.incoming_nwk_fc = nwk_fc;
+                            rec.flags |= DEV_FLAG_HAS_NWK_FC;
+                            self.rx_fc_dirty = true;
+                        }
+                        self.pending_tc_rejoin_fc_reset.remove(&fc_ieee);
+                    }
+                }
+            }
             self.aps_dup_table
                 .check_and_insert(src_addr, aps.aps_counter, now_us);
             Ok(res)
@@ -362,6 +378,7 @@ impl ZigbeeHost {
                 &nwk_payload[aps_len..],
                 aps_originator_ieee,
                 verified_pending_aps_fc,
+                deferred_nwk_fc,
                 now_us,
             ) {
                 Ok(res) => res,
@@ -408,6 +425,7 @@ impl ZigbeeHost {
         cmd_payload: &[u8],
         aps_originator_ieee: u64,
         verified_pending_aps_fc: Option<u32>,
+        deferred_nwk_fc: Option<(u64, u32)>,
         now_us: u64,
     ) -> Result<(HostEvent, Option<RxApsMeta>), HostError> {
         let src_addr = nwk_header.src_addr;
@@ -446,6 +464,16 @@ impl ZigbeeHost {
                 {
                     return Err(HostError::ApsZcl(ApsZclError::SecurityNotEnabled));
                 }
+                if upd.status == UpdateDeviceStatus::DeviceLeft
+                    && self
+                        .devices
+                        .get(&upd.device_ieee)
+                        .and_then(|r| r.link_key)
+                        .is_some()
+                    && !originator_has_unique_key
+                {
+                    return Err(HostError::ApsZcl(ApsZclError::SecurityNotEnabled));
+                }
                 let event = self.handle_update_device(src_addr, upd, now_us)?;
                 self.maybe_enqueue_aps_ack(src_addr, aps, now_us);
                 return Ok((event, None));
@@ -466,6 +494,7 @@ impl ZigbeeHost {
                     cmd_payload,
                     aps_originator_ieee,
                     verified_pending_aps_fc,
+                    deferred_nwk_fc,
                     now_us,
                 );
             }
@@ -493,6 +522,9 @@ impl ZigbeeHost {
         }
         match upd.status {
             UpdateDeviceStatus::DeviceLeft => {
+                if self.end_device_children.contains(&upd.device_ieee) {
+                    return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
+                }
                 self.purge_device_state(upd.device_short, upd.device_ieee);
                 self.last_device_left_flags = (false, false);
                 self.record_tclk_diag(
@@ -895,6 +927,7 @@ mod tests {
                 &payload,
                 unknown_ieee,
                 None,
+                None,
                 1_000,
             ),
             Err(HostError::ApsZcl(ApsZclError::Crypto(CcmError::AuthFailed)))
@@ -909,6 +942,7 @@ mod tests {
                 &aps_hdr,
                 &payload,
                 unknown_ieee,
+                None,
                 None,
                 2_000,
             ),

@@ -18,15 +18,25 @@ impl ZigbeeHost {
     /// Import a device's short<->IEEE binding and optional verified custom TCLK (e.g. from a
     /// Z-Stack / coordinator NV backup restore).
     pub fn import_backup_device(&mut self, short_addr: u16, ieee: u64, mut tclk: Option<[u8; 16]>) {
+        if !self.devices.contains_key(&ieee) && self.devices.len() >= MAX_DEVICES {
+            if let Some(ref mut k) = tclk {
+                k.zeroize();
+            }
+            return;
+        }
         if short_addr != COORDINATOR_SHORT_ADDR && short_addr < 0xFFF8 {
             self.bind_short_to_ieee_inner(short_addr, ieee, true);
         }
         if let Some(key) = tclk {
             let rec = self.ensure_trusted_device_entry_mut(ieee);
+            let key_changed = rec.link_key != Some(key);
             if let Some(ref mut old) = rec.link_key {
                 old.zeroize();
             }
             rec.link_key = Some(key);
+            if key_changed {
+                self.addr_table_dirty = true;
+            }
             self.invalidate_tclk_cipher_cache(ieee);
         }
         if let Some(ref mut k) = tclk {
