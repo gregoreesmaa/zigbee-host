@@ -859,18 +859,30 @@ impl ZigbeeHost {
                     None,
                 ));
             }
-            // Allocate first free slot, else evict oldest slot (zeroizing previous payload).
-            let slot_idx = self
-                .aps_frag_slots
-                .iter()
-                .position(|s| !s.in_use)
-                .unwrap_or_else(|| {
-                    self.aps_frag_slots
+            // Allocate first free slot, else evict oldest eligible slot (zeroizing previous
+            // payload). Never let an unauthenticated (`!aps.security`) fragment evict an
+            // APS-secured (`s.security == true`) reassembly slot.
+            let slot_idx = match self.aps_frag_slots.iter().position(|s| !s.in_use) {
+                Some(idx) => idx,
+                None => {
+                    let candidate = self
+                        .aps_frag_slots
                         .iter()
                         .enumerate()
+                        .filter(|(_, s)| aps.security || !s.security)
                         .min_by_key(|(_, s)| s.last_rx_us)
-                        .map_or(0, |(i, _)| i)
-                });
+                        .map(|(i, _)| i);
+                    match candidate {
+                        Some(idx) => idx,
+                        None => {
+                            return Ok((
+                                HostEvent::IgnoredMacFrame(ieee802154_core::frame::FrameType::Data),
+                                None,
+                            ))
+                        }
+                    }
+                }
+            };
             let slot = &mut self.aps_frag_slots[slot_idx];
             if slot.in_use {
                 slot.clear();

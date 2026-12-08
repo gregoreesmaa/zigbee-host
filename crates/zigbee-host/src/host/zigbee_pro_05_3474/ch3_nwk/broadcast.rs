@@ -253,11 +253,12 @@ impl ZigbeeHost {
                 Addr::None => None,
             };
             let passive_ack = relay_hdr.radius > 1;
-            let expected_relayers = if passive_ack && self.config.passive_ack_retries > 0 {
+            let mut expected_relayers = if passive_ack && self.config.passive_ack_retries > 0 {
                 self.collect_expected_passive_ack_relayers(exclude_mac_src)
             } else {
                 Vec::new()
             };
+            expected_relayers.retain(|&s| s != nwk_header.src_addr);
             if nwk_header.dst_addr == NWK_BROADCAST_ALL && !self.sleepy_neighbors.is_empty() {
                 let nwk_fc = self.alloc_nwk_frame_counter()?;
                 let relay_aux = NwkAuxSecHeader::network_key(

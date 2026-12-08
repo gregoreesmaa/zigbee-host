@@ -9145,7 +9145,8 @@ mod tests {
         let cfg = ZigbeeHostConfig::new(0x1A62, COORD_IEEE, TEST_NWK_KEY, 15);
         let mut host = ZigbeeHost::new(cfg);
 
-        // 1. Seed a known router 0x2222 <-> router_ieee via Device_annce.
+        // 1. Seed a known router 0x2222 <-> router_ieee via Device_annce while Permit-Join is open.
+        host.permit_join(60, 0);
         let router_ieee = 0x0015_8D00_AAAA_0001u64;
         let annce = DeviceAnnce {
             tsn: 1,
@@ -9166,6 +9167,7 @@ mod tests {
             &zdo_aps,
         );
         host.handle_spinel_rx(&annce_rx, 10_000).unwrap();
+        host.permit_join(0, 15_000);
 
         // 2. Router sends secured NWK Rejoin Request (0x06) even while Permit-Join is closed ->
         //    fast-rejoins immediately reusing 0x2222 with NWK Rejoin Response (0x07).

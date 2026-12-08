@@ -115,6 +115,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
             _ => None,
         };
         if let Some(key_id) = key_id {
+            let sec_level = payload[16] & 0x03;
             let sec_key_type = payload[17] & 0x07;
             let mut key = Zeroizing::new([0u8; 16]);
             key.copy_from_slice(&payload[18..34]);
@@ -150,7 +151,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                     mutated = true;
                 }
             }
-            if payload.len() >= 38 {
+            if matches!(sec_level, 2 | 3) && payload.len() >= 38 {
                 let gpd_sec_fc =
                     u32::from_le_bytes([payload[34], payload[35], payload[36], payload[37]]);
                 if gpd_sec_fc != u32::MAX {
@@ -610,11 +611,13 @@ pub(crate) fn sniff_zcl_gp_pairing(
         *gp_commissioning_exit_on_pairing = false;
     }
 
-    // ZGP 14-0563 Table 31: bit 15 = GPDsecurityKeyPresent, bit 14 = GPDsecurityFrameCounterPresent,
-    // bits 11..13 = SecurityKeyType.
+    // ZGP 14-0563 Table 31: bits 9..10 = SecurityLevel, bits 11..13 = SecurityKeyType,
+    // bit 14 = GPDsecurityFrameCounterPresent, bit 15 = GPDsecurityKeyPresent.
+    let sec_level = ((opts >> 9) & 0x03) as u8;
+    let is_secured = matches!(sec_level, 2 | 3);
     let fc_present = (opts & (1 << 14)) != 0;
     let key_present = (opts & (1 << 15)) != 0;
-    if !add_sink || (!key_present && !fc_present) {
+    if !add_sink || (!key_present && !(fc_present && is_secured)) {
         return false;
     }
     let sec_key_type = ((opts >> 11) & 0x07) as u8;
@@ -679,20 +682,22 @@ pub(crate) fn sniff_zcl_gp_pairing(
         }
     }
 
-    if let Some(fc) = gpd_sec_fc {
-        if fc != u32::MAX {
-            let (gp_app_id, dev_id, ep) = key_id.to_app_device_and_ep();
-            let prev = gp_replay
-                .as_deref()
-                .and_then(|r| r.get_last_fc_ep(gp_app_id, dev_id, ep));
-            gp_replay
-                .get_or_insert_with(|| Box::new(GpReplayTable::new()))
-                .seed_last_fc_ep_with_key_type(gp_app_id, dev_id, ep, fc, key_present);
-            let after = gp_replay
-                .as_deref()
-                .and_then(|r| r.get_last_fc_ep(gp_app_id, dev_id, ep));
-            if after != prev {
-                mutated = true;
+    if is_secured {
+        if let Some(fc) = gpd_sec_fc {
+            if fc != u32::MAX {
+                let (gp_app_id, dev_id, ep) = key_id.to_app_device_and_ep();
+                let prev = gp_replay
+                    .as_deref()
+                    .and_then(|r| r.get_last_fc_ep(gp_app_id, dev_id, ep));
+                gp_replay
+                    .get_or_insert_with(|| Box::new(GpReplayTable::new()))
+                    .seed_last_fc_ep_with_key_type(gp_app_id, dev_id, ep, fc, key_present);
+                let after = gp_replay
+                    .as_deref()
+                    .and_then(|r| r.get_last_fc_ep(gp_app_id, dev_id, ep));
+                if after != prev {
+                    mutated = true;
+                }
             }
         }
     }

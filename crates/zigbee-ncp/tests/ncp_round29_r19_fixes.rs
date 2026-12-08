@@ -307,7 +307,9 @@ fn r19_x4_2_groups_sniff_only_triggers_on_dst_endpoint_1() {
         "X4-2: Groups AddGroup to dst_endpoint=2 must not add device to EP1 StormShaper group"
     );
 
-    // Sending to dst_endpoint = 1 MUST register dev_short.
+    // Sending to dst_endpoint = 1 on a clean group (0x2222) MUST register dev_short
+    // (group 0x1111 remains tainted by the ep=2 member per R20 Y4-1).
+    let add_group_clean_zcl = vec![0x01, 0x02, 0x00, 0x22, 0x22, 0x00];
     let req_ep1 = AfDataRequest {
         dst_addr: dev_short,
         dst_endpoint: 1,
@@ -316,7 +318,7 @@ fn r19_x4_2_groups_sniff_only_triggers_on_dst_endpoint_1() {
         trans_id: 2,
         options: 0x00,
         radius: 30,
-        data: add_group_zcl,
+        data: add_group_clean_zcl,
     };
     let _ = send_znp(&mut ncp, &req_ep1.to_frame(), 30_000);
     assert!(
@@ -467,8 +469,8 @@ fn r19_x8_2_gp_pairing_and_gp_sec_rsp_seed_replay_fc() {
 
     // 1. ZCL GP Pairing (cmd 0x01 on cluster 0x0021 / EP 242) with:
     //    app_id=0 (bits 0..2), add_sink=1 (bit 3), comm_mode=1 (groupcast, bits 5..6 => 2B sink),
-    //    fc_present=1 (bit 14), key_present=0 (bit 15).
-    let opts: u32 = (1 << 3) | (1 << 5) | (1 << 14);
+    //    sec_level=2 (bits 9..10), fc_present=1 (bit 14), key_present=0 (bit 15).
+    let opts: u32 = (1 << 3) | (1 << 5) | (2 << 9) | (1 << 14);
     let src_id_a = 0x1122_3344u32;
     let fc_a = 0x0000_1234u32;
     let mut pairing_zcl = vec![0x09, 0x01, 0x01]; // FCF=cluster-specific server->client, TSN=1, Cmd=GP Pairing (0x01)
@@ -505,6 +507,7 @@ fn r19_x8_2_gp_pairing_and_gp_sec_rsp_seed_replay_fc() {
     gp_sec_rsp[0] = 0x00;
     gp_sec_rsp[2] = 0x00; // AppId = SrcId
     gp_sec_rsp[3..7].copy_from_slice(&src_id_b.to_le_bytes());
+    gp_sec_rsp[16] = 0x02; // SecurityLevel = 2 (Full FC + MIC)
     gp_sec_rsp[17] = 0x04;
     gp_sec_rsp[18..34].copy_from_slice(&[0x33; 16]);
     gp_sec_rsp[34..38].copy_from_slice(&fc_b.to_le_bytes());

@@ -23,8 +23,8 @@ use zigbee_znp::{
 use crate::ncp::{
     flush_host_spinel_into, is_zcl_remove_all_groups, parse_coalesced_light_zcl,
     parse_zcl_add_group_id, parse_zcl_on_off_state, parse_zcl_remove_group_id,
-    push_spinel_tx_with_channel_into, register_group_in, remove_from_all_groups_in,
-    remove_from_group_in, FrameQueue, ZigbeeNcp, MAC_BROADCAST_ADDR, NWK_BROADCAST_RX_ON_IDLE,
+    push_spinel_tx_with_channel_into, register_group_member_ep_in, remove_from_all_groups_ep_in,
+    remove_from_group_ep_in, FrameQueue, ZigbeeNcp, MAC_BROADCAST_ADDR, NWK_BROADCAST_RX_ON_IDLE,
 };
 use crate::zstack_mt_swra198::mt_gp::{
     sniff_zcl_gp_commissioning_mode, sniff_zcl_gp_pairing, GpKeyEntry,
@@ -182,6 +182,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
 pub(crate) fn handle_send_af_data(
     host: Option<&mut ZigbeeHost>,
     group_members: &mut BTreeMap<u16, Vec<u16>>,
+    non_ep1_group_members: &mut BTreeMap<u16, Vec<(u16, u8)>>,
     gp_keys: &mut Vec<GpKeyEntry>,
     gp_replay: &mut Option<Box<GpReplayTable>>,
     gp_commissioning_until_us: &mut Option<u64>,
@@ -383,18 +384,6 @@ pub(crate) fn handle_send_af_data(
                 }
                 ok
             } else {
-                // Sniff ZCL Groups commands (cluster 0x0004: AddGroup 0x00, RemoveGroup 0x03,
-                // RemoveAllGroups 0x04) on endpoint 1 to keep group_members and StormShaper in sync.
-                if req.cluster_id == CLUSTER_GROUPS && req.dst_endpoint == 1 {
-                    if let Some(group_id) = parse_zcl_add_group_id(req.data) {
-                        register_group_in(group_members, Some(host), group_id, [dst_short]);
-                    } else if let Some(group_id) = parse_zcl_remove_group_id(req.data) {
-                        remove_from_group_in(group_members, Some(host), group_id, dst_short);
-                    } else if is_zcl_remove_all_groups(req.data) {
-                        remove_from_all_groups_in(group_members, Some(host), dst_short);
-                    }
-                }
-
                 // Seed any caller-provided source route (AF_DATA_REQUEST_SRC_RTG) into
                 // ZigbeeHost's source route cache and fall through into StormShaper so
                 // multi-hop devices get full coalescing and 20 ms MultiPAN pacing.
@@ -471,7 +460,41 @@ pub(crate) fn handle_send_af_data(
                 } else {
                     false
                 };
-                if !interpan_active {
+                // Y4-1: Sniff ZCL Groups commands across ALL dst_endpoint values ONLY AFTER
+                // enqueue succeeds. Any non-EP1 member taints the group in StormShaper so
+                // EP-1-only coalescing never actuates an EP-11 Hue bulb or EP-2 relay.
+                if ok && req.cluster_id == CLUSTER_GROUPS {
+                    if let Some(group_id) = parse_zcl_add_group_id(req.data) {
+                        register_group_member_ep_in(
+                            group_members,
+                            non_ep1_group_members,
+                            Some(host),
+                            group_id,
+                            dst_short,
+                            req.dst_endpoint,
+                        );
+                    } else if let Some(group_id) = parse_zcl_remove_group_id(req.data) {
+                        remove_from_group_ep_in(
+                            group_members,
+                            non_ep1_group_members,
+                            Some(host),
+                            group_id,
+                            dst_short,
+                            req.dst_endpoint,
+                        );
+                    } else if is_zcl_remove_all_groups(req.data) {
+                        remove_from_all_groups_ep_in(
+                            group_members,
+                            non_ep1_group_members,
+                            Some(host),
+                            dst_short,
+                            req.dst_endpoint,
+                        );
+                    }
+                }
+                // Y4-2: When `async_confirm` is Some, defer `flush_host_spinel_into` until
+                // `ncp.rs` registers `async_af_confirm` into `pending_af_confirms`.
+                if !interpan_active && async_confirm.is_none() {
                     flush_host_spinel_into(Some(host), spinel_tx, use_ot_stream_raw_meta, now_us);
                 }
                 ok

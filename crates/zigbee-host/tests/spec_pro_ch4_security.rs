@@ -610,8 +610,10 @@ fn spec_4_7_3_trust_center_rejoin_well_known_key_policy_and_nwk_fc_reset() {
         500,
         &annce_aps,
     );
+    host.permit_join(60, 0);
     host.handle_spinel_rx(&annce_rx, 1_000).unwrap();
     let _ = host.tick(1_000); // Drain §3.6.6 broadcast relay of Device_annce
+    host.permit_join(0, 1_500);
     assert!(!host.is_permit_join_open(2_000));
 
     // 1. Authenticated Update-Device(TrustCenterRejoin) while permit_join is CLOSED -> ALLOWED.
@@ -1098,6 +1100,7 @@ fn r1_a6_2_3_4_update_device_rejoin_purge_dirty_flag_and_error_propagation() {
         10,
         &aps,
     );
+    host.import_backup_device(child_short, child_ieee, None);
     host.handle_spinel_rx(&rx, 1_000).unwrap();
     let _ = host.take_rx_fc_dirty();
     assert!(host.enqueue_unicast(

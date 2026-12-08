@@ -315,8 +315,8 @@ fn local_coord_zdo_sreqs_answered_locally_without_rf_tx() {
     assert_eq!(&ieee_areq.payload[1..9], &COORD_IEEE.to_le_bytes());
     assert_eq!(&ieee_areq.payload[9..11], &0x0000u16.to_le_bytes());
     assert_eq!(ieee_areq.payload[11], 0); // StartIndex
-    assert_eq!(ieee_areq.payload[12], 2); // NumAssocDev
-    assert_eq!(ieee_areq.payload.len(), 13 + 4);
+    assert_eq!(ieee_areq.payload[12], 1); // NumAssocDev (Y5-2: EndDevice children only)
+    assert_eq!(ieee_areq.payload.len(), 13 + 2);
 
     // 1e. ZDO_NWK_ADDR_REQ (0x2500) targeting coordinator IEEE (single) -> ZDO_NWK_ADDR_RSP (0x4580)
     let mut nwk_payload = COORD_IEEE.to_le_bytes().to_vec();

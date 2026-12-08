@@ -152,6 +152,7 @@ impl ZigbeeHost {
                         && self.end_device_children.len()
                             >= usize::from(self.config.max_end_device_children))
                         || (needs_indirect_slot && evict_denied_ieee.is_none())
+                        || !self.has_pending_join_capacity(device_ieee, now_us)
                     {
                         (MAC_BROADCAST_ADDR, MAC_ASSOC_STATUS_PAN_AT_CAPACITY)
                     } else if let Some(short_addr) =
@@ -241,11 +242,14 @@ impl ZigbeeHost {
                                     self.addr_table_dirty = true;
                                 }
                             }
-                            self.record_pending_join_timeout(
+                            let rx_on_when_idle = (capability & (1 << 3)) != 0;
+                            self.record_pending_join_timeout_with_ed(
                                 device_ieee,
                                 COORDINATOR_SHORT_ADDR,
                                 short_addr,
                                 now_us,
+                                !is_ffd,
+                                rx_on_when_idle,
                             );
                             (short_addr, MAC_ASSOC_STATUS_SUCCESS)
                         }
@@ -416,13 +420,14 @@ impl ZigbeeHost {
                         }
                     }
                     let mut spinel_buf = [0u8; 3 + MAX_PSDU_LEN];
-                    let len = self.encode_spinel_cmd_into(
+                    if let Ok(len) = self.encode_spinel_cmd_into(
                         SpinelCmd::PropValueSet,
                         SpinelProp::StreamRaw,
                         &psdu,
                         &mut spinel_buf,
-                    );
-                    self.push_immediate_tx_slice(&spinel_buf[..len]);
+                    ) {
+                        self.push_immediate_tx_slice(&spinel_buf[..len]);
+                    }
                     for mut followup_psdu in direct_followup {
                         if followup_psdu.len() >= 5
                             && matches!(followup_psdu[0] & 0x07, 0x01 | 0x03)
@@ -433,13 +438,14 @@ impl ZigbeeHost {
                             let fcs = ieee802154_fcs(&followup_psdu[..body_len]);
                             followup_psdu[body_len..].copy_from_slice(&fcs.to_le_bytes());
                         }
-                        let followup_len = self.encode_spinel_cmd_into(
+                        if let Ok(followup_len) = self.encode_spinel_cmd_into(
                             SpinelCmd::PropValueSet,
                             SpinelProp::StreamRaw,
                             &followup_psdu,
                             &mut spinel_buf,
-                        );
-                        self.push_immediate_tx_slice(&spinel_buf[..followup_len]);
+                        ) {
+                            self.push_immediate_tx_slice(&spinel_buf[..followup_len]);
+                        }
                     }
                     true
                 } else {
@@ -625,6 +631,9 @@ impl ZigbeeHost {
         aps_counter: Option<u8>,
         is_denied: bool,
     ) -> bool {
+        if psdu.len() > MAX_PSDU_LEN {
+            return false;
+        }
         if !self.indirect_tx_queue.contains_key(&dst_ieee)
             && self.indirect_tx_queue.len() >= MAX_INDIRECT_TX_DEVICES
         {
@@ -918,13 +927,14 @@ impl ZigbeeHost {
         });
         let mut buf = [0u8; 24];
         for &s in &old_shorts[..count] {
-            let len = self.encode_spinel_cmd_into(
+            if let Ok(len) = self.encode_spinel_cmd_into(
                 SpinelCmd::PropValueRemove,
                 SpinelProp::MacSrcMatchShortEntries,
                 &s.to_le_bytes(),
                 &mut buf,
-            );
-            self.push_immediate_tx_slice(&buf[..len]);
+            ) {
+                self.push_immediate_tx_slice(&buf[..len]);
+            }
         }
     }
 

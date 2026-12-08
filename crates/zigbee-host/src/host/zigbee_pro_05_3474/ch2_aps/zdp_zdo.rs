@@ -55,6 +55,18 @@ impl ZigbeeHost {
         if src_addr == COORDINATOR_SHORT_ADDR || src_addr >= 0xFFF8 {
             return false;
         }
+        const ZDO_REPLY_WINDOW_US: u64 = 1_000_000;
+        const ZDO_REPLY_MAX_PER_SEC: u8 = 32;
+        if self.immediate_tx.len() >= crate::host::MAX_IMMEDIATE_TX.saturating_sub(8) {
+            return false;
+        }
+        if now_us.saturating_sub(self.zdo_reply_window_start_us) >= ZDO_REPLY_WINDOW_US {
+            self.zdo_reply_window_start_us = now_us;
+            self.zdo_reply_window_count = 0;
+        }
+        if self.zdo_reply_window_count >= ZDO_REPLY_MAX_PER_SEC {
+            return false;
+        }
         let aps_cnt = self.shaper.alloc_aps_counter();
         let mut buf = [0u8; 96];
         let Ok(hdr_len) = ApsHeader::zdo(ApsDeliveryMode::Unicast, rsp_cluster, aps_cnt, true)
@@ -72,6 +84,7 @@ impl ZigbeeHost {
             &buf[..hdr_len + body_len],
             &mut spinel_buf,
         ) {
+            self.zdo_reply_window_count = self.zdo_reply_window_count.saturating_add(1);
             self.enqueue_reply_spinel_slice(src_addr, &spinel_buf[..len], now_us);
             true
         } else {
@@ -174,7 +187,7 @@ impl ZigbeeHost {
                         .get(&annce.ieee_addr)
                         .and_then(|r| r.link_key.as_ref())
                         .is_some();
-                    if !is_direct_hop && (annce_has_tclk || !self.is_permit_join_open(now_us)) {
+                    if annce_has_tclk || !self.is_permit_join_open(now_us) {
                         return Ok(Some((HostEvent::IgnoredMacFrame(FrameType::Data), None)));
                     }
                     self.neighbors.remove(old_short);
@@ -187,6 +200,11 @@ impl ZigbeeHost {
                     }
                     if old_timeout {
                         child_state_changed = true;
+                    }
+                    if !is_direct_hop {
+                        child_state_changed |= self.remove_end_device_child(annce.ieee_addr);
+                        self.clear_aged_out_child(annce.ieee_addr);
+                        self.pending_rejoin_sleepy.remove(&annce.ieee_addr);
                     }
                     self.source_routes.invalidate_addr(old_short);
                 }
@@ -236,6 +254,7 @@ impl ZigbeeHost {
                                     .is_none_or(|n| n.device_type != DeviceType::Router)
                                 && self.add_end_device_child(annce.ieee_addr)))
                     {
+                        self.child_keepalive_received.insert(annce.ieee_addr);
                         child_state_changed = true;
                     }
                     let allow_neighbor = if dev_type == DeviceType::EndDevice {
@@ -762,8 +781,22 @@ impl ZigbeeHost {
                 let mut chunk_len = 0usize;
                 let mut any_replied = false;
                 let mut child_state_changed = false;
+                let mut seen_ieees = [0u64; 32];
+                let mut seen_len = 0usize;
+                let mut seen_overflow: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
                 for chunk in child_bytes.as_chunks::<8>().0 {
                     let child_ieee = u64::from_le_bytes(*chunk);
+                    if seen_ieees[..seen_len].contains(&child_ieee)
+                        || seen_overflow.contains(&child_ieee)
+                    {
+                        continue;
+                    }
+                    if seen_len < seen_ieees.len() {
+                        seen_ieees[seen_len] = child_ieee;
+                        seen_len += 1;
+                    } else {
+                        seen_overflow.push(child_ieee);
+                    }
                     if !self.end_device_children.contains(&child_ieee) {
                         continue;
                     }

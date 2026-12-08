@@ -307,12 +307,14 @@ impl<N: NvStore> ZigbeeNcp<N> {
                         zdo_cmd::SIMPLE_DESC_RSP
                         | zdo_cmd::ACTIVE_EP_RSP
                         | zdo_cmd::MATCH_DESC_RSP
+                        | zdo_cmd::COMPLEX_DESC_RSP
+                        | zdo_cmd::USER_DESC_RSP
                         | zdo_cmd::MGMT_NWK_DISC_RSP
                         | zdo_cmd::MGMT_LQI_RSP
                         | zdo_cmd::MGMT_RTG_RSP
                         | zdo_cmd::MGMT_BIND_RSP => 6,
                         zdo_cmd::MGMT_NWK_UPDATE_NOTIFY => 12,
-                        zdo_cmd::SERVER_DISC_RSP => 5,
+                        zdo_cmd::SERVER_DISC_RSP | zdo_cmd::USER_DESC_CONF => 5,
                         _ => 3,
                     };
                     let body_end = 2 + zdo_body.len();
@@ -599,6 +601,12 @@ pub(crate) fn handle_send_zdo(
                     0xFE => {
                         let channel_mask =
                             u32::from_le_bytes([payload[3], payload[4], payload[5], payload[6]]);
+                        if (channel_mask & !0x07FFF800) != 0 || channel_mask.count_ones() != 1 {
+                            return SendZdoOutcome::LocalRsp(
+                                zdo_cmd::MGMT_NWK_UPDATE_NOTIFY,
+                                alloc::vec![0x00, 0x00, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                            );
+                        }
                         let scheduled_channel_switch = first_channel_from_mask(channel_mask);
                         let bumped_nwk_update_id = host.map(ZigbeeHost::bump_nwk_update_id);
                         return SendZdoOutcome::Handled {
@@ -616,7 +624,7 @@ pub(crate) fn handle_send_zdo(
                     _ => {
                         return SendZdoOutcome::LocalRsp(
                             zdo_cmd::MGMT_NWK_UPDATE_NOTIFY,
-                            alloc::vec![0x00, 0x00, 0x84, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                            alloc::vec![0x00, 0x00, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0],
                         );
                     }
                 }
@@ -792,20 +800,24 @@ fn build_local_addr_rsp(
     }
     if req_type == 0x01 && target_short == COORD_SHORT_ADDR {
         if let Some(host) = host {
-            let assoc: Vec<u16> = host.neighbors().iter().map(|n| n.short_addr).collect();
-            debug_assert!(assoc.windows(2).all(|w| w[0] < w[1]));
-            let start = usize::from(start_index).min(assoc.len());
-            let end = (start + 35).min(assoc.len());
-            let page = &assoc[start..end];
-            let mut out = Vec::with_capacity(13 + page.len() * 2);
+            let mut out = Vec::with_capacity(13 + 35 * 2);
             out.push(ZnpStatus::Success.as_u8());
             out.extend_from_slice(&target_ieee.to_le_bytes());
             out.extend_from_slice(&target_short.to_le_bytes());
             out.push(start_index);
-            out.push(page.len() as u8);
-            for &short in page {
-                out.extend_from_slice(&short.to_le_bytes());
+            out.push(0); // NumAssocDev placeholder
+            let mut count = 0u8;
+            for n in host
+                .neighbors()
+                .iter()
+                .filter(|n| n.device_type == zigbee_host::DeviceType::EndDevice)
+                .skip(usize::from(start_index))
+                .take(35)
+            {
+                out.extend_from_slice(&n.short_addr.to_le_bytes());
+                count += 1;
             }
+            out[12] = count;
             return out;
         }
     }

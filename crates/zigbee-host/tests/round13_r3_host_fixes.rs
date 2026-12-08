@@ -1034,6 +1034,7 @@ fn r3_22_23_24_25_denied_assoc_zdo_errors_stale_short_and_parent_annce_keepalive
     assert!(host.tick(200_000).is_empty());
 
     // Item 24: Device_annce with new short address evicts stale old_short neighbor/sleepy/timeout state!
+    host.permit_join(60, 290_000);
     let dev_ieee = 0x0015_8D00_3324_0001u64;
     host.import_backup_device(0x3100, dev_ieee, None);
     assert!(host.mark_backup_end_device(0x3100, false));

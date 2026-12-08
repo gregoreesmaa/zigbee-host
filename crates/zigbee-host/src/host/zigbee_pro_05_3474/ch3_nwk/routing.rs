@@ -543,7 +543,37 @@ impl ZigbeeHost {
                             .copied()
                             .filter(|ieee| self.end_device_children.contains(ieee));
                         if let Some(child_ieee) = child_ieee {
+                            const ADDR_CONFLICT_COOLDOWN_US: u64 = 30_000_000;
+                            const MAX_ADDR_CONFLICT_TRACKED: usize = 32;
+                            let has_active_poll_alias =
+                                self.rejoin_poll_aliases.values().any(|&e| e == child_ieee);
+                            let in_cooldown = self
+                                .addr_conflict_last_us
+                                .get(&child_ieee)
+                                .is_some_and(|&prev| {
+                                    now_us.saturating_sub(prev) < ADDR_CONFLICT_COOLDOWN_US
+                                });
+                            if has_active_poll_alias || in_cooldown {
+                                return Ok(());
+                            }
                             if let Some(new_short) = self.alloc_router_short_addr() {
+                                if self.addr_conflict_last_us.len() >= MAX_ADDR_CONFLICT_TRACKED {
+                                    self.addr_conflict_last_us.retain(|_, &mut ts| {
+                                        now_us.saturating_sub(ts) < ADDR_CONFLICT_COOLDOWN_US
+                                    });
+                                    if self.addr_conflict_last_us.len() >= MAX_ADDR_CONFLICT_TRACKED
+                                    {
+                                        if let Some(oldest) = self
+                                            .addr_conflict_last_us
+                                            .iter()
+                                            .min_by_key(|(_, &ts)| ts)
+                                            .map(|(&k, _)| k)
+                                        {
+                                            self.addr_conflict_last_us.remove(&oldest);
+                                        }
+                                    }
+                                }
+                                self.addr_conflict_last_us.insert(child_ieee, now_us);
                                 let was_sleepy = self.sleepy_neighbors.contains(&target_addr);
                                 let old_timeout =
                                     self.end_device_timeouts.get(&target_addr).copied();

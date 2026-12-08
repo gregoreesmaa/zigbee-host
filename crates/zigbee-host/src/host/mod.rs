@@ -620,6 +620,10 @@ impl ImmediateTxQueue {
         self.lens.push_back(frame.len());
     }
 
+    fn len(&self) -> usize {
+        self.lens.len()
+    }
+
     fn drain_with(&mut self, mut emit: impl FnMut(&[u8])) {
         while let Some(len) = self.lens.pop_front() {
             let start = self.read_pos;
@@ -642,6 +646,8 @@ pub(in crate::host) struct PendingJoinTimeout {
     pub(in crate::host) device_short: u16,
     pub(in crate::host) deadline_us: u64,
     pub(in crate::host) last_read_only_nwk_fc: Option<u32>,
+    pub(in crate::host) is_direct_end_device: bool,
+    pub(in crate::host) rx_on_when_idle: bool,
 }
 
 /// Relayed NWK broadcast queued for pseudo-random `0..=64_000` us jitter (`05-3474-23` §3.6.6).
@@ -852,6 +858,9 @@ pub struct ZigbeeHost {
     last_beacon_tx_us: Option<u64>,
     last_orphan_realign_tx_us: Option<u64>,
     orphan_realign_last_us: FxHashMap<u64, u64>,
+    addr_conflict_last_us: FxHashMap<u64, u64>,
+    zdo_reply_window_start_us: u64,
+    zdo_reply_window_count: u8,
     last_failover_mtorr_us: Option<u64>,
     next_mtorr_due_us: Option<u64>,
     last_tick_us: u64,
@@ -1000,6 +1009,9 @@ impl ZigbeeHost {
             last_beacon_tx_us: None,
             last_orphan_realign_tx_us: None,
             orphan_realign_last_us: FxHashMap::default(),
+            addr_conflict_last_us: FxHashMap::default(),
+            zdo_reply_window_start_us: 0,
+            zdo_reply_window_count: 0,
             last_failover_mtorr_us: None,
             next_mtorr_due_us: None,
             last_tick_us: 0,
@@ -1025,6 +1037,20 @@ impl ZigbeeHost {
 
     pub fn new(config: ZigbeeHostConfig) -> Self {
         *Self::new_boxed(config)
+    }
+
+    #[inline]
+    pub(in crate::host) fn is_known_joined_device(&self, ieee: u64) -> bool {
+        self.devices
+            .get(&ieee)
+            .is_some_and(|r| r.short_opt().is_some() || r.link_key.is_some())
+    }
+
+    #[inline]
+    pub(in crate::host) fn has_active_pending_tclk(&self, ieee: u64, now_us: u64) -> bool {
+        self.pending_tclk_keys
+            .get(&ieee)
+            .is_some_and(|(_, exp, _)| *exp == 0 || now_us < *exp)
     }
 
     #[inline]
@@ -1592,7 +1618,11 @@ impl ZigbeeHost {
                 }
                 if retries_left <= TCLK_CMD_MAX_RETRIES.saturating_sub(2) {
                     let had_route = self.source_routes.get(src_short).is_some();
-                    let promoted = if self.neighbors.get(src_short).is_some() {
+                    let promoted = if self
+                        .neighbors
+                        .get(src_short)
+                        .is_some_and(|n| n.outgoing_cost > 0)
+                    {
                         self.source_routes.failover(src_short)
                     } else {
                         self.source_routes.failover_if_backup(src_short)
@@ -1691,7 +1721,15 @@ impl ZigbeeHost {
                     }
                 }
                 HostScheduledTx::RouteFailover(dst_addr) => {
-                    let has_backup = self.source_routes.failover(dst_addr);
+                    let has_backup = if self
+                        .neighbors
+                        .get(dst_addr)
+                        .is_some_and(|n| n.outgoing_cost > 0)
+                    {
+                        self.source_routes.failover(dst_addr)
+                    } else {
+                        self.source_routes.failover_if_backup(dst_addr)
+                    };
                     if !has_backup && !self.is_sleepy_direct_neighbor(dst_addr) {
                         self.maybe_enqueue_failover_mtorr(now_us);
                     }

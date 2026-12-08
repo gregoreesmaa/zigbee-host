@@ -203,11 +203,7 @@ impl ZigbeeHost {
             return Ok((HostEvent::IgnoredMacFrame(FrameType::Data), None));
         }
         let permit_join_open = self.is_permit_join_open(now_us);
-        let auth_src_was_in_devices = self.devices.contains_key(&auth_src_ieee);
-        let auth_src_was_known = self
-            .devices
-            .get(&auth_src_ieee)
-            .is_some_and(|rec| rec.short_opt().is_some() || rec.link_key.is_some());
+        let auth_src_was_known = self.is_known_joined_device(auth_src_ieee);
         let auth_src_was_bound =
             self.short_to_ieee.get(&nwk_header.src_addr) == Some(&auth_src_ieee);
         let nwk_src_was_known = nwk_header.src_ieee.is_some_and(|ieee| {
@@ -261,7 +257,7 @@ impl ZigbeeHost {
                     && nwk_header.dst_addr == COORDINATOR_SHORT_ADDR
                     && ApsHeader::parse(nwk_payload).is_ok_and(|(aps, _)| {
                         aps.frame_type == ApsFrameType::Command
-                            && (aps.security || self.pending_tclk_keys.contains_key(&auth_src_ieee))
+                            && (aps.security || self.has_active_pending_tclk(auth_src_ieee, now_us))
                     });
                 is_read_only_node_desc_req = pending_reset_allows_fc
                     && is_direct_from_auth_src
@@ -685,7 +681,7 @@ impl ZigbeeHost {
                         mac.prefix.src_addr,
                         &aux,
                         auth_src_ieee,
-                        auth_src_was_in_devices || auth_src_was_bound,
+                        auth_src_was_known || auth_src_was_bound,
                         nwk_payload,
                         incoming_cost,
                         lqi,
@@ -995,7 +991,7 @@ impl ZigbeeHost {
         let is_known = has_unique_key
             || (self.config.allow_rejoins_with_well_known_key
                 && !self.join_uses_install_code_key
-                && self.devices.contains_key(&device_ieee));
+                && self.is_known_joined_device(device_ieee));
         let (assigned_short, status) =
             if !is_known && (!permit_open || self.join_uses_install_code_key) {
                 // Unknown device (or device without a unique link key) with
@@ -1003,6 +999,8 @@ impl ZigbeeHost {
                 // without poisoning tables or leaking the Network Key under
                 // public ZigBeeAlliance09.
                 (MAC_BROADCAST_ADDR, MAC_ASSOC_STATUS_PAN_ACCESS_DENIED)
+            } else if !is_known && !self.has_pending_join_capacity(device_ieee, now_us) {
+                (MAC_BROADCAST_ADDR, MAC_ASSOC_STATUS_PAN_AT_CAPACITY)
             } else {
                 let is_ffd = req.is_ffd();
                 let already_end_device_child = self.end_device_children.contains(&device_ieee);
@@ -1118,6 +1116,12 @@ impl ZigbeeHost {
                 &rsp_bytes,
             ) {
                 if status == MAC_ASSOC_STATUS_SUCCESS && !is_known {
+                    self.record_pending_join_timeout(
+                        device_ieee,
+                        COORDINATOR_SHORT_ADDR,
+                        assigned_short,
+                        now_us,
+                    );
                     let removed_indirect = self.indirect_tx_queue.remove(&device_ieee).is_some();
                     if removed_indirect && self.indirect_tx_queue.is_empty() {
                         self.next_indirect_tx_expiry_us = u64::MAX;
@@ -1139,6 +1143,7 @@ impl ZigbeeHost {
                     // `MAX_DENIED_INDIRECT_TX_PER_DEVICE`, and when accepting a closed-PJ TC
                     // rejoin, evict stale `is_denied` entries so the new Rejoin Response +
                     // Transport-Key(NWK) pair is never silently dropped.
+                    let mut pruned_empty = false;
                     if let Some(q) = self.indirect_tx_queue.get_mut(&device_ieee) {
                         q.retain(|e| {
                             now_us.saturating_sub(e.enqueued_at_us)
@@ -1152,6 +1157,7 @@ impl ZigbeeHost {
                             if self.indirect_tx_queue.is_empty() {
                                 self.next_indirect_tx_expiry_us = u64::MAX;
                             }
+                            pruned_empty = true;
                         }
                     }
                     // 05-3474-23 R23.1 §3.6.1.6.1.2 (p. 347; R21/R22 §3.6.1.4.2):
@@ -1183,13 +1189,16 @@ impl ZigbeeHost {
                                 .count()
                                 < MAX_DENIED_ASSOC_INDIRECT_DEVICES)
                     };
+                    let mut enqueued = false;
                     if should_enqueue {
+                        let before = self.indirect_tx_len(device_ieee);
                         self.enqueue_indirect_spinel_for_ieee_with_denied(
                             device_ieee,
                             frame,
                             now_us,
                             use_denied_slot,
                         );
+                        enqueued = self.indirect_tx_len(device_ieee) > before;
                         let allow_poll_alias = permit_open
                             || is_denied
                             || mac_dst == assigned_short
@@ -1206,6 +1215,9 @@ impl ZigbeeHost {
                         {
                             self.register_rejoin_poll_alias(mac_dst, device_ieee);
                         }
+                    }
+                    if pruned_empty && !enqueued {
+                        self.push_src_match_remove_immediate(device_ieee);
                     }
                 } else {
                     let reply_dst = if status == MAC_ASSOC_STATUS_SUCCESS {
@@ -1326,9 +1338,14 @@ impl ZigbeeHost {
         let is_ffd = req.is_ffd();
         let is_known_device = device_was_known || self.install_code_keys.contains_key(&device_ieee);
         let is_known_router = self
-            .neighbors
-            .get(src_addr)
-            .is_some_and(|n| n.device_type == DeviceType::Router);
+            .ieee_to_short(device_ieee)
+            .into_iter()
+            .chain(core::iter::once(src_addr))
+            .any(|s| {
+                self.neighbors
+                    .get(s)
+                    .is_some_and(|n| n.device_type == DeviceType::Router)
+            });
         let already_end_device_child = self.end_device_children.contains(&device_ieee);
         let (assigned_short, status) = if (!is_ffd && is_known_router)
             || (!self.is_permit_join_open(now_us) && !is_known_device)

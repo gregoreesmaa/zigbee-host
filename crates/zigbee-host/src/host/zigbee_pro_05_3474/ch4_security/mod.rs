@@ -501,7 +501,7 @@ impl ZigbeeHost {
             let cmd_id = nwk_payload[aps_len..].first().copied().unwrap_or(0xFF);
             let bypass_aps_dup = cmd_id == APS_CMD_REQUEST_KEY
                 || (cmd_id == APS_CMD_VERIFY_KEY
-                    && (self.pending_tclk_keys.contains_key(&aps_originator_ieee)
+                    && (self.has_active_pending_tclk(aps_originator_ieee, now_us)
                         || self
                             .pending_tclk_cmd_retries
                             .iter()
@@ -718,10 +718,17 @@ impl ZigbeeHost {
                 if self.end_device_children.contains(&upd.device_ieee) {
                     return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
                 }
-                if self.neighbors.get(upd.device_short).is_some_and(|n| {
-                    n.device_type == crate::nwk::DeviceType::Router
-                        && n.ext_addr.is_none_or(|e| e == upd.device_ieee)
-                }) {
+                let known_short = self.ieee_to_short(upd.device_ieee);
+                if known_short
+                    .into_iter()
+                    .chain(core::iter::once(upd.device_short))
+                    .any(|s| {
+                        self.neighbors.get(s).is_some_and(|n| {
+                            n.device_type == crate::nwk::DeviceType::Router
+                                && n.ext_addr.is_none_or(|e| e == upd.device_ieee)
+                        })
+                    })
+                {
                     return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
                 }
                 let child_has_verified_tclk = self
@@ -729,17 +736,22 @@ impl ZigbeeHost {
                     .get(&upd.device_ieee)
                     .and_then(|r| r.link_key)
                     .is_some();
-                if child_has_verified_tclk
-                    && self
-                        .short_to_ieee
-                        .get(&upd.device_short)
-                        .is_none_or(|&e| e == upd.device_ieee)
-                    && self
-                        .source_routes
-                        .get_relays(upd.device_short)
-                        .is_some_and(|r| r.first() != Some(&parent_short))
-                {
-                    return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
+                if child_has_verified_tclk {
+                    let wrong_short = known_short.is_some_and(|ks| ks != upd.device_short);
+                    let route_short = known_short.or_else(|| {
+                        self.short_to_ieee
+                            .get(&upd.device_short)
+                            .is_none_or(|&e| e == upd.device_ieee)
+                            .then_some(upd.device_short)
+                    });
+                    let wrong_parent = route_short.is_some_and(|s| {
+                        self.source_routes
+                            .get_relays(s)
+                            .is_some_and(|r| r.first() != Some(&parent_short))
+                    });
+                    if wrong_short || wrong_parent {
+                        return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
+                    }
                 }
                 self.purge_device_state(upd.device_short, upd.device_ieee);
                 self.last_device_left_flags = (false, false);
@@ -768,6 +780,9 @@ impl ZigbeeHost {
                     && (!self.join_uses_install_code_key
                         || self.install_code_keys.contains_key(&upd.device_ieee)))
                 {
+                    return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
+                }
+                if !self.has_pending_join_capacity(upd.device_ieee, now_us) {
                     return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
                 }
                 if upd.device_short != COORDINATOR_SHORT_ADDR && upd.device_short < 0xFFF8 {
@@ -899,7 +914,7 @@ impl ZigbeeHost {
                 // Zigbee PRO r22 §4.6.3.2.2: the device already possesses the active network key
                 // and completed a NWK-secured rejoin. Update topology/parent state only without
                 // queuing a Transport-Key (Network Key) frame.
-                if !self.devices.contains_key(&upd.device_ieee)
+                if !self.is_known_joined_device(upd.device_ieee)
                     && !self.install_code_keys.contains_key(&upd.device_ieee)
                     && !self.is_permit_join_open(now_us)
                 {
@@ -951,10 +966,16 @@ impl ZigbeeHost {
                 let has_unique_key = self.device_custom_link_key_ref(upd.device_ieee).is_some();
                 let is_known_well_known = self.config.allow_rejoins_with_well_known_key
                     && !self.join_uses_install_code_key
-                    && self.devices.contains_key(&upd.device_ieee);
+                    && self.is_known_joined_device(upd.device_ieee);
                 if !(has_unique_key
                     || is_known_well_known
                     || (self.is_permit_join_open(now_us) && !self.join_uses_install_code_key))
+                {
+                    return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
+                }
+                if !has_unique_key
+                    && !is_known_well_known
+                    && !self.has_pending_join_capacity(upd.device_ieee, now_us)
                 {
                     return Ok(HostEvent::IgnoredMacFrame(FrameType::Data));
                 }
@@ -1177,6 +1198,7 @@ impl ZigbeeHost {
         self.config.network_key = *new_key;
         self.config.network_key_seq_num = new_key_seq_num;
         self.pending_passive_acks.clear();
+        self.delayed_broadcast_relays.clear();
         self.nwk_frame_counter = 1;
         self.prev_nwk_incoming_fc.clear();
         for (&ieee, rec) in &mut self.devices {

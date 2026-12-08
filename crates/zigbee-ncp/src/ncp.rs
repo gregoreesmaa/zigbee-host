@@ -273,6 +273,7 @@ pub struct ZigbeeNcp<N: NvStore> {
     persisted_nwk_fc: u32,
     persisted_aps_fc: u32,
     group_members: BTreeMap<u16, Vec<u16>>,
+    non_ep1_group_members: BTreeMap<u16, Vec<(u16, u8)>>,
     spinel_tid: u8,
     zdo_tsn: u8,
     init_nwk_fc: u32,
@@ -329,6 +330,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
             persisted_nwk_fc: 0,
             persisted_aps_fc: 0,
             group_members: BTreeMap::new(),
+            non_ep1_group_members: BTreeMap::new(),
             spinel_tid: 1,
             zdo_tsn: 1,
             init_nwk_fc: 1,
@@ -410,6 +412,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
     pub fn register_group(&mut self, group_id: u16, members: impl IntoIterator<Item = u16>) {
         register_group_in(
             &mut self.group_members,
+            &self.non_ep1_group_members,
             self.host.as_deref_mut(),
             group_id,
             members,
@@ -417,7 +420,12 @@ impl<N: NvStore> ZigbeeNcp<N> {
     }
 
     pub(crate) fn remove_from_all_groups(&mut self, member: u16) {
-        remove_from_all_groups_in(&mut self.group_members, self.host.as_deref_mut(), member);
+        remove_from_all_groups_in(
+            &mut self.group_members,
+            &mut self.non_ep1_group_members,
+            self.host.as_deref_mut(),
+            member,
+        );
     }
 
     /// Feed raw serial bytes received from the ZNP host (e.g. Zigbee2MQTT / ZHA).
@@ -566,6 +574,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 let spinel_tx = &mut self.spinel_tx;
                 let host = &mut self.host;
                 let group_members = &mut self.group_members;
+                let non_ep1_group_members = &mut self.non_ep1_group_members;
                 let gp_keys = &mut self.gp_keys;
                 let gp_replay = &mut self.gp_replay;
                 let gp_commissioning_until_us = &mut self.gp_commissioning_until_us;
@@ -739,6 +748,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
                                 let (status, gp_mutated, deferred_ack) = handle_send_af_data(
                                     host.as_deref_mut(),
                                     group_members,
+                                    non_ep1_group_members,
                                     gp_keys,
                                     gp_replay,
                                     gp_commissioning_until_us,
@@ -898,6 +908,7 @@ impl<N: NvStore> ZigbeeNcp<N> {
             // `async_af_confirm` so superseded prior entries resolve cleanly first.
             self.drain_canceled_aps_confirms_to_af_confirms();
 
+            let mut flush_after_async_register = false;
             if let Some(entry) = async_af_confirm {
                 self.resolve_pending_af_confirms(
                     entry.dst_addr,
@@ -913,6 +924,12 @@ impl<N: NvStore> ZigbeeNcp<N> {
                     );
                 }
                 self.pending_af_confirms.push(entry);
+                flush_after_async_register = self.server.interpan_channel().is_none();
+            }
+
+            if flush_after_async_register {
+                self.flush_host_spinel(now_us);
+                self.drain_canceled_aps_confirms_to_af_confirms();
             }
 
             if let Some((status, endpoint, trans_id)) = pending_af_confirm {
@@ -1276,6 +1293,11 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 }
             }
             self.flush_host_spinel(now_us);
+            if let Some(host) = self.host.as_mut() {
+                if host.take_addr_table_dirty() {
+                    self.snapshot_dirty = true;
+                }
+            }
         }
 
         // Translate `HostEvent` into ZNP AREQ indications + Trust Center actions.
@@ -1353,6 +1375,11 @@ impl<N: NvStore> ZigbeeNcp<N> {
                 }
             }
             self.flush_host_spinel(now_us);
+            if let Some(host) = self.host.as_mut() {
+                if host.take_addr_table_dirty() {
+                    self.snapshot_dirty = true;
+                }
+            }
         }
         self.drain_canceled_aps_confirms_to_af_confirms();
         self.expire_pending_af_confirms(now_us);
@@ -1556,10 +1583,20 @@ impl<N: NvStore> ZigbeeNcp<N> {
                     self.gp_unverified_dedup.clear();
                     if clear_state {
                         self.group_members.clear();
+                        self.non_ep1_group_members.clear();
                     }
-                } else if self.host.is_some() && (self.snapshot_dirty || self.rx_fc_snapshot_dirty)
-                {
-                    self.save_snapshot_now(now_us);
+                } else if self.host.is_some() {
+                    if let Some(host) = self.host.as_mut() {
+                        if host.take_addr_table_dirty() {
+                            self.snapshot_dirty = true;
+                        }
+                        if host.take_rx_fc_dirty() {
+                            self.rx_fc_snapshot_dirty = true;
+                        }
+                    }
+                    if self.snapshot_dirty || self.rx_fc_snapshot_dirty {
+                        self.save_snapshot_now(now_us);
+                    }
                 }
                 if self.host.is_some() {
                     let _ = self.persist_host_fc_now(true, now_us);
@@ -2118,9 +2155,14 @@ impl<N: NvStore> ZigbeeNcp<N> {
             }
         }
 
-        // Apply any previously registered StormShaper groups.
+        // Apply any previously registered StormShaper groups (excluding tainted non-EP1 groups).
         for (&group_id, members) in &self.group_members {
-            if !members.is_empty() {
+            if !members.is_empty()
+                && !self
+                    .non_ep1_group_members
+                    .get(&group_id)
+                    .is_some_and(|v| !v.is_empty())
+            {
                 host.register_group(group_id, members.iter().copied());
             }
         }
@@ -2938,8 +2980,32 @@ pub(crate) fn flush_host_spinel_into(
     });
 }
 
+fn sync_group_to_host(
+    group_members: &BTreeMap<u16, Vec<u16>>,
+    non_ep1_group_members: &BTreeMap<u16, Vec<(u16, u8)>>,
+    host: Option<&mut ZigbeeHost>,
+    group_id: u16,
+) {
+    let Some(host) = host else {
+        return;
+    };
+    if non_ep1_group_members
+        .get(&group_id)
+        .is_some_and(|v| !v.is_empty())
+    {
+        host.register_group(group_id, core::iter::empty());
+    } else {
+        let members = group_members
+            .get(&group_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        host.register_group(group_id, members.iter().copied());
+    }
+}
+
 pub(crate) fn register_group_in(
     group_members: &mut BTreeMap<u16, Vec<u16>>,
+    non_ep1_group_members: &BTreeMap<u16, Vec<(u16, u8)>>,
     host: Option<&mut ZigbeeHost>,
     group_id: u16,
     members: impl IntoIterator<Item = u16>,
@@ -2953,35 +3019,116 @@ pub(crate) fn register_group_in(
             entry.push(m);
         }
     }
-    if let Some(host) = host {
-        host.register_group(group_id, entry.iter().copied());
-    }
+    sync_group_to_host(group_members, non_ep1_group_members, host, group_id);
 }
 
-pub(crate) fn remove_from_group_in(
+pub(crate) fn register_group_member_ep_in(
     group_members: &mut BTreeMap<u16, Vec<u16>>,
+    non_ep1_group_members: &mut BTreeMap<u16, Vec<(u16, u8)>>,
     host: Option<&mut ZigbeeHost>,
     group_id: u16,
     member: u16,
+    dst_ep: u8,
 ) {
-    if let Some(entry) = group_members.get_mut(&group_id) {
-        let before = entry.len();
-        entry.retain(|&m| m != member);
-        if entry.len() != before {
-            let remaining = entry.clone();
-            if entry.is_empty() {
-                group_members.remove(&group_id);
-            }
-            if let Some(host) = host {
-                host.register_group(group_id, remaining);
+    if member == COORD_SHORT_ADDR || member >= 0xFFF8 {
+        return;
+    }
+    if dst_ep == 1 {
+        register_group_in(
+            group_members,
+            non_ep1_group_members,
+            host,
+            group_id,
+            [member],
+        );
+        return;
+    }
+    if !non_ep1_group_members.contains_key(&group_id) && non_ep1_group_members.len() >= MAX_GROUPS {
+        return;
+    }
+    let entry = non_ep1_group_members.entry(group_id).or_default();
+    if !entry.contains(&(member, dst_ep)) {
+        entry.push((member, dst_ep));
+    }
+    sync_group_to_host(group_members, non_ep1_group_members, host, group_id);
+}
+
+pub(crate) fn remove_from_group_ep_in(
+    group_members: &mut BTreeMap<u16, Vec<u16>>,
+    non_ep1_group_members: &mut BTreeMap<u16, Vec<(u16, u8)>>,
+    host: Option<&mut ZigbeeHost>,
+    group_id: u16,
+    member: u16,
+    dst_ep: u8,
+) {
+    let mut changed = false;
+    if dst_ep == 1 {
+        if let Some(entry) = group_members.get_mut(&group_id) {
+            let before = entry.len();
+            entry.retain(|&m| m != member);
+            if entry.len() != before {
+                changed = true;
+                if entry.is_empty() {
+                    group_members.remove(&group_id);
+                }
             }
         }
+    } else if let Some(entry) = non_ep1_group_members.get_mut(&group_id) {
+        let before = entry.len();
+        entry.retain(|&(m, ep)| !(m == member && ep == dst_ep));
+        if entry.len() != before {
+            changed = true;
+            if entry.is_empty() {
+                non_ep1_group_members.remove(&group_id);
+            }
+        }
+    }
+    if changed {
+        sync_group_to_host(group_members, non_ep1_group_members, host, group_id);
+    }
+}
+
+pub(crate) fn remove_from_all_groups_ep_in(
+    group_members: &mut BTreeMap<u16, Vec<u16>>,
+    non_ep1_group_members: &mut BTreeMap<u16, Vec<(u16, u8)>>,
+    mut host: Option<&mut ZigbeeHost>,
+    member: u16,
+    dst_ep: u8,
+) {
+    let mut affected = Vec::new();
+    if dst_ep == 1 {
+        for (&group_id, entry) in group_members.iter_mut() {
+            let before = entry.len();
+            entry.retain(|&m| m != member);
+            if entry.len() != before {
+                affected.push(group_id);
+            }
+        }
+        group_members.retain(|_, v| !v.is_empty());
+    } else {
+        for (&group_id, entry) in non_ep1_group_members.iter_mut() {
+            let before = entry.len();
+            entry.retain(|&(m, ep)| !(m == member && ep == dst_ep));
+            if entry.len() != before {
+                affected.push(group_id);
+            }
+        }
+        non_ep1_group_members.retain(|_, v| !v.is_empty());
+    }
+    for group_id in affected {
+        sync_group_to_host(
+            group_members,
+            non_ep1_group_members,
+            host.as_deref_mut(),
+            group_id,
+        );
     }
 }
 
 pub(crate) fn remove_from_all_groups_in(
     group_members: &mut BTreeMap<u16, Vec<u16>>,
-    host: Option<&mut ZigbeeHost>,
+    non_ep1_group_members: &mut BTreeMap<u16, Vec<(u16, u8)>>,
+    mut host: Option<&mut ZigbeeHost>,
     member: u16,
 ) {
     let mut affected = Vec::new();
@@ -2989,14 +3136,25 @@ pub(crate) fn remove_from_all_groups_in(
         let before = entry.len();
         entry.retain(|&m| m != member);
         if entry.len() != before {
-            affected.push((group_id, entry.clone()));
+            affected.push(group_id);
         }
     }
     group_members.retain(|_, v| !v.is_empty());
-    if let Some(host) = host {
-        for (group_id, remaining) in affected {
-            host.register_group(group_id, remaining);
+    for (&group_id, entry) in non_ep1_group_members.iter_mut() {
+        let before = entry.len();
+        entry.retain(|&(m, _)| m != member);
+        if entry.len() != before && !affected.contains(&group_id) {
+            affected.push(group_id);
         }
+    }
+    non_ep1_group_members.retain(|_, v| !v.is_empty());
+    for group_id in affected {
+        sync_group_to_host(
+            group_members,
+            non_ep1_group_members,
+            host.as_deref_mut(),
+            group_id,
+        );
     }
 }
 
